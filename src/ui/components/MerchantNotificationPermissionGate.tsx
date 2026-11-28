@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { BellRing, CircleAlert, Settings2, Smartphone } from 'lucide-react'
+import { BellRing, CircleAlert, LogOut, LoaderCircle, Settings2, Smartphone } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '@/auth'
 import { useWorkspacePermissions } from '@/permissions'
@@ -47,13 +47,17 @@ function readPermission(platform: MobilePwaPlatform | null): GatePermission {
 }
 
 export function MerchantNotificationPermissionGate() {
-  const { user, isAuthenticated, isLoading: isAuthLoading } = useAuth()
+  const { user, isAuthenticated, isLoading: isAuthLoading, signOut } = useAuth()
   const { hasPermission, isLoading: isPermissionsLoading } = useWorkspacePermissions()
   const { t, i18n } = useTranslation()
   const platform = getInstalledMobilePwaPlatform()
   const [permission, setPermission] = useState<GatePermission>(() => readPermission(platform))
   const [isRequesting, setIsRequesting] = useState(false)
   const [requestError, setRequestError] = useState(false)
+  const [continueWithDeniedPermission, setContinueWithDeniedPermission] = useState(false)
+  const [showStillDeniedMessage, setShowStillDeniedMessage] = useState(false)
+  const [isSigningOut, setIsSigningOut] = useState(false)
+  const [signOutError, setSignOutError] = useState(false)
   const requestInFlight = useRef(false)
   const previousPermission = useRef<GatePermission>(permission)
 
@@ -62,10 +66,25 @@ export function MerchantNotificationPermissionGate() {
     && !isAuthLoading
     && !isPermissionsLoading
     && hasPermission('postService.merchant')
+  const previousGateScope = useRef({ userId: user?.id, isMerchant })
   const isGateActive = Boolean(platform && isMerchant)
 
+  useEffect(() => {
+    const previous = previousGateScope.current
+    if (previous.userId !== user?.id || previous.isMerchant !== isMerchant) {
+      setContinueWithDeniedPermission(false)
+      setShowStillDeniedMessage(false)
+      previousGateScope.current = { userId: user?.id, isMerchant }
+    }
+  }, [isMerchant, user?.id])
+
   const revalidate = useCallback(() => {
-    setPermission(readPermission(platform))
+    const nextPermission = readPermission(platform)
+    setPermission(nextPermission)
+    if (nextPermission === 'granted') {
+      setContinueWithDeniedPermission(false)
+      setShowStillDeniedMessage(false)
+    }
   }, [platform])
 
   useEffect(() => {
@@ -124,11 +143,17 @@ export function MerchantNotificationPermissionGate() {
     const currentPermission = readPermission(platform)
     setPermission(currentPermission)
 
+    if (currentPermission === 'denied') {
+      setShowStillDeniedMessage(true)
+      return
+    }
+
     if (currentPermission !== 'default') {
       // A denied permission must be changed in system or browser settings.
       return
     }
 
+    setShowStillDeniedMessage(false)
     requestInFlight.current = true
     setIsRequesting(true)
     setRequestError(false)
@@ -157,7 +182,43 @@ export function MerchantNotificationPermissionGate() {
       })
   }
 
-  if (!isGateActive || permission === 'granted') return null
+  const handleUnsupportedSignOut = async () => {
+    if (isSigningOut) return
+
+    setIsSigningOut(true)
+    setSignOutError(false)
+    try {
+      // Let the gate unmount before signOut can open the existing cashier-shift confirmation.
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
+      await signOut()
+    } catch {
+      setSignOutError(true)
+    } finally {
+      setIsSigningOut(false)
+    }
+  }
+
+  const handleContinueWithDeniedPermission = () => {
+    const currentPermission = readPermission(platform)
+    setPermission(currentPermission)
+    setShowStillDeniedMessage(false)
+
+    if (currentPermission === 'granted') {
+      revalidate()
+      return
+    }
+
+    if (currentPermission === 'denied') {
+      setContinueWithDeniedPermission(true)
+    }
+  }
+
+  if (
+    !isGateActive
+    || permission === 'granted'
+    || (permission === 'denied' && continueWithDeniedPermission)
+    || isSigningOut
+  ) return null
 
   const isUnsupported = permission === 'unsupported'
   const isDenied = permission === 'denied'
@@ -216,29 +277,69 @@ export function MerchantNotificationPermissionGate() {
               </div>
             </div>
 
+            {showStillDeniedMessage && isDenied && (
+              <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
+                {t('notifications.merchantGate.stillDenied')}
+              </p>
+            )}
+
             {requestError && (
               <p role="alert" className="text-sm text-destructive">
                 {t('notifications.merchantGate.requestFailed')}
               </p>
             )}
+            {signOutError && (
+              <p role="alert" className="text-sm text-destructive">
+                {t('notifications.merchantGate.signOutFailed')}
+              </p>
+            )}
           </div>
         </AppDialogBody>
 
-        <AppDialogFooter className="justify-center">
-          <Button
-            type="button"
-            size="lg"
-            className="min-h-12 w-full max-w-sm gap-2 text-base font-semibold"
-            disabled={isRequesting || isUnsupported}
-            onClick={handleEnableNotifications}
-          >
-            {isRequesting ? (
-              <span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-r-transparent" aria-hidden="true" />
-            ) : (
-              <BellRing aria-hidden="true" className="h-4 w-4" />
+        <AppDialogFooter className="flex-col items-stretch justify-center sm:items-center">
+          <div className="flex w-full max-w-sm flex-col gap-3">
+            <Button
+              type="button"
+              size="lg"
+              className="min-h-12 w-full gap-2 text-base font-semibold"
+              disabled={isRequesting || isUnsupported}
+              onClick={handleEnableNotifications}
+            >
+              {isRequesting ? (
+                <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />
+              ) : isDenied ? (
+                <Settings2 aria-hidden="true" className="h-4 w-4" />
+              ) : (
+                <BellRing aria-hidden="true" className="h-4 w-4" />
+              )}
+              {t(isDenied ? 'notifications.merchantGate.checkAgain' : 'notifications.merchantGate.enable')}
+            </Button>
+
+            {isDenied && (
+              <Button
+                type="button"
+                variant="outline"
+                size="lg"
+                className="min-h-12 w-full gap-2 text-base font-semibold"
+                onClick={handleContinueWithDeniedPermission}
+              >
+                {t('notifications.merchantGate.continue')}
+              </Button>
             )}
-            {t('notifications.merchantGate.enable')}
-          </Button>
+
+            {isUnsupported && (
+              <Button
+                type="button"
+                variant="outline"
+                size="lg"
+                className="min-h-12 w-full gap-2 text-base font-semibold"
+                onClick={() => void handleUnsupportedSignOut()}
+              >
+                <LogOut aria-hidden="true" className="h-4 w-4" />
+                {t('auth.signOut')}
+              </Button>
+            )}
+          </div>
         </AppDialogFooter>
       </AppDialogContent>
     </AppDialog>
