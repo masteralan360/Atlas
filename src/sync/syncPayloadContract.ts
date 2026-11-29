@@ -57,7 +57,12 @@ const NON_REMOTE_FIELDS_BY_ENTITY: Readonly<Record<string, ReadonlySet<string>>>
   customers: new Set(["is_locked", "name", "email", "country"]),
   suppliers: new Set(["is_locked", "name", "contact_name", "email", "country"]),
   sales_orders: new Set(["partner_balance_snapshot", "destination_storage_id"]),
-  purchase_orders: new Set(["partner_balance_snapshot"])
+  purchase_orders: new Set([
+    "partner_balance_snapshot",
+    // Purchase orders use destination_storage_id; source_storage_id belongs
+    // to sales orders and is absent from the remote purchase_orders schema.
+    "source_storage_id",
+  ])
 };
 
 // Development-only fault injection. Set VITE_DEBUG_FORCE_SYNC_SCHEMA_MISMATCH

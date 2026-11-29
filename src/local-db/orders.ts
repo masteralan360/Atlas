@@ -459,6 +459,13 @@ export function sanitizeSyncPayload(
         if (payload.source_channel === 'social') payload.source_channel = 'manual'
     }
 
+    if (tableName === 'purchase_orders') {
+        // Purchase orders use destinationStorageId. A stale or accidentally
+        // copied sales-order sourceStorageId must never reach the PO table.
+        delete payload.sourceStorageId
+        delete payload.source_storage_id
+    }
+
     const snakePayload = Object.fromEntries(
         Object.entries(payload).map(([key, value]) => [key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`), value])
     )
