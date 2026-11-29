@@ -11,6 +11,25 @@ import type { TemplatePreviewVisibilityField } from '@/lib/printPreviewEditorSto
 
 const MAX_PRINT_ROWS_PER_PAGE = 8
 
+type PostalStatementPrintEntry = PostalStatementPrintData['entries'][number]
+type PostalStatementPrintRow = {
+  shipmentId: string
+  entries: PostalStatementPrintEntry[]
+}
+
+function groupPostalStatementEntries(entries: PostalStatementPrintEntry[]): PostalStatementPrintRow[] {
+  const groups = new Map<string, PostalStatementPrintRow>()
+  for (const entry of entries) {
+    let group = groups.get(entry.shipment_id)
+    if (!group) {
+      group = { shipmentId: entry.shipment_id, entries: [] }
+      groups.set(entry.shipment_id, group)
+    }
+    group.entries.push(entry)
+  }
+  return [...groups.values()]
+}
+
 export const POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS = [
   { key: 'row_number', label: '#', width: 3 },
   { key: 'organization', label: 'postal.statement.partyLabel', width: 7 },
@@ -39,18 +58,20 @@ function resolveWorkspaceLogoSrc(logoUrl?: string | null) {
 }
 
 export function paginatePostalStatementPrintData(data: PostalStatementPrintData): PostalStatementPrintPageData[] {
-  const pageCount = Math.max(1, Math.ceil(data.entries.length / MAX_PRINT_ROWS_PER_PAGE))
-  const baseRowsPerPage = Math.floor(data.entries.length / pageCount)
-  const extraRows = data.entries.length % pageCount
+  const rows = groupPostalStatementEntries(data.entries)
+  const pageCount = Math.max(1, Math.ceil(rows.length / MAX_PRINT_ROWS_PER_PAGE))
+  const baseRowsPerPage = Math.floor(rows.length / pageCount)
+  const extraRows = rows.length % pageCount
   let rowOffset = 0
 
   return Array.from({ length: pageCount }, (_, pageIndex) => {
     const pageRows = baseRowsPerPage + (pageIndex < extraRows ? 1 : 0)
     const pageStart = rowOffset
     rowOffset += pageRows
+    const pageEntries = rows.slice(pageStart, rowOffset).flatMap((row) => row.entries)
     return {
       ...data,
-      entries: data.entries.slice(pageStart, rowOffset),
+      entries: pageEntries,
       pageNumber: pageIndex + 1,
       pageCount,
       rowOffset: pageStart,
@@ -97,26 +118,31 @@ export function PostalStatementPrintPage({
     : t('postal.statement.allDates')
   const isRtlPrintLanguage = printLang.startsWith('ar') || printLang.startsWith('ku')
   const resolvedLogoUrl = resolveWorkspaceLogoSrc(logoUrl)
-  const fillPageHeight = data.entries.length >= 6
+  const groupedEntries = groupPostalStatementEntries(data.entries)
+  const fillPageHeight = groupedEntries.length >= 6
   const cell = 'border border-slate-300 px-1 py-1 align-middle text-center break-words'
   const headerCell = 'border border-slate-300 px-1 py-1.5 align-middle text-center break-words'
   const numericCell = `${cell} tabular-nums whitespace-normal`
   const visibleColumns = POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS.filter((column) => !hiddenFields[column.key])
   const visibleColumnWidthTotal = visibleColumns.reduce((total, column) => total + column.width, 0)
-  const columnCell = (key: typeof POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS[number]['key'], entry: PostalStatementPrintData['entries'][number], index: number) => {
+  const columnCell = (key: typeof POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS[number]['key'], row: PostalStatementPrintRow, index: number) => {
+    const entry = row.entries[0]
     const shipmentId = formatPostalShipmentId({ shipment_number: entry.shipment_number, created_at: entry.shipment_created_at })
     const destination = [
       locationLabel(entry.shipment.governorate, printLang, undefined, locationCatalog),
       locationLabel(entry.shipment.area, printLang, entry.shipment.governorate, locationCatalog),
       entry.shipment.address,
     ].filter(Boolean).join(' · ')
-    const movementLabel = entry.kind === 'settlement' && BigInt(entry.signed_amount) < 0n
-      ? t('postal.statement.printSettlementReceiveFromParty')
-      : t(entry.kind === 'delivery_accrual'
-        ? 'postal.statement.printDeliveryAccrual'
-        : entry.kind === 'delivery_fee'
-          ? 'postal.deliveryFeeCollection'
-          : `postal.statement.${entry.kind}`)
+    const sum = (values: Iterable<string>) => {
+      let total = 0n
+      for (const value of values) total += BigInt(value)
+      return total
+    }
+    const cashMovements = row.entries.filter((movement) => movement.kind !== 'delivery_accrual')
+    const totalDebit = sum(row.entries.map((movement) => movement.debit))
+    const totalCredit = sum(row.entries.map((movement) => movement.credit))
+    const latestMovement = row.entries.at(-1) ?? entry
+    const notes = [...new Set(row.entries.map((movement) => movement.notes).filter((note): note is string => !!note))]
 
     switch (key) {
       case 'row_number':
@@ -144,25 +170,25 @@ export function PostalStatementPrintPage({
         return <td className={numericCell}>{entry.shipment.delivery_fee === null ? '—' : money(entry.shipment.delivery_fee, printLang)}</td>
       case 'cash_movement':
         return <td className={`${numericCell} whitespace-normal`}>
-          {entry.kind === 'delivery_accrual' ? <span className="font-normal text-slate-500">{t('postal.statement.noCashMovement')}</span> : money(entry.signed_amount, printLang)}
+          {cashMovements.length === 0 ? <span className="font-normal text-slate-500">{t('postal.statement.noCashMovement')}</span>
+            : cashMovements.map((movement) => money(movement.signed_amount, printLang)).join(' + ')}
         </td>
       case 'debit':
-        return <td className={numericCell}>{BigInt(entry.debit) === 0n ? '—' : money(entry.debit, printLang)}</td>
+        return <td className={numericCell}>{totalDebit === 0n ? '—' : money(totalDebit.toString(), printLang)}</td>
       case 'credit':
-        return <td className={numericCell}>{BigInt(entry.credit) === 0n ? '—' : money(entry.credit, printLang)}</td>
+        return <td className={numericCell}>{totalCredit === 0n ? '—' : money(totalCredit.toString(), printLang)}</td>
       case 'balance':
-        return <td className={`${numericCell} font-semibold`}>{money(entry.balance, printLang)}</td>
+        return <td className={`${numericCell} font-semibold`}>{money(latestMovement.balance, printLang)}</td>
       case 'pieces':
         return <td className={`${cell} tabular-nums`}>{entry.shipment.pieces === null ? '—' : new Intl.NumberFormat(printLang).format(entry.shipment.pieces)}</td>
       case 'status':
         return <td className={cell}>
-          <div className="line-clamp-2 font-medium">{t(`postal.states.${entry.shipment_state}`)}</div>
-          <div className="mt-0.5 line-clamp-2 text-slate-600">{movementLabel}</div>
+          <div className="line-clamp-2 font-medium">{t(`postal.states.${latestMovement.shipment_state}`)}</div>
         </td>
       case 'notes':
-        return <td className={`${cell} text-slate-600`}><div className="line-clamp-3"><bdi>{entry.notes || '—'}</bdi></div></td>
+        return <td className={`${cell} text-slate-600`}><div className="line-clamp-2"><bdi>{notes.join(' · ') || '—'}</bdi></div></td>
       case 'transaction_date':
-        return <td className={cell}><bdi dir="ltr">{dateOnly(entry.created_at, printLang)}</bdi></td>
+        return <td className={cell}><bdi dir="ltr">{dateOnly(latestMovement.created_at, printLang)}</bdi></td>
     }
   }
   const renderSummaryCells = (kind: 'opening' | 'closing') => {
@@ -246,9 +272,9 @@ export function PostalStatementPrintPage({
         </thead>
         <tbody>
           {data.isFirstPage ? <tr className="bg-slate-50 font-semibold" data-pdf-keep-together>{renderSummaryCells('opening')}</tr> : null}
-          {data.entries.length === 0 ? <tr><td className={`${cell} py-4 text-center text-slate-500`} colSpan={visibleColumns.length}>{t('postal.empty')}</td></tr> : null}
-          {data.entries.map((entry, index) => <tr key={`${entry.kind}:${entry.id}`} className={index % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'} data-pdf-keep-together>
-            {visibleColumns.map((column) => <Fragment key={column.key}>{columnCell(column.key, entry, index)}</Fragment>)}
+          {groupedEntries.length === 0 ? <tr><td className={`${cell} py-4 text-center text-slate-500`} colSpan={visibleColumns.length}>{t('postal.empty')}</td></tr> : null}
+          {groupedEntries.map((row, index) => <tr key={row.shipmentId} className={index % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'} data-pdf-keep-together>
+            {visibleColumns.map((column) => <Fragment key={column.key}>{columnCell(column.key, row, index)}</Fragment>)}
           </tr>)}
           {data.isLastPage ? <tr className="bg-slate-200 font-bold" data-pdf-keep-together>{renderSummaryCells('closing')}</tr> : null}
         </tbody>

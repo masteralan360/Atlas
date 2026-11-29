@@ -30,6 +30,7 @@ import type { PostalShipment, PostalBranch, PostalTransfer } from './domain'
 import {
   emptyPostalLocationCatalog,
   findPostalTariff,
+  formatPostalShipmentId,
   postalTariffOptions,
   type PostalTariffOption,
 } from './domain'
@@ -42,6 +43,10 @@ export function OperationDialog({
   transfer,
   operation,
   titleShipmentId,
+  bulkShipments,
+  bulkDestinationBranchId,
+  bulkProgress,
+  onBulkConfirm,
   onClose,
 }: {
   scope: PostalScope
@@ -49,6 +54,19 @@ export function OperationDialog({
   transfer?: PostalTransfer
   operation: string
   titleShipmentId?: string
+  bulkShipments?: PostalShipment[]
+  bulkDestinationBranchId?: string | null
+  bulkProgress?: {
+    completed: number
+    total: number
+    currentShipment: string | null
+    phase: 'receiving' | 'advancing'
+  } | null
+  onBulkConfirm?: (input: {
+    branch: PostalBranch
+    tariffs: Record<string, PostalTariffOption | null>
+    notes: string
+  }) => Promise<void>
   onClose: () => void
 }) {
   const { t } = useTranslation()
@@ -64,6 +82,9 @@ export function OperationDialog({
   const branchWasManuallySelected = useRef(false)
   const primaryBranch = usePrimaryPostalBranch(scope, needsBranch)
   const [selectedTariff, setSelectedTariff] = useState<PostalTariffOption | null>(null)
+  const [bulkTariffs, setBulkTariffs] = useState<Record<string, PostalTariffOption | null>>({})
+  const isBulkReceive = operation === 'receive' && !!bulkShipments?.length && !!onBulkConfirm
+  const receiveShipments = isBulkReceive ? bulkShipments ?? [shipment] : [shipment]
   const tariffInitialized = useRef(false)
   useEffect(() => {
     if (!locationCatalogQuery.data || tariffInitialized.current) return
@@ -79,6 +100,24 @@ export function OperationDialog({
       ),
     )
   }, [locationCatalogQuery.data, shipment])
+  useEffect(() => {
+    if (!isBulkReceive || !locationCatalogQuery.data) return
+    setBulkTariffs((current) => {
+      const next = { ...current }
+      for (const currentShipment of receiveShipments) {
+        if (Object.prototype.hasOwnProperty.call(next, currentShipment.id)) continue
+        next[currentShipment.id] = findPostalTariff(
+          currentShipment.governorate,
+          currentShipment.area,
+          currentShipment.shipment_size,
+          currentShipment.delivery_fee_tariff ?? currentShipment.delivery_fee,
+          locationCatalogQuery.data,
+          true,
+        )
+      }
+      return next
+    })
+  }, [isBulkReceive, receiveShipments, locationCatalogQuery.data])
   useEffect(() => {
     if (
       !needsBranch ||
@@ -154,16 +193,47 @@ export function OperationDialog({
   )
   const validBranch =
     !!branch?.active &&
+    !(operation === 'receive' && isBulkReceive && bulkDestinationBranchId === branch.id) &&
     (operation !== 'authorize_transfer' ||
       branch.id !== shipment.current_branch_id) &&
     (operation !== 'arrive' || branch.id === transfer?.destination_id)
   const validReceiveFee =
     !!tariff || (shipment.delivery_fee_addon ?? 0) > 0
+  const receiveTariffFor = (currentShipment: PostalShipment) => {
+    const selected = isBulkReceive ? bulkTariffs[currentShipment.id] : selectedTariff
+    const existing = findPostalTariff(
+      currentShipment.governorate,
+      currentShipment.area,
+      currentShipment.shipment_size,
+      currentShipment.delivery_fee_tariff ?? currentShipment.delivery_fee,
+      locationCatalog,
+      true,
+    )
+    const options = postalTariffOptions(
+      currentShipment.governorate,
+      currentShipment.area,
+      locationCatalog,
+    )
+    if (existing && !options.some((option) => option.size === existing.size && option.fee === existing.fee)) {
+      options.push(existing)
+    }
+    return findPostalTariff(
+      currentShipment.governorate,
+      currentShipment.area,
+      selected?.size,
+      selected?.fee,
+      locationCatalog,
+      true,
+    ) ?? (selected === null ? null : existing)
+  }
+  const validBulkReceiveFees = receiveShipments.every((currentShipment) =>
+    !!receiveTariffFor(currentShipment) || (currentShipment.delivery_fee_addon ?? 0) > 0,
+  )
   const valid =
     // Driver selection is disabled and must not block confirmation.
     // (!driverText || !!driver) &&
     (!needsBranch || validBranch) &&
-    (operation !== 'receive' || validReceiveFee) &&
+    (operation !== 'receive' || (isBulkReceive ? validBulkReceiveFees : validReceiveFee)) &&
     (operation !== 'cancel' || notes.trim().length > 0)
   const payload = {
     id: shipment.id,
@@ -183,17 +253,41 @@ export function OperationDialog({
         if (!open && !action.busy) onClose()
       }}
     >
-      <AppDialogContent className="max-w-xl" showCloseButton={!action.busy}>
+      <AppDialogContent className={isBulkReceive ? 'max-w-4xl' : 'max-w-xl'} showCloseButton={!action.busy}>
         <AppDialogHeader>
           <AppDialogTitle>
-            {t(`postal.operations.${operation}`)}
+            {isBulkReceive ? t('postal.bulk.receiveTitle') : t(`postal.operations.${operation}`)}
             {titleShipmentId ? ` (${titleShipmentId})` : ''}
           </AppDialogTitle>
         </AppDialogHeader>
-        <AppDialogBody className="space-y-4">
+        <AppDialogBody className="space-y-4" aria-busy={action.busy}>
           <p className="text-sm text-muted-foreground">
-            {t('postal.operationHint')}
+            {isBulkReceive
+              ? t('postal.bulk.receiveDescription', { count: receiveShipments.length })
+              : t('postal.operationHint')}
           </p>
+          {bulkProgress && (
+            <div className="space-y-2 rounded-lg border bg-muted/20 p-3" role="status" aria-live="polite">
+              <div className="flex items-center gap-2 text-sm font-medium">
+                <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                {t(`postal.bulk.${bulkProgress.phase}Progress`, {
+                  completed: bulkProgress.completed,
+                  total: bulkProgress.total,
+                })}
+              </div>
+              {bulkProgress.currentShipment && (
+                <p className="text-xs text-muted-foreground" dir="ltr">
+                  {bulkProgress.currentShipment}
+                </p>
+              )}
+              <div className="h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                <div
+                  className="h-full rounded-full bg-primary transition-[width]"
+                  style={{ width: `${bulkProgress.total ? Math.min(100, (bulkProgress.completed / bulkProgress.total) * 100) : 0}%` }}
+                />
+              </div>
+            </div>
+          )}
           {operation === 'receive' && locationCatalogQuery.isPending && (
             <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -205,31 +299,80 @@ export function OperationDialog({
               {t('postal.errors.locationsUnavailable')}
             </p>
           )}
-          {needsBranch && (
+          {needsBranch && (!action.busy || !isBulkReceive) && (
             <BranchPicker
               scope={scope}
               value={branch}
               label={t('postal.branch')}
               disabled={action.busy}
+              excludedBranchIds={[
+                ...(operation === 'receive' && bulkDestinationBranchId ? [bulkDestinationBranchId] : []),
+              ]}
               onChange={(value) => {
                 branchWasManuallySelected.current = true
                 setBranch(value)
               }}
             />
           )}
-          {operation === 'receive' && (
-            <ShipmentTariffSelector
-              id="receive-shipment-tariff"
-              options={tariffs}
-              value={tariff}
-              reviewing
-              required={false}
-              allowDeselect
-              disabled={action.busy || !locationCatalogQuery.data}
-              onChange={setSelectedTariff}
-            />
+          {operation === 'receive' && isBulkReceive && !action.busy && bulkDestinationBranchId === branch?.id && (
+            <p className="text-sm text-destructive" role="alert">
+              {t('postal.bulk.unavailableBranch')}
+            </p>
           )}
-          {operation === 'receive' && !validReceiveFee && (
+          {operation === 'receive' && (!isBulkReceive || !action.busy) && (
+            isBulkReceive ? (
+              <div className="space-y-4">
+                {receiveShipments.map((currentShipment) => {
+                  const currentTariff = receiveTariffFor(currentShipment)
+                  let options = postalTariffOptions(currentShipment.governorate, currentShipment.area, locationCatalog)
+                  const existing = findPostalTariff(
+                    currentShipment.governorate,
+                    currentShipment.area,
+                    currentShipment.shipment_size,
+                    currentShipment.delivery_fee_tariff ?? currentShipment.delivery_fee,
+                    locationCatalog,
+                    true,
+                  )
+                  if (existing && !options.some((option) => option.size === existing.size && option.fee === existing.fee)) options = [...options, existing]
+                  return (
+                    <section key={currentShipment.id} className="space-y-3 rounded-xl border p-3 sm:p-4">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <p className="font-semibold" dir="ltr">{formatPostalShipmentId(currentShipment)}</p>
+                        <p className="text-sm text-muted-foreground">{currentShipment.recipient_name}</p>
+                      </div>
+                      <ShipmentTariffSelector
+                        id={`receive-shipment-tariff-${currentShipment.id}`}
+                        options={options}
+                        value={currentTariff}
+                        reviewing
+                        required={false}
+                        allowDeselect
+                        disabled={action.busy || !locationCatalogQuery.data}
+                        onChange={(value) => setBulkTariffs((current) => ({ ...current, [currentShipment.id]: value }))}
+                      />
+                      {!currentTariff && (currentShipment.delivery_fee_addon ?? 0) <= 0 && (
+                        <p className="text-sm text-destructive" role="alert">
+                          {t('postal.validation.receiveFeeOrSizeRequired')}
+                        </p>
+                      )}
+                    </section>
+                  )
+                })}
+              </div>
+            ) : (
+              <ShipmentTariffSelector
+                id="receive-shipment-tariff"
+                options={tariffs}
+                value={tariff}
+                reviewing
+                required={false}
+                allowDeselect
+                disabled={action.busy || !locationCatalogQuery.data}
+                onChange={setSelectedTariff}
+              />
+            )
+          )}
+          {operation === 'receive' && !isBulkReceive && !validReceiveFee && (
             <p className="text-sm text-destructive" role="alert">
               {t('postal.validation.receiveFeeOrSizeRequired')}
             </p>
@@ -298,16 +441,24 @@ export function OperationDialog({
           />
         </AppDialogBody>
         <AppDialogFooter>
-          <Button variant="outline" disabled={action.busy} onClick={onClose}>
+          <Button variant="outline" className="w-full sm:w-auto" disabled={action.busy} onClick={onClose}>
             {t('common.cancel')}
           </Button>
           <Button
+            className="w-full sm:w-auto"
             disabled={action.busy || !valid}
             onClick={() =>
               void action.run(
-                operation + JSON.stringify(payload),
+                isBulkReceive
+                  ? `bulk-receive:${receiveShipments.map((currentShipment) => `${currentShipment.id}:${currentShipment.revision}`).join(',')}`
+                  : operation + JSON.stringify(payload),
                 async (id) => {
-                  await postalCommand(scope, operation, payload, id)
+                  if (isBulkReceive && onBulkConfirm) {
+                    if (!branch) return
+                    await onBulkConfirm({ branch, tariffs: bulkTariffs, notes: notes.trim() })
+                  } else {
+                    await postalCommand(scope, operation, payload, id)
+                  }
                   onClose()
                 },
               )

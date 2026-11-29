@@ -84,15 +84,15 @@ function estimateShipmentPrintRowHeight(
   const tableWidthMm = PAGE_SIZE_MM.widthMm - 12
   const textCells = data.isAdmin
     ? [
-        { value: shipment.organization_name || '', width: tableWidthMm * 0.13 },
-        { value: shipment.recipient_name, width: tableWidthMm * 0.15 },
-        { value: '', width: tableWidthMm * 0.12 },
-        { value: '', width: tableWidthMm * 0.19 },
+        { value: shipment.organization_name || '', width: tableWidthMm * 0.12 },
+        { value: shipment.recipient_name, width: tableWidthMm * 0.14 },
+        { value: '', width: tableWidthMm * 0.11 },
+        { value: '', width: tableWidthMm * 0.17 },
       ]
     : [
-        { value: shipment.recipient_name, width: tableWidthMm * 0.18 },
-        { value: '', width: tableWidthMm * 0.12 },
-        { value: '', width: tableWidthMm * 0.23 },
+        { value: shipment.recipient_name, width: tableWidthMm * 0.17 },
+        { value: '', width: tableWidthMm * 0.11 },
+        { value: '', width: tableWidthMm * 0.21 },
       ]
 
   const translatedStates = ['en', 'ar', 'ku'].map((language) =>
@@ -168,13 +168,14 @@ function PostalShipmentPrintPage({
     ? t('postal.allStatuses')
     : t(`postal.states.${data.status}`)
   const columns = [
-    { key: 'shipment', label: t('postal.shipmentId'), width: data.isAdmin ? '13%' : '15%' },
-    ...(data.isAdmin ? [{ key: 'organization', label: t('postal.organizationName'), width: '13%' }] : []),
-    { key: 'recipient', label: t('postal.recipient_name'), width: data.isAdmin ? '15%' : '18%' },
-    { key: 'phone', label: t('postal.recipientPhoneNumber'), width: data.isAdmin ? '13%' : '14%' },
-    { key: 'status', label: t('postal.status'), width: '12%' },
-    { key: 'destination', label: t('postal.destination'), width: data.isAdmin ? '19%' : '23%' },
-    { key: 'cod', label: t('postal.codAmount'), width: '15%' },
+    { key: 'shipment', label: t('postal.shipmentId'), width: data.isAdmin ? '12%' : '14%' },
+    ...(data.isAdmin ? [{ key: 'organization', label: t('postal.organizationName'), width: '12%' }] : []),
+    { key: 'recipient', label: t('postal.recipient_name'), width: data.isAdmin ? '14%' : '17%' },
+    { key: 'phone', label: t('postal.recipientPhoneNumber'), width: data.isAdmin ? '12%' : '13%' },
+    { key: 'status', label: t('postal.status'), width: '11%' },
+    { key: 'destination', label: t('postal.destination'), width: data.isAdmin ? '17%' : '21%' },
+    { key: 'cod', label: t('postal.codAmount'), width: data.isAdmin ? '10%' : '11%' },
+    { key: 'deliveryFee', label: t('postal.deliveryFee'), width: data.isAdmin ? '12%' : '13%' },
   ]
   const cards = [
     {
@@ -299,6 +300,11 @@ function PostalShipmentPrintPage({
                 </td>
                 <td className="border border-slate-300 px-1.5 py-1.5 align-middle whitespace-nowrap text-end tabular-nums" dir="ltr">
                   {new Intl.NumberFormat(printLang).format(shipment.cod_amount)} {t('postal.iqd')}
+                </td>
+                <td className="border border-slate-300 px-1.5 py-1.5 align-middle whitespace-nowrap text-end tabular-nums" dir="ltr">
+                  {shipment.delivery_fee == null
+                    ? '—'
+                    : `${new Intl.NumberFormat(printLang).format(shipment.delivery_fee)} ${t('postal.iqd')}`}
                 </td>
               </tr>
             ))}

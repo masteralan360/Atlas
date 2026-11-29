@@ -284,6 +284,53 @@ function normalizeShipment(row: PostalShipment): PostalShipment {
     delivery_fee_addon: deliveryFeeAddon,
   }
 }
+
+export interface PostalShipmentTransitionContext {
+  shipment: PostalShipment
+  transfer?: PostalTransfer
+}
+
+export async function fetchPostalShipmentTransitionContext(
+  scope: PostalScope,
+  shipmentId: string,
+  signal?: AbortSignal,
+): Promise<PostalShipmentTransitionContext> {
+  return tracked(
+    scope,
+    ['postal_shipments', 'postal_transfers'],
+    signal,
+    async () => {
+      const { data: shipmentRow, error: shipmentError } = await supabase
+        .from('postal_shipments')
+        .select('*')
+        .eq('workspace_id', scope.workspaceId)
+        .eq('id', shipmentId)
+        .is('deleted_at', null)
+        .abortSignal(signal ?? new AbortController().signal)
+        .maybeSingle()
+      if (shipmentError) return { data: null, error: shipmentError }
+      if (!shipmentRow) return { data: null, error: new Error('postal_unavailable') }
+
+      const { data: transferRows, error: transferError } = await supabase
+        .from('postal_transfers')
+        .select('*')
+        .eq('workspace_id', scope.workspaceId)
+        .eq('shipment_id', shipmentId)
+        .in('status', ['authorized', 'dispatched'])
+        .abortSignal(signal ?? new AbortController().signal)
+      if (transferError) return { data: null, error: transferError }
+      const activeTransfer = transferRows?.[0] as PostalTransfer | undefined
+      return {
+        data: {
+          shipment: normalizeShipment(shipmentRow as PostalShipment),
+          ...(activeTransfer ? { transfer: activeTransfer } : {}),
+        },
+        error: null,
+      }
+    },
+    () => 1,
+  )
+}
 function normalizePostalCodActivityPage(value: unknown): PostalPage<PostalCodRecord> {
   if (!value || typeof value !== 'object')
     throw new Error('postal_invalid_result')
@@ -937,6 +984,12 @@ export async function postalCommand<T>(
       )
     }
   }
+  if (command === 'deliver') {
+    const shipmentId = (payload as { id?: unknown }).id
+    if (typeof shipmentId === 'string') {
+      await refreshPostalRecipientPaymentCache(scope, [shipmentId])
+    }
+  }
   await queryClient.invalidateQueries({
     queryKey: ['generate_qr_batch', 'set_qr_batch_active', 'delete_qr_batch'].includes(command)
       ? queryKeys.postal.qrBatches(scope.workspaceId)
@@ -950,6 +1003,75 @@ export async function postalCommand<T>(
     window.dispatchEvent(new CustomEvent('payment-transactions:changed'))
   }
   return data as T
+}
+
+export async function refreshPostalRecipientPaymentCache(
+  scope: PostalScope,
+  shipmentIds: string[],
+) {
+  const ids = [...new Set(shipmentIds.filter(Boolean))]
+  if (!ids.length) return
+
+  try {
+    for (let start = 0; start < ids.length; start += 100) {
+      const batch = ids.slice(start, start + 100)
+      const { data, error } = await supabase
+        .from('payment_transactions')
+        .select('*')
+        .eq('workspace_id', scope.workspaceId)
+        .eq('source_module', 'postal_service')
+        .eq('source_type', 'postal_cod')
+        .in('source_record_id', batch)
+      if (error) throw error
+      if (!data?.length) continue
+
+      const syncedAt = new Date().toISOString()
+      const transactions = data.map((row) => ({
+        ...toCamelCase(row as Record<string, unknown>),
+        syncStatus: 'synced',
+        lastSyncedAt: syncedAt,
+      })) as unknown as PaymentTransaction[]
+      await db.transaction('rw', db.payment_transactions, async () => {
+        for (const transaction of transactions) {
+          const cached = await db.payment_transactions.get(transaction.id)
+          if (
+            cached?.syncStatus === 'pending' ||
+            cached?.syncStatus === 'conflict' ||
+            (cached && cached.version > transaction.version)
+          ) continue
+          await db.payment_transactions.put(transaction)
+        }
+      })
+    }
+  } catch (cacheError) {
+    console.warn(
+      '[Postal] Recipient payments committed; local cache refresh failed',
+      cacheError,
+    )
+  }
+
+  window.dispatchEvent(new CustomEvent('payment-transactions:changed'))
+}
+
+export async function postalBulkAdvanceCommand<T>(
+  scope: PostalScope,
+  command: string,
+  payload: object,
+  requestId: string,
+): Promise<T> {
+  const { data, error } = await supabase.rpc('postal_bulk_advance_step', {
+    p_command: command,
+    p_payload: { ...payload, workspace_id: scope.workspaceId },
+    p_request_id: requestId,
+  })
+  if (error) throw error
+  return data as T
+}
+
+export async function refreshPostalData(scope: PostalScope) {
+  await queryClient.invalidateQueries({
+    queryKey: queryKeys.postal.all(scope.workspaceId),
+  })
 }
 
 export async function setPostalShipmentArchived(

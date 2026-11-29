@@ -32,6 +32,12 @@ import {
   Archive,
   RotateCcw,
   Trash2,
+  ListChecks,
+  X,
+  ArrowRight,
+  ShieldCheck,
+  CircleAlert,
+  CheckCircle2,
 } from 'lucide-react'
 import {
   AppDialog,
@@ -47,6 +53,8 @@ import {
   SelectValue,
   SelectContent,
   SelectItem,
+  Checkbox,
+  Label,
   Table,
   TableBody,
   TableCell,
@@ -76,8 +84,13 @@ import {
   resolvePostalQr,
   getPostalOrganization,
   postalCommand,
+  postalBulkAdvanceCommand,
+  fetchPostalShipmentTransitionContext,
+  refreshPostalRecipientPaymentCache,
+  refreshPostalData,
 } from '@/local-db/postal'
 import type { PostalSummaryInput } from '@/local-db/postal'
+import type { PostalShipmentTransitionContext } from '@/local-db/postal'
 import { PostalDashboardCards } from '@/postal/PostalDashboardCards'
 import { ShipmentArchiveDialog } from '@/postal/ShipmentArchiveDialog'
 import { ShipmentRestoreDialog } from '@/postal/ShipmentRestoreDialog'
@@ -95,8 +108,10 @@ import {
   type PostalBranch,
   type PostalOrganization,
   type PostalCodRecord,
+  type PostalTariffOption,
+  type PostalTransfer,
 } from '@/postal/domain'
-import { PostalLoading, PostalError } from '@/postal/shared'
+import { BranchPicker, PostalLoading, PostalError } from '@/postal/shared'
 import { CreateShipmentFlow } from '@/postal/CreateShipmentFlow'
 import {
   AddAllGovernoratesDialog,
@@ -155,6 +170,59 @@ function formatCodIqd(value: string, language: string, currency: string) {
   return `${new Intl.NumberFormat(language).format(BigInt(value))} ${currency}`
 }
 
+const bulkAdvanceTargets: Partial<Record<PostalState, PostalState[]>> = {
+  draft: ['received', 'in_transit', 'arrived', 'out_for_delivery', 'postponed', 'delivered'],
+  received: ['in_transit', 'arrived', 'out_for_delivery', 'postponed', 'delivered'],
+  in_transit: ['arrived', 'out_for_delivery', 'postponed', 'delivered'],
+  arrived: ['out_for_delivery', 'postponed', 'delivered'],
+  out_for_delivery: ['postponed', 'delivered'],
+  postponed: ['out_for_delivery', 'delivered'],
+}
+
+type BulkAdvancePlan = {
+  shipments: PostalShipmentPageRow[]
+  sourceState: PostalState
+  targetState: PostalState
+  destinationBranch: PostalBranch | null
+}
+type BulkAdvanceFailure = {
+  shipment: PostalShipment
+  lastState: PostalState
+  reasonKey: string
+}
+type BulkAdvanceSummary = {
+  targetState: PostalState
+  successful: PostalShipment[]
+  failed: BulkAdvanceFailure[]
+}
+type BulkAdvanceProgress = {
+  completed: number
+  total: number
+  currentShipment: string | null
+  phase: 'receiving' | 'advancing'
+}
+
+function postalBulkErrorKey(error: unknown) {
+  const message = error && typeof error === 'object' && 'message' in error
+    ? String(error.message)
+    : ''
+  if (message.includes('stale_shipment')) return 'stale'
+  if (message.includes('invalid_transition')) return 'invalidTransition'
+  if (message.includes('invalid_tariff') || message.includes('tariff_required')) return 'invalidTariff'
+  if (message.includes('branch_unavailable')) return 'failed'
+  return 'failed'
+}
+
+function bulkTargetNeedsDestination(
+  source: PostalState | null,
+  target: PostalState | '',
+  hasShipmentWithoutAuthorizedTransfer: boolean,
+) {
+  return (source === 'draft' && (target === 'in_transit' || target === 'arrived')) ||
+    (source === 'received' && hasShipmentWithoutAuthorizedTransfer &&
+      (target === 'in_transit' || target === 'arrived'))
+}
+
 export default function PostalServicePage({ accountStatement = false, qrBatches = false }: { accountStatement?: boolean; qrBatches?: boolean }) {
   const { t, i18n } = useTranslation()
   const scope = usePostalScope()
@@ -198,6 +266,24 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   } | null>(null)
   const [restoreTarget, setRestoreTarget] = useState<PostalShipment | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<PostalShipment | null>(null)
+  const [bulkSelectionMode, setBulkSelectionMode] = useState(false)
+  const [bulkShipmentsById, setBulkShipmentsById] = useState<Record<string, PostalShipmentPageRow>>({})
+  const [bulkAdvanceOpen, setBulkAdvanceOpen] = useState(false)
+  const [bulkTargetState, setBulkTargetState] = useState<PostalState | ''>('')
+  const [bulkDestinationBranch, setBulkDestinationBranch] = useState<PostalBranch | null>(null)
+  const [bulkPreflightContexts, setBulkPreflightContexts] = useState<Record<string, PostalShipmentTransitionContext>>({})
+  const [bulkPreflightLoading, setBulkPreflightLoading] = useState(false)
+  const [bulkPlan, setBulkPlan] = useState<BulkAdvancePlan | null>(null)
+  const [bulkReceiveOpen, setBulkReceiveOpen] = useState(false)
+  const [bulkProgressOpen, setBulkProgressOpen] = useState(false)
+  const [bulkProgress, setBulkProgress] = useState<BulkAdvanceProgress | null>(null)
+  const [bulkSummary, setBulkSummary] = useState<BulkAdvanceSummary | null>(null)
+  const bulkRunRef = useRef(false)
+  const selectedBulkShipments = Object.values(bulkShipmentsById)
+  const selectedBulkState = selectedBulkShipments[0]?.state ?? null
+  const bulkNeedsNewTransfer = selectedBulkShipments.some(
+    (shipment) => bulkPreflightContexts[shipment.id]?.transfer?.status !== 'authorized',
+  )
   const [scanner, setScanner] = useState(false)
   const scannedId = useRef<string | null>(null)
   const [autoScanReceiveShipment, setAutoScanReceiveShipment] = useState<
@@ -221,6 +307,13 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   const [organization, setOrganization] = useState<PostalOrganization | null>(
     null,
   )
+  useEffect(() => {
+    if (tab === 'shipments') return
+    setBulkSelectionMode(false)
+    setBulkShipmentsById({})
+    setBulkPreflightContexts({})
+    setBulkAdvanceOpen(false)
+  }, [tab])
   useEffect(() => {
     let current = true
     autoScanEnabledRef.current = false
@@ -745,6 +838,274 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
       setPreparingShipmentPrint(false)
     }
   }
+  const executeBulkAdvance = async (
+    plan: BulkAdvancePlan,
+    receiveInput?: { branch: PostalBranch; tariffs: Record<string, PostalTariffOption | null>; notes: string },
+  ) => {
+    if (bulkRunRef.current) return
+    bulkRunRef.current = true
+    const successful: PostalShipment[] = []
+    const failed: BulkAdvanceFailure[] = []
+    const pendingAdvance: Array<{
+      selectedShipment: PostalShipmentPageRow
+      cursor: { shipment: PostalShipment; transfer?: PostalTransfer }
+    }> = []
+    setBulkProgress({
+      completed: 0,
+      total: plan.shipments.length,
+      currentShipment: null,
+      phase: plan.sourceState === 'draft' ? 'receiving' : 'advancing',
+    })
+    const recordFailure = async (
+      selectedShipment: PostalShipmentPageRow,
+      cursor: { shipment: PostalShipment; transfer?: PostalTransfer },
+      error: unknown,
+    ) => {
+      try {
+        cursor.shipment = (await fetchPostalShipmentTransitionContext(scope, selectedShipment.id)).shipment
+      } catch {
+        // Keep the last confirmed shipment snapshot when the status cannot be reloaded.
+      }
+      failed.push({
+        shipment: selectedShipment,
+        lastState: cursor.shipment.state,
+        reasonKey: postalBulkErrorKey(error),
+      })
+    }
+    const applyStep = async (
+      cursor: { shipment: PostalShipment; transfer?: PostalTransfer },
+      command: string,
+      expectedState: PostalState,
+      fields: Record<string, unknown> = {},
+    ) => {
+      if (cursor.shipment.state !== expectedState) {
+        throw new Error('postal_invalid_transition')
+      }
+      const updatedShipment = await postalBulkAdvanceCommand<PostalShipment>(
+        scope,
+        command,
+        {
+          id: cursor.shipment.id,
+          revision: cursor.shipment.revision,
+          expected_state: cursor.shipment.state,
+          ...fields,
+        },
+        crypto.randomUUID(),
+      )
+      if (!updatedShipment || typeof updatedShipment.state !== 'string') {
+        throw new Error('postal_invalid_result')
+      }
+      cursor.shipment = updatedShipment
+    }
+    const advanceRemainder = async (cursor: { shipment: PostalShipment; transfer?: PostalTransfer }) => {
+      while (cursor.shipment.state !== plan.targetState) {
+        if (cursor.shipment.state === 'received') {
+          if (!cursor.transfer) {
+            if (plan.targetState !== 'in_transit' && plan.targetState !== 'arrived') {
+              await applyStep(cursor, 'out_for_delivery', 'received', { notes: '' })
+              continue
+            }
+            const branchId = plan.destinationBranch?.id
+            if (!branchId) throw new Error('postal_invalid_transition')
+            await applyStep(cursor, 'authorize_transfer', 'received', { branch_id: branchId })
+            cursor.transfer = { status: 'authorized', destination_id: branchId } as PostalTransfer
+            continue
+          }
+          if (cursor.transfer.status !== 'authorized') throw new Error('postal_invalid_transition')
+          await applyStep(cursor, 'dispatch', 'received')
+          cursor.transfer = { ...cursor.transfer, status: 'dispatched' }
+          continue
+        }
+        if (cursor.shipment.state === 'in_transit') {
+          const branchId = cursor.transfer?.destination_id
+          if (!branchId || cursor.transfer?.status !== 'dispatched') {
+            throw new Error('postal_invalid_transition')
+          }
+          await applyStep(cursor, 'arrive', 'in_transit', { branch_id: branchId, notes: '' })
+          cursor.transfer = { ...cursor.transfer, status: 'arrived' }
+          continue
+        }
+        if (cursor.shipment.state === 'arrived') {
+          await applyStep(cursor, 'out_for_delivery', 'arrived', { notes: '' })
+          continue
+        }
+        if (cursor.shipment.state === 'postponed') {
+          if (cursor.transfer?.status === 'authorized') {
+            await applyStep(cursor, 'dispatch', 'postponed')
+            cursor.transfer = { ...cursor.transfer, status: 'dispatched' }
+            continue
+          }
+          await applyStep(cursor, 'out_for_delivery', 'postponed', { notes: '' })
+          continue
+        }
+        if (cursor.shipment.state === 'out_for_delivery') {
+          await applyStep(
+            cursor,
+            plan.targetState === 'postponed' ? 'postpone_delivery' : 'deliver',
+            'out_for_delivery',
+            { notes: '' },
+          )
+          continue
+        }
+        throw new Error('postal_invalid_transition')
+      }
+      return cursor.shipment
+    }
+    try {
+      if (plan.sourceState === 'draft') {
+        for (let index = 0; index < plan.shipments.length; index += 1) {
+          const selectedShipment = plan.shipments[index]
+          const cursor: { shipment: PostalShipment; transfer?: PostalTransfer } = {
+            shipment: selectedShipment,
+          }
+          setBulkProgress({
+            completed: index,
+            total: plan.shipments.length,
+            currentShipment: formatPostalShipmentId(selectedShipment),
+            phase: 'receiving',
+          })
+          try {
+            const context = await fetchPostalShipmentTransitionContext(scope, selectedShipment.id)
+            cursor.shipment = context.shipment
+            cursor.transfer = context.transfer
+            if (cursor.shipment.state !== plan.sourceState) throw new Error('postal_stale_shipment')
+            if (!receiveInput) throw new Error('postal_invalid_transition')
+            const selectedTariff = receiveInput.tariffs[cursor.shipment.id] ?? null
+            await applyStep(cursor, 'receive', 'draft', {
+              branch_id: receiveInput.branch.id,
+              tariff_size: selectedTariff?.size,
+              delivery_fee: selectedTariff?.fee,
+              delivery_fee_addon: cursor.shipment.delivery_fee_addon ?? 0,
+              notes: receiveInput.notes,
+            })
+            if (plan.targetState === 'received') successful.push(cursor.shipment)
+            else pendingAdvance.push({ selectedShipment, cursor })
+          } catch (error) {
+            await recordFailure(selectedShipment, cursor, error)
+          }
+          setBulkProgress({
+            completed: index + 1,
+            total: plan.shipments.length,
+            currentShipment: index + 1 < plan.shipments.length
+              ? formatPostalShipmentId(plan.shipments[index + 1])
+              : null,
+            phase: 'receiving',
+          })
+        }
+      }
+
+      const advancementShipments = plan.sourceState === 'draft'
+        ? pendingAdvance
+        : plan.shipments.map((selectedShipment) => ({ selectedShipment, cursor: null }))
+      for (let index = 0; index < advancementShipments.length; index += 1) {
+        const entry = advancementShipments[index]
+        const selectedShipment = entry.selectedShipment
+        const cursor: { shipment: PostalShipment; transfer?: PostalTransfer } = entry.cursor ?? {
+          shipment: selectedShipment,
+        }
+        setBulkProgress({
+          completed: index,
+          total: advancementShipments.length,
+          currentShipment: formatPostalShipmentId(selectedShipment),
+          phase: 'advancing',
+        })
+        try {
+          const context = await fetchPostalShipmentTransitionContext(scope, selectedShipment.id)
+          const expectedState = entry.cursor ? 'received' : plan.sourceState
+          if (context.shipment.state !== expectedState) throw new Error('postal_stale_shipment')
+          cursor.shipment = context.shipment
+          cursor.transfer = context.transfer
+          successful.push(await advanceRemainder(cursor))
+        } catch (error) {
+          await recordFailure(selectedShipment, cursor, error)
+        }
+        setBulkProgress({
+          completed: index + 1,
+          total: advancementShipments.length,
+          currentShipment: index + 1 < advancementShipments.length
+            ? formatPostalShipmentId(advancementShipments[index + 1].selectedShipment)
+            : null,
+          phase: 'advancing',
+        })
+      }
+    } finally {
+      bulkRunRef.current = false
+      await refreshPostalRecipientPaymentCache(
+        scope,
+        [
+          ...successful
+            .filter((currentShipment) => currentShipment.state === 'delivered')
+            .map((currentShipment) => currentShipment.id),
+          ...failed
+            .filter((failure) => failure.lastState === 'delivered')
+            .map((failure) => failure.shipment.id),
+        ],
+      )
+      try {
+        await refreshPostalData(scope)
+      } catch {
+        // The transition calls already invalidate per-step server state;
+        // retain the completion summary if the final list refresh is delayed.
+      }
+      setBulkProgressOpen(false)
+      setBulkSummary({ targetState: plan.targetState, successful, failed })
+      setBulkShipmentsById({})
+      setBulkSelectionMode(false)
+      setBulkPlan(null)
+      setBulkTargetState('')
+      setBulkDestinationBranch(null)
+      setBulkPreflightContexts({})
+    }
+  }
+  const openBulkAdvanceDialog = async () => {
+    if (bulkPreflightLoading || !selectedBulkShipments.length || !selectedBulkState) return
+    setBulkPreflightLoading(true)
+    try {
+      const fetched: Array<{
+        selected: PostalShipmentPageRow
+        context: PostalShipmentTransitionContext
+      }> = []
+      for (let start = 0; start < selectedBulkShipments.length; start += 10) {
+        const batch = await Promise.all(selectedBulkShipments.slice(start, start + 10).map(async (shipment) => ({
+          selected: shipment,
+          context: await fetchPostalShipmentTransitionContext(scope, shipment.id),
+        })))
+        fetched.push(...batch)
+      }
+      if (fetched.some(({ context }) => context.shipment.state !== selectedBulkState)) {
+        toast({
+          title: t('common.error'),
+          description: t('postal.errors.stale'),
+          variant: 'destructive',
+        })
+        setBulkSelectionMode(false)
+        setBulkShipmentsById({})
+        setBulkPreflightContexts({})
+        await refreshPostalData(scope)
+        return
+      }
+      setBulkPreflightContexts(Object.fromEntries(
+        fetched.map(({ context }) => [context.shipment.id, context]),
+      ))
+      setBulkShipmentsById(Object.fromEntries(
+        fetched.map(({ selected, context }) => [selected.id, {
+          ...selected,
+          ...context.shipment,
+        }]),
+      ))
+      setBulkTargetState('')
+      setBulkDestinationBranch(null)
+      setBulkAdvanceOpen(true)
+    } catch {
+      toast({
+        title: t('common.error'),
+        description: t('postal.errors.failed'),
+        variant: 'destructive',
+      })
+    } finally {
+      setBulkPreflightLoading(false)
+    }
+  }
   const bounds = usePaginationBounds({
     ...pagination,
     totalCount: query.data?.total,
@@ -755,6 +1116,41 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     if (tab === 'addAreas') return []
     if (tab === 'shipments')
       return [
+        ...(bulkSelectionMode
+          ? [{
+              id: 'bulkSelection',
+              header: t('postal.bulk.selection'),
+              cell: ({ row }) => {
+                const shipment = row.original as PostalShipmentPageRow
+                const checked = Object.prototype.hasOwnProperty.call(bulkShipmentsById, shipment.id)
+                const lockedToDifferentState = selectedBulkState !== null && selectedBulkState !== shipment.state
+                return (
+                  <Checkbox
+                    checked={checked}
+                    disabled={(!checked && lockedToDifferentState) || query.isFetching}
+                    aria-label={t('postal.bulk.selectShipment', { shipment: formatPostalShipmentId(shipment) })}
+                    onCheckedChange={(value) => {
+                      if (value === true) {
+                        setBulkPreflightContexts({})
+                        setBulkShipmentsById((current) => {
+                          const first = Object.values(current)[0]
+                          if (first && first.state !== shipment.state) return current
+                          return { ...current, [shipment.id]: shipment }
+                        })
+                      } else {
+                        setBulkPreflightContexts({})
+                        setBulkShipmentsById((current) => {
+                          const next = { ...current }
+                          delete next[shipment.id]
+                          return next
+                        })
+                      }
+                    }}
+                  />
+                )
+              },
+            } satisfies ColumnDef<Row>]
+          : []),
         {
           id: 'shipmentId',
           header: t('postal.shipmentId'),
@@ -1110,6 +1506,10 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     navigate,
     scope.role,
     shipmentAction.busy,
+    bulkSelectionMode,
+    bulkShipmentsById,
+    selectedBulkState,
+    query.isFetching,
   ])
   const table = useReactTable({
     data: query.data?.rows ?? [],
@@ -1139,6 +1539,81 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     { key: 'cod', icon: Wallet },
     ...(canReadPostalStatement(scope) ? [{ key: 'accountStatement', icon: FileText }] : []),
   ] as const
+  const renderBulkSummaryShipment = (
+    shipment: PostalShipment,
+    failure?: { lastState: PostalState; reasonKey: string },
+  ) => {
+    const shipmentId = formatPostalShipmentId(shipment)
+    const displayState = failure?.lastState ?? shipment.state
+    const destination = [
+      locationLabel(shipment.governorate, i18n.language, undefined, locationCatalog),
+      locationLabel(shipment.area, i18n.language, shipment.governorate, locationCatalog),
+    ].filter(Boolean).join(', ')
+
+    return (
+      <li key={shipment.id} className="grid gap-3 rounded-lg border bg-card p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+        <div className="min-w-0 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold" dir="ltr">{shipmentId}</span>
+            <span className={`rounded-full px-2 py-1 text-xs font-medium ${postalStatusClasses[displayState]}`}>
+              {t(`postal.states.${displayState}`)}
+            </span>
+          </div>
+          <p className="break-words font-medium">{shipment.recipient_name}</p>
+          {failure && (
+            <p className="text-xs text-destructive">
+              {t('postal.bulk.failedAtStatus', { status: t(`postal.states.${failure.lastState}`) })}
+              {' · '}{t(`postal.errors.${failure.reasonKey}`)}
+            </p>
+          )}
+          <dl className="grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
+            <div className="min-w-0">
+              <dt className="text-muted-foreground">{t('postal.recipientPhoneNumber')}</dt>
+              <dd className="mt-0.5 break-all font-medium" dir="ltr">{shipment.primary_phone}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-muted-foreground">{t('postal.destination')}</dt>
+              <dd className="mt-0.5 break-words font-medium">{destination}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-muted-foreground">{t('postal.codAmount')}</dt>
+              <dd className="mt-0.5 font-medium tabular-nums" dir="ltr">
+                {new Intl.NumberFormat(i18n.language).format(shipment.cod_amount)}
+              </dd>
+            </div>
+            {shipment.delivery_fee !== null && shipment.delivery_fee !== undefined && (
+              <div className="min-w-0">
+                <dt className="text-muted-foreground">{t('postal.deliveryFee')}</dt>
+                <dd className="mt-0.5 font-medium tabular-nums" dir="ltr">
+                  {new Intl.NumberFormat(i18n.language).format(shipment.delivery_fee)} {t('postal.iqd')}
+                </dd>
+              </div>
+            )}
+            {shipment.address && (
+              <div className="min-w-0 sm:col-span-2">
+                <dt className="text-muted-foreground">{t('postal.address')}</dt>
+                <dd className="mt-0.5 break-words font-medium">{shipment.address}</dd>
+              </div>
+            )}
+          </dl>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="w-full gap-2 sm:w-auto"
+          aria-label={`${t('postal.shipmentDetails')} ${shipmentId}`}
+          onClick={() => {
+            setBulkSummary(null)
+            navigate(`/post-service/shipments/${shipmentId}`)
+          }}
+        >
+          <Eye className="h-4 w-4" aria-hidden="true" />
+          {t('postal.view')}
+        </Button>
+      </li>
+    )
+  }
   return (
     <div className="w-full min-w-0 space-y-5 p-3 sm:p-6">
       <header className="flex flex-wrap items-start justify-between gap-4">
@@ -1261,6 +1736,47 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
           )}
           {tab === 'shipments' && !accountStatement && !qrBatches && (
             <>
+              {scope.role === 'admin' && !bulkSelectionMode && (
+                <Button
+                  variant="outline"
+                  disabled={query.isFetching || bulkRunRef.current}
+                  onClick={() => {
+                    setBulkShipmentsById({})
+                    setBulkPreflightContexts({})
+                    setBulkSelectionMode(true)
+                  }}
+                >
+                  <ListChecks className="me-2 h-4 w-4" />
+                  {t('postal.bulk.start')}
+                </Button>
+              )}
+              {scope.role === 'admin' && bulkSelectionMode && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 p-2">
+                  <span className="px-2 text-sm font-semibold tabular-nums" aria-live="polite">
+                    {t('postal.bulk.selectedCount', { count: selectedBulkShipments.length })}
+                  </span>
+                  <Button
+                    disabled={selectedBulkShipments.length === 0 || query.isFetching || bulkPreflightLoading}
+                    onClick={() => void openBulkAdvanceDialog()}
+                  >
+                    {bulkPreflightLoading
+                      ? <Loader2 className="me-2 h-4 w-4 animate-spin" />
+                      : <ArrowRight className="me-2 h-4 w-4" />}
+                    {t('postal.bulk.advance')}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setBulkSelectionMode(false)
+                      setBulkShipmentsById({})
+                      setBulkPreflightContexts({})
+                    }}
+                  >
+                    <X className="me-2 h-4 w-4" />
+                    {t('postal.bulk.exit')}
+                  </Button>
+                </div>
+              )}
               {scope.role === 'admin' && (
                 <Button variant="outline" onClick={() => setArchivesOpen(true)}>
                   <Archive className="me-2 h-4 w-4" />
@@ -1426,6 +1942,210 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
           </div>
         )}
       </div>}
+      {scope.role === 'admin' && (
+        <AppDialog
+          open={bulkAdvanceOpen}
+          onOpenChange={(open) => {
+            if (!open && !bulkRunRef.current) setBulkAdvanceOpen(false)
+          }}
+        >
+          <AppDialogContent className="max-w-xl">
+            <AppDialogHeader>
+              <AppDialogTitle className="flex items-center gap-2">
+                <ShieldCheck className="h-5 w-5 text-primary" />
+                {t('postal.bulk.dialogTitle')}
+              </AppDialogTitle>
+            </AppDialogHeader>
+            <AppDialogBody className="space-y-4">
+              <div className="rounded-lg border bg-muted/30 p-3">
+                <p className="text-sm font-semibold">
+                  {t('postal.bulk.selectedCount', { count: selectedBulkShipments.length })}
+                </p>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  {selectedBulkState
+                    ? t('postal.bulk.currentStatus', { status: t(`postal.states.${selectedBulkState}`) })
+                    : t('postal.bulk.noSelection')}
+                </p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="postal-bulk-target">{t('postal.bulk.targetStatus')} *</Label>
+                <Select
+                  value={bulkTargetState}
+                  onValueChange={(value) => {
+                    setBulkTargetState(value as PostalState)
+                    setBulkDestinationBranch(null)
+                  }}
+                  disabled={!selectedBulkState}
+                >
+                  <SelectTrigger id="postal-bulk-target" aria-label={t('postal.bulk.targetStatus')}>
+                    <SelectValue placeholder={t('postal.bulk.selectTarget')} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(selectedBulkState ? bulkAdvanceTargets[selectedBulkState] ?? [] : []).map((target) => (
+                      <SelectItem key={target} value={target}>
+                        {t(`postal.states.${target}`)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {selectedBulkState && !(bulkAdvanceTargets[selectedBulkState]?.length) && (
+                  <p className="text-sm text-muted-foreground">{t('postal.bulk.noTargets')}</p>
+                )}
+              </div>
+              {bulkTargetNeedsDestination(selectedBulkState, bulkTargetState, bulkNeedsNewTransfer) && (
+                <BranchPicker
+                  scope={scope}
+                  value={bulkDestinationBranch}
+                  label={t('postal.bulk.destinationBranch')}
+                  excludedBranchIds={selectedBulkShipments
+                    .filter((currentShipment) => bulkPreflightContexts[currentShipment.id]?.transfer?.status !== 'authorized')
+                    .map((currentShipment) => currentShipment.current_branch_id)
+                    .filter((branchId): branchId is string => !!branchId)}
+                  onChange={setBulkDestinationBranch}
+                />
+              )}
+              <p className="flex items-start gap-2 rounded-lg border border-primary/20 bg-primary/5 p-3 text-sm text-muted-foreground">
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                {t('postal.bulk.sequentialHint')}
+              </p>
+            </AppDialogBody>
+            <AppDialogFooter>
+              <Button variant="outline" className="w-full sm:w-auto" onClick={() => setBulkAdvanceOpen(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                className="w-full sm:w-auto"
+                disabled={
+                  !selectedBulkState ||
+                  !bulkTargetState ||
+                  !(bulkAdvanceTargets[selectedBulkState]?.includes(bulkTargetState)) ||
+                  (bulkTargetNeedsDestination(selectedBulkState, bulkTargetState, bulkNeedsNewTransfer) && !bulkDestinationBranch)
+                }
+                onClick={() => {
+                  if (!selectedBulkState || !bulkTargetState) return
+                  const plan: BulkAdvancePlan = {
+                    shipments: [...selectedBulkShipments],
+                    sourceState: selectedBulkState,
+                    targetState: bulkTargetState,
+                    destinationBranch: bulkDestinationBranch,
+                  }
+                  setBulkPlan(plan)
+                  setBulkAdvanceOpen(false)
+                  if (selectedBulkState === 'draft') {
+                    setBulkReceiveOpen(true)
+                  } else {
+                    setBulkProgressOpen(true)
+                    void executeBulkAdvance(plan)
+                  }
+                }}
+              >
+                <ArrowRight className="me-2 h-4 w-4" />
+                {t('postal.bulk.confirmAdvance')}
+              </Button>
+            </AppDialogFooter>
+          </AppDialogContent>
+        </AppDialog>
+      )}
+      {scope.role === 'admin' && bulkReceiveOpen && bulkPlan && bulkPlan.shipments[0] && (
+        <OperationDialog
+          scope={scope}
+          shipment={bulkPlan.shipments[0]}
+          operation="receive"
+          bulkShipments={bulkPlan.shipments}
+          bulkDestinationBranchId={bulkPlan.destinationBranch?.id}
+          bulkProgress={bulkProgress}
+          onBulkConfirm={(input) => executeBulkAdvance(bulkPlan, input)}
+          onClose={() => {
+            setBulkReceiveOpen(false)
+            if (!bulkRunRef.current && !bulkSummary) setBulkPlan(null)
+          }}
+        />
+      )}
+      {scope.role === 'admin' && (
+        <AppDialog
+          open={bulkProgressOpen}
+          onOpenChange={(open) => {
+            if (!open && !bulkRunRef.current) setBulkProgressOpen(false)
+          }}
+        >
+          <AppDialogContent className="max-w-lg" showCloseButton={!bulkRunRef.current}>
+            <AppDialogHeader>
+              <AppDialogTitle className="flex items-center gap-2">
+                <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                {t('postal.bulk.runningTitle')}
+              </AppDialogTitle>
+            </AppDialogHeader>
+            <AppDialogBody className="space-y-3">
+              <p className="text-sm text-muted-foreground">
+                {t(`postal.bulk.${bulkProgress?.phase ?? 'advancing'}Progress`, {
+                  completed: bulkProgress?.completed ?? 0,
+                  total: bulkProgress?.total ?? bulkPlan?.shipments.length ?? 0,
+                })}
+              </p>
+              {bulkProgress?.currentShipment && (
+                <p className="text-sm font-semibold" dir="ltr">{bulkProgress.currentShipment}</p>
+              )}
+              <div className="h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                <div
+                  className="h-full rounded-full bg-primary transition-[width]"
+                  style={{ width: `${bulkProgress?.total ? Math.min(100, (bulkProgress.completed / bulkProgress.total) * 100) : 0}%` }}
+                />
+              </div>
+            </AppDialogBody>
+          </AppDialogContent>
+        </AppDialog>
+      )}
+      {scope.role === 'admin' && (
+        <AppDialog
+          open={bulkSummary !== null}
+          onOpenChange={(open) => {
+            if (!open) setBulkSummary(null)
+          }}
+        >
+          <AppDialogContent className="max-w-4xl">
+            <AppDialogHeader>
+              <AppDialogTitle className="flex items-center gap-2">
+                <CheckCircle2 className="h-5 w-5 text-primary" />
+                {t('postal.bulk.summaryTitle')}
+              </AppDialogTitle>
+            </AppDialogHeader>
+            <AppDialogBody className="space-y-4">
+              {bulkSummary && (
+                <>
+                  <p className="text-sm text-muted-foreground">
+                    {t('postal.bulk.summaryDescription', {
+                      successful: bulkSummary.successful.length,
+                      failed: bulkSummary.failed.length,
+                      status: t(`postal.states.${bulkSummary.targetState}`),
+                    })}
+                  </p>
+                  {bulkSummary.successful.length > 0 && (
+                    <section className="space-y-2">
+                      <h3 className="font-semibold">{t('postal.bulk.successful', { count: bulkSummary.successful.length })}</h3>
+                      <ul className="max-h-80 space-y-2 overflow-auto pe-1 text-sm">
+                        {bulkSummary.successful.map((shipment) => renderBulkSummaryShipment(shipment))}
+                      </ul>
+                    </section>
+                  )}
+                  {bulkSummary.failed.length > 0 && (
+                    <section className="space-y-2">
+                      <h3 className="font-semibold text-destructive">{t('postal.bulk.failed', { count: bulkSummary.failed.length })}</h3>
+                      <ul className="max-h-80 space-y-2 overflow-auto pe-1 text-sm">
+                        {bulkSummary.failed.map(({ shipment, lastState, reasonKey }) =>
+                          renderBulkSummaryShipment(shipment, { lastState, reasonKey }),
+                        )}
+                      </ul>
+                    </section>
+                  )}
+                </>
+              )}
+            </AppDialogBody>
+            <AppDialogFooter>
+              <Button className="w-full sm:w-auto" onClick={() => setBulkSummary(null)}>{t('common.close')}</Button>
+            </AppDialogFooter>
+          </AppDialogContent>
+        </AppDialog>
+      )}
       {scope.role === 'admin' && (
         <AppDialog open={archivesOpen} onOpenChange={setArchivesOpen}>
           <AppDialogContent className="max-w-4xl">

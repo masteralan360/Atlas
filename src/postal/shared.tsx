@@ -295,12 +295,14 @@ export function BranchPicker({
   value,
   label,
   disabled,
+  excludedBranchIds,
   onChange,
 }: {
   scope: PostalScope
   value: PostalBranch | null
   label: string
   disabled?: boolean
+  excludedBranchIds?: readonly string[]
   onChange: (value: PostalBranch) => void
 }) {
   const { t } = useTranslation()
@@ -326,6 +328,7 @@ export function BranchPicker({
     isLoading: query.isFetching,
     error: query.error,
   })
+  const excludedIds = new Set(excludedBranchIds ?? [])
   return (
     <div className="space-y-2">
       <label className="text-sm font-medium">{label} *</label>
@@ -377,7 +380,7 @@ export function BranchPicker({
                     type="button"
                     variant="ghost"
                     key={branch.id}
-                    disabled={!branch.active}
+                    disabled={!branch.active || excludedIds.has(branch.id)}
                     onClick={() => {
                       onChange(branch)
                       setOpen(false)
@@ -392,7 +395,11 @@ export function BranchPicker({
                         </span>
                       )}
                     </span>
-                    {!branch.active && ` (${t('postal.inactive')})`}
+                    {!branch.active
+                      ? ` (${t('postal.inactive')})`
+                      : excludedIds.has(branch.id)
+                        ? ` (${t('postal.bulk.unavailableBranch')})`
+                        : null}
                   </Button>
                 ))}
               </div>
