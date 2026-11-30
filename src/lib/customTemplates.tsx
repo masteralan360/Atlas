@@ -108,6 +108,12 @@ import {
     paginatePostalStatementPrintData
 } from '@/postal/OrganizationAccountStatementPrintTemplate'
 import type { PostalStatementPrintData, PostalStatementPrintPageData } from '@/local-db/postalStatementPrint'
+import type { PostalBranchExpensePrintData } from '@/local-db/postalInternalExpenses'
+import {
+    BranchExpenseStatementPrintTemplate, POSTAL_BRANCH_EXPENSE_VISIBILITY_FIELDS, paginateBranchExpenseStatement,
+    type PostalBranchExpensePrintPageData,
+} from '@/postal/BranchExpenseStatementPrintTemplate'
+import { postalStatementPrintSize } from '@/postal/PostalStatementPrintLayout'
 import { ModernA4InvoiceTemplate, MODERN_A4_MOVABLE_COMPONENT_KEYS } from '@/ui/components/ModernA4InvoiceTemplate'
 import {
     ProfessionalA4InvoiceTemplate,
@@ -151,6 +157,7 @@ export const POSTAL_EMPTY_SHIPMENT_LABEL_TEMPLATE_KEY = 'postal.EmptyShipmentLab
 export const POSTAL_EMPTY_SHIPMENT_LABEL_NATIVE_KEY = 'postal-empty-shipment-label'
 export const POSTAL_SMALL_SHIPMENT_QR_LABEL_TEMPLATE_KEY = 'postal.SmallShipmentQrLabel'
 export const POSTAL_ACCOUNT_STATEMENT_TEMPLATE_KEY = 'postal.AccountStatement'
+export const POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY = 'postal.BranchExpenseStatement'
 export const PARTNER_DETAILS_TEMPLATE_FIELD_KEYS = {
     showWhoOwesWhom: 'showWhoOwesWhom',
     showOrders: 'showOrders'
@@ -502,7 +509,18 @@ export const CUSTOM_TEMPLATE_TARGETS: CustomTemplateTarget[] = [
         nativeTemplateKey: POSTAL_ACCOUNT_STATEMENT_TEMPLATE_KEY,
         nativeTemplateAvailable: true,
         printFormat: 'a4',
-        page: { widthMm: 297, heightMm: 210 }
+        page: postalStatementPrintSize
+    },
+    {
+        moduleTypeKey: POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY,
+        workspaceModuleKey: 'postal_service',
+        get moduleLabel() { return i18n.t('postal.title') },
+        get typeLabel() { return i18n.t('postal.internalExpense.printTitle') },
+        get description() { return i18n.t('postal.internalExpense.printTemplateDescription') },
+        nativeTemplateKey: POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY,
+        nativeTemplateAvailable: true,
+        printFormat: 'a4',
+        page: postalStatementPrintSize
     },
     ...REAL_ESTATE_CONTRACT_TARGETS.map((target) => ({
         ...target,
@@ -805,6 +823,7 @@ export type CustomTemplatePreviewOptions = {
     postalQrIds?: string[]
     postalAccountStatementData?: PostalStatementPrintData | PostalStatementPrintPageData
     postalAccountStatementLayout?: CustomTemplateLayout
+    postalBranchExpenseStatementData?: PostalBranchExpensePrintData | PostalBranchExpensePrintPageData
 }
 
 const SAMPLE_POSTAL_SHIPMENT: PostalShipment = {
@@ -2427,11 +2446,26 @@ const SAMPLE_POSTAL_ACCOUNT_STATEMENT_DATA: PostalStatementPrintData = {
     generated_at: '2026-10-19T12:04:00.000Z'
 }
 
+const SAMPLE_POSTAL_BRANCH_EXPENSE_DATA: PostalBranchExpensePrintData = {
+    branch: { id: 'sample-postal-branch', name: 'Sample Distribution Branch', governorate: 'baghdad', address: null },
+    entries: [{
+        id: 'sample-postal-branch-expense', workspace_id: 'sample-workspace', shipment_id: 'sample-postal-shipment',
+        branch_id: 'sample-postal-branch', branch_name: 'Sample Distribution Branch', organization_name: 'Sample Merchant',
+        payee: 'Sample Distributor', governorate: 'basra', area: 'al-zubair', amount: 5000, paid: 2000,
+        shipment_number: SAMPLE_POSTAL_SHIPMENT.shipment_number, shipment_created_at: SAMPLE_POSTAL_SHIPMENT.created_at,
+        created_at: SAMPLE_POSTAL_SHIPMENT.created_at, updated_at: SAMPLE_POSTAL_SHIPMENT.updated_at,
+        qr_id: SAMPLE_POSTAL_SHIPMENT.qr_id,
+    }],
+    amount: 5000n,
+    paid: 2000n,
+    generatedAt: SAMPLE_POSTAL_SHIPMENT.created_at,
+}
+
 function createPostalAccountStatementPreview(
     target: CustomTemplateTarget,
     options: CustomTemplatePreviewOptions
 ): TemplatePreview {
-    const data = options.postalAccountStatementData || SAMPLE_POSTAL_ACCOUNT_STATEMENT_DATA
+    const isBranchExpense = target.moduleTypeKey === POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY
     const configuredLanguage = options.printLang
         || (options.features?.print_lang && options.features.print_lang !== 'auto'
             ? options.features.print_lang
@@ -2443,10 +2477,10 @@ function createPostalAccountStatementPreview(
             : 'en'
     const defaultLayout: CustomTemplateLayout = options.postalAccountStatementLayout || {
         version: 1,
-        label: i18n.t('postal.statement.printTemplateName', { defaultValue: 'Organization Account Statement' }),
-        moduleTypeKey: POSTAL_ACCOUNT_STATEMENT_TEMPLATE_KEY,
+        label: target.typeLabel,
+        moduleTypeKey: target.moduleTypeKey,
         nativeTemplateKey: target.nativeTemplateKey,
-        page: target.page || { widthMm: 297, heightMm: 210 },
+        page: target.page || postalStatementPrintSize,
         fields: {},
         fieldOrders: {},
         fieldLabelOverrides: {},
@@ -2459,26 +2493,28 @@ function createPostalAccountStatementPreview(
 
     return {
         fields: [],
-        visibilityFields: POSTAL_ACCOUNT_STATEMENT_VISIBILITY_FIELDS,
+        visibilityFields: isBranchExpense ? POSTAL_BRANCH_EXPENSE_VISIBILITY_FIELDS : POSTAL_ACCOUNT_STATEMENT_VISIBILITY_FIELDS,
         visibilityFieldsTitle: 'postal.statement.printColumns',
         movableComponents: [],
         page: target.page,
         fixedPrintLang,
-        createElement: (_values, _effectiveId, printLangOverride, renderOptions) => (
-            <PostalAccountStatementPrintTemplate
-                data={data}
-                workspaceName={options.workspaceName}
-                printLang={printLangOverride || fixedPrintLang}
-                logoUrl={options.features?.logo_url}
-                locationCatalog={options.postalLocationCatalog}
-                hiddenFields={renderOptions?.hiddenFields}
-            />
-        ),
+        createElement: (_values, _effectiveId, printLangOverride, renderOptions) => {
+            const props = {
+                workspaceName: options.workspaceName,
+                printLang: printLangOverride || fixedPrintLang,
+                logoUrl: options.features?.logo_url,
+                locationCatalog: options.postalLocationCatalog,
+                hiddenFields: renderOptions?.hiddenFields,
+            }
+            return isBranchExpense
+                ? <BranchExpenseStatementPrintTemplate data={options.postalBranchExpenseStatementData || SAMPLE_POSTAL_BRANCH_EXPENSE_DATA} {...props} />
+                : <PostalAccountStatementPrintTemplate data={options.postalAccountStatementData || SAMPLE_POSTAL_ACCOUNT_STATEMENT_DATA} {...props} />
+        },
         buildPdf: (_element, printLangOverride) => buildCustomTemplateLayoutPdf({
             target,
             layout: defaultLayout,
             values: {},
-            options: { ...options, postalAccountStatementData: data, printLang: printLangOverride || fixedPrintLang },
+            options: { ...options, printLang: printLangOverride || fixedPrintLang },
             fieldMode: 'layoutOverrides'
         })
     }
@@ -2798,7 +2834,7 @@ export function createCustomTemplatePreview(
         }
     }
 
-    if (target.moduleTypeKey === POSTAL_ACCOUNT_STATEMENT_TEMPLATE_KEY) {
+    if (target.moduleTypeKey === POSTAL_ACCOUNT_STATEMENT_TEMPLATE_KEY || target.moduleTypeKey === POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY) {
         return createPostalAccountStatementPreview(target, options)
     }
 
@@ -3064,16 +3100,19 @@ export async function buildCustomTemplateLayoutPdf({
             ...layout,
             fields: nonBlankFields(layout.fields || {})
         }
-    if (target.moduleTypeKey === POSTAL_ACCOUNT_STATEMENT_TEMPLATE_KEY) {
+    if (target.moduleTypeKey === POSTAL_ACCOUNT_STATEMENT_TEMPLATE_KEY || target.moduleTypeKey === POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY) {
         const statementData = options?.postalAccountStatementData || SAMPLE_POSTAL_ACCOUNT_STATEMENT_DATA
-        const statementPages = 'pageNumber' in statementData
-            ? [statementData]
-            : paginatePostalStatementPrintData(statementData)
-        const pageElements = statementPages.map((pageData) => renderCustomTemplateLayoutElement({
+        const branchData = options?.postalBranchExpenseStatementData || SAMPLE_POSTAL_BRANCH_EXPENSE_DATA
+        const statementPages = target.moduleTypeKey === POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY
+            ? ('pageNumber' in branchData ? [branchData] : paginateBranchExpenseStatement(branchData))
+                .map((page) => ({ ...options, postalBranchExpenseStatementData: page }))
+            : ('pageNumber' in statementData ? [statementData] : paginatePostalStatementPrintData(statementData))
+                .map((page) => ({ ...options, postalAccountStatementData: page }))
+        const pageElements = statementPages.map((pageOptions) => renderCustomTemplateLayoutElement({
             target,
             layout: printableLayout,
             values,
-            options: { ...options, postalAccountStatementData: pageData },
+            options: pageOptions,
             effectiveId,
             fieldMode
         }))

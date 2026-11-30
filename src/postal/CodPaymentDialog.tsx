@@ -19,6 +19,7 @@ import { PaymentMethodSelector } from '@/ui/components/PaymentMethodSelector'
 import type { PaymentMethodOption } from '@/lib/paymentMethods'
 import type { PaymentAccount } from '@/local-db/models'
 import { postalCommand, type PostalScope } from '@/local-db/postal'
+import type { PostalInternalExpense } from '@/local-db/postalInternalExpenses'
 import { signedIqd, type PostalShipment } from './domain'
 
 const methods = [
@@ -35,6 +36,7 @@ export function CodPaymentDialog({
   summary,
   kind,
   onClose,
+  internalExpense,
 }: {
   scope: PostalScope
   shipment: PostalShipment
@@ -43,13 +45,17 @@ export function CodPaymentDialog({
     settled: number
     deliveryFeeCollected?: number
   }
-  kind: 'collection' | 'settlement' | 'delivery_fee'
   onClose: () => void
-}) {
+} & (
+  | { kind: 'collection' | 'settlement' | 'delivery_fee'; internalExpense?: never }
+  | { kind: 'internal_delivery_expense'; internalExpense: PostalInternalExpense }
+)) {
   const { t } = useTranslation()
   const feeCollected = Number(summary.deliveryFeeCollected ?? 0)
   const remaining =
-    kind === 'delivery_fee'
+    internalExpense
+      ? internalExpense.amount - internalExpense.paid
+      : kind === 'delivery_fee'
       ? Number(shipment.delivery_fee ?? 0) - feeCollected
       : kind === 'collection'
         ? shipment.cod_amount - summary.collected
@@ -62,7 +68,9 @@ export function CodPaymentDialog({
   const amount = signedIqd(digits, remaining < 0)
   const directionSign = amount ?? (remaining < 0 ? -1 : 1)
   const direction: 'incoming' | 'outgoing' =
-    kind === 'delivery_fee'
+    internalExpense
+      ? 'outgoing'
+      : kind === 'delivery_fee'
       ? 'incoming'
       : kind === 'settlement'
         ? directionSign < 0
@@ -87,7 +95,9 @@ export function CodPaymentDialog({
     Math.abs(amount) <= Math.abs(remaining) &&
     (kind === 'delivery_fee'
       ? amount > 0 && direction === 'incoming'
-      : kind !== 'collection' ||
+      : internalExpense
+        ? amount > 0
+        : kind !== 'collection' ||
         direction === (amount < 0 ? 'outgoing' : 'incoming'))
   const payload = {
     id: shipment.id,
@@ -98,6 +108,10 @@ export function CodPaymentDialog({
     account_id: account?.id,
     account_name_snapshot: account?.name,
     notes: notes.trim(),
+    ...(internalExpense ? {
+      expense_id: internalExpense.id,
+      expense_updated_at: internalExpense.updated_at,
+    } : {}),
   }
   return (
     <AppDialog
@@ -111,7 +125,9 @@ export function CodPaymentDialog({
           <AppDialogTitle className="flex gap-2">
             <Wallet className="h-5 w-5" />
             {t(
-              kind === 'delivery_fee'
+              internalExpense
+                ? 'postal.internalExpense.recordPayout'
+                : kind === 'delivery_fee'
                 ? 'postal.deliveryFeeCollection'
                 : `postal.${kind}`,
             )}
@@ -120,7 +136,9 @@ export function CodPaymentDialog({
         <AppDialogBody className="space-y-4">
           <p className="text-sm text-muted-foreground">
             {t(
-              kind === 'delivery_fee'
+              internalExpense
+                ? 'postal.internalExpense.paymentHint'
+                : kind === 'delivery_fee'
                 ? 'postal.deliveryFeePaymentHint'
                 : kind === 'settlement'
                   ? 'postal.settlementPaymentHint'
@@ -160,12 +178,12 @@ export function CodPaymentDialog({
               )}
             </span>
             <div className="min-w-0">
-              <p className="font-semibold">
-                {t(`postal.${directionAction}`)}
-              </p>
-              <p className="mt-0.5 text-sm text-muted-foreground">
-                {t(`postal.${directionAction}Hint`)}
-              </p>
+              {internalExpense ? (
+                <p className="break-words font-semibold">{internalExpense.payee}</p>
+              ) : <>
+                <p className="font-semibold">{t(`postal.${directionAction}`)}</p>
+                <p className="mt-0.5 text-sm text-muted-foreground">{t(`postal.${directionAction}Hint`)}</p>
+              </>}
             </div>
           </div>
           <div className="space-y-2">
@@ -203,7 +221,8 @@ export function CodPaymentDialog({
               void action.run(kind + JSON.stringify(payload), async (id) => {
                 await postalCommand(
                   scope,
-                  kind === 'delivery_fee' ? 'delivery_fee_collection' : kind,
+                  internalExpense ? 'internal_delivery_expense_payment'
+                    : kind === 'delivery_fee' ? 'delivery_fee_collection' : kind,
                   payload,
                   id,
                 )

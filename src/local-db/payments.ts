@@ -5,6 +5,8 @@ import Dexie from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { useAuthRole } from '@/auth/AuthRoleContext'
+import { useOptionalWorkspacePermissions } from '@/permissions/workspacePermissionsState'
 import {
   canAccessBusinessPartnerInLocalCache,
   filterBusinessPartnersByGroupPrivacy,
@@ -1573,6 +1575,10 @@ export function usePaymentTransactions(
   options: UsePaymentTransactionsOptions = {}
 ) {
   const online = useNetworkStatus()
+  const role = useAuthRole()
+  const permissions = useOptionalWorkspacePermissions()
+  const canReadPostalExpenses = role === 'admin'
+    || (role === 'staff' && permissions?.permissionKeys.includes('postService.officeEmployee'))
   const hydrateSourceTables = options.hydrateSourceTables ?? true
   const paidAtStart = options.paidAtStart
   const paidAtEnd = options.paidAtEnd
@@ -1665,7 +1671,10 @@ export function usePaymentTransactions(
     return hydration.release
   }, [hydrateSourceTables, online, workspaceId])
 
-  return useLiveCollection(transactions, Boolean(workspaceId) && transactions === undefined)
+  const visibleTransactions = useMemo(() => canReadPostalExpenses ? transactions
+    : transactions?.filter((transaction) => transaction.sourceType !== 'postal_internal_delivery_expense'),
+  [canReadPostalExpenses, transactions])
+  return useLiveCollection(visibleTransactions, Boolean(workspaceId) && transactions === undefined)
 }
 
 export function usePaymentObligations(workspaceId: string | undefined, filters: PaymentObligationFilterOptions = {}) {

@@ -54,6 +54,7 @@ export interface PostalScope {
 export interface PostalPageInput extends PostalScope {
   kind: keyof typeof postalTables
   includeArchived?: boolean
+  internalExpenseBranchFilter?: 'active' | 'all'
   page: number
   pageSize: number
   search: string
@@ -509,6 +510,10 @@ export function usePostalPage<T>(input: PostalPageInput, enabled = true) {
             .eq('workspace_id', input.workspaceId)
           const search = sanitizePostalSearch(input.search)
           if (search) query = query.ilike('name', `%${search}%`)
+          if (input.kind === 'branches' && input.internalExpenseBranchFilter) {
+            query = query.eq('track_internal_delivery_expenses', true)
+            if (input.internalExpenseBranchFilter === 'active') query = query.eq('active', true)
+          }
           if (input.start) query = query.gte('created_at', input.start)
           if (input.end) query = query.lt('created_at', input.end)
           query =
@@ -993,12 +998,15 @@ export async function postalCommand<T>(
   await queryClient.invalidateQueries({
     queryKey: ['generate_qr_batch', 'set_qr_batch_active', 'delete_qr_batch'].includes(command)
       ? queryKeys.postal.qrBatches(scope.workspaceId)
-      : queryKeys.postal.all(scope.workspaceId),
+      : command === 'internal_delivery_expense_payment'
+        ? queryKeys.postal.internalExpenses(scope.workspaceId)
+        : queryKeys.postal.all(scope.workspaceId),
   })
   if (
     command === 'collection' ||
     command === 'settlement' ||
-    command === 'delivery_fee_collection'
+    command === 'delivery_fee_collection' ||
+    command === 'internal_delivery_expense_payment'
   ) {
     window.dispatchEvent(new CustomEvent('payment-transactions:changed'))
   }

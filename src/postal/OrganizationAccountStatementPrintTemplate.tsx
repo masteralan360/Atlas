@@ -1,6 +1,5 @@
 import { Fragment } from 'react'
 import { useTranslation } from 'react-i18next'
-import { platformService } from '@/services/platformService'
 import { emptyPostalLocationCatalog, formatPostalShipmentId, locationLabel, type PostalLocationCatalog } from './domain'
 import { ShipmentQr } from './ShipmentLabel'
 import type {
@@ -8,8 +7,10 @@ import type {
   PostalStatementPrintPageData,
 } from '@/local-db/postalStatementPrint'
 import type { TemplatePreviewVisibilityField } from '@/lib/printPreviewEditorStore'
-
-const MAX_PRINT_ROWS_PER_PAGE = 8
+import {
+  paginatePostalStatementRows, PostalStatementPrintLayout, PostalStatementPrintTable,
+  postalStatementCell as cell, postalStatementNumericCell as numericCell,
+} from './PostalStatementPrintLayout'
 
 type PostalStatementPrintEntry = PostalStatementPrintData['entries'][number]
 type PostalStatementPrintRow = {
@@ -52,33 +53,10 @@ export const POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS = [
 export const POSTAL_ACCOUNT_STATEMENT_VISIBILITY_FIELDS: TemplatePreviewVisibilityField[] =
   POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS.map(({ key, label }) => ({ key, label }))
 
-function resolveWorkspaceLogoSrc(logoUrl?: string | null) {
-  if (!logoUrl) return null
-  return /^(https?:|data:|blob:)/i.test(logoUrl) ? logoUrl : platformService.convertFileSrc(logoUrl)
-}
-
 export function paginatePostalStatementPrintData(data: PostalStatementPrintData): PostalStatementPrintPageData[] {
-  const rows = groupPostalStatementEntries(data.entries)
-  const pageCount = Math.max(1, Math.ceil(rows.length / MAX_PRINT_ROWS_PER_PAGE))
-  const baseRowsPerPage = Math.floor(rows.length / pageCount)
-  const extraRows = rows.length % pageCount
-  let rowOffset = 0
-
-  return Array.from({ length: pageCount }, (_, pageIndex) => {
-    const pageRows = baseRowsPerPage + (pageIndex < extraRows ? 1 : 0)
-    const pageStart = rowOffset
-    rowOffset += pageRows
-    const pageEntries = rows.slice(pageStart, rowOffset).flatMap((row) => row.entries)
-    return {
-      ...data,
-      entries: pageEntries,
-      pageNumber: pageIndex + 1,
-      pageCount,
-      rowOffset: pageStart,
-      isFirstPage: pageIndex === 0,
-      isLastPage: pageIndex === pageCount - 1,
-    }
-  })
+  return paginatePostalStatementRows(groupPostalStatementEntries(data.entries)).map(({ rows, ...page }) => ({
+    ...data, ...page, entries: rows.flatMap((row) => row.entries),
+  }))
 }
 
 function money(value: string, language: string) {
@@ -116,15 +94,8 @@ export function PostalStatementPrintPage({
   const periodLabel = startDate || endDate
     ? `${startDate || '…'} - ${endDate || '…'}`
     : t('postal.statement.allDates')
-  const isRtlPrintLanguage = printLang.startsWith('ar') || printLang.startsWith('ku')
-  const resolvedLogoUrl = resolveWorkspaceLogoSrc(logoUrl)
   const groupedEntries = groupPostalStatementEntries(data.entries)
-  const fillPageHeight = groupedEntries.length >= 6
-  const cell = 'border border-slate-300 px-1 py-1 align-middle text-center break-words'
-  const headerCell = 'border border-slate-300 px-1 py-1.5 align-middle text-center break-words'
-  const numericCell = `${cell} tabular-nums whitespace-normal`
   const visibleColumns = POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS.filter((column) => !hiddenFields[column.key])
-  const visibleColumnWidthTotal = visibleColumns.reduce((total, column) => total + column.width, 0)
   const columnCell = (key: typeof POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS[number]['key'], row: PostalStatementPrintRow, index: number) => {
     const entry = row.entries[0]
     const shipmentId = formatPostalShipmentId({ shipment_number: entry.shipment_number, created_at: entry.shipment_created_at })
@@ -210,87 +181,41 @@ export function PostalStatementPrintPage({
   }
 
   return (
-    <section
-      dir={isRtlPrintLanguage ? 'rtl' : 'ltr'}
-      data-order-print-page
-      data-postal-account-statement-page
-      data-page-width-mm="297"
-      data-page-padding-mm="5"
-      className="box-border flex h-[210mm] w-[297mm] flex-col overflow-hidden bg-white p-[5mm] text-slate-950"
+    <PostalStatementPrintLayout
+      printLang={printLang} workspaceName={workspaceName} logoUrl={logoUrl}
+      pageNumber={data.pageNumber} pageCount={data.pageCount} isLastPage={data.isLastPage}
+      title={t('postal.statement.printTitle')}
+      partySignature={t('postal.statement.partySignature')}
+      party={<>
+        <p className="font-bold">{t('postal.statement.partyName')}: <bdi>{data.organization.name}</bdi></p>
+        {data.organization.phone ? <p><span className="font-semibold">{t('postal.statement.partyPhone')}:</span> <bdi dir="ltr">{data.organization.phone}</bdi></p> : null}
+        <p><span className="font-semibold">{t('postal.statement.partyCode')}:</span> <bdi dir="ltr">{data.organization.code}</bdi></p>
+      </>}
+      summaryStart={<>
+        <p><b>{t('postal.statement.printed')}:</b> <bdi dir="ltr">{dateTime(data.generated_at, printLang)}</bdi></p>
+        <p><b>{t('postal.statement.period')}:</b> <bdi dir="ltr">{periodLabel}</bdi></p>
+        <p><b>{t('postal.iqd')} · {t('postal.statement.closingBalance')}:</b> <bdi dir="ltr">{money(data.summary.closing_balance, printLang)}</bdi></p>
+      </>}
+      summaryMiddle={<>
+        <p><b>{t('postal.statement.shipmentCount')}:</b> <bdi dir="ltr">{new Intl.NumberFormat(printLang).format(counts.total)}</bdi></p>
+        <p><b>{t('postal.statement.baghdadShipments')}:</b> <bdi dir="ltr">{new Intl.NumberFormat(printLang).format(counts.baghdad)}</bdi></p>
+        <p><b>{t('postal.statement.provinceShipments')}:</b> <bdi dir="ltr">{new Intl.NumberFormat(printLang).format(counts.provinces)}</bdi></p>
+      </>}
+      summaryEnd={<>
+        <p><b>{t('postal.statement.openingBalance')}:</b> <bdi dir="ltr">{money(data.summary.opening_balance, printLang)} {t('postal.iqd')}</bdi></p>
+        <p><b>{t('postal.statement.periodTotals')}:</b> <span>{t('postal.statement.debit')} {money(data.summary.debit_total, printLang)} · {t('postal.statement.credit')} {money(data.summary.credit_total, printLang)}</span></p>
+      </>}
+      summaryHint={t('postal.statement.printSummaryHint')}
     >
-      <style dangerouslySetInnerHTML={{ __html: `
-@page { size: A4 landscape; margin: 0; }
-@media print {
-  body { -webkit-print-color-adjust: exact; print-color-adjust: exact; margin: 0; padding: 0; }
-  [data-postal-account-statement-page] { break-after: page; page-break-after: always; }
-  [data-postal-account-statement-page]:last-child { break-after: auto; page-break-after: auto; }
-  [data-postal-account-statement-page] tr { break-inside: avoid; page-break-inside: avoid; }
-}
-` }} />
-
-      <header className="grid min-h-[24mm] grid-cols-[1fr_1.35fr_1fr] items-center gap-3 border-b-2 border-slate-800 pb-2">
-        <div className="flex h-[22mm] items-center justify-start">
-          {resolvedLogoUrl ? <img src={resolvedLogoUrl} alt="" className="max-h-[21mm] max-w-[55mm] object-contain object-left" />
-            : <span className="text-base font-black text-slate-800">{workspaceName || ''}</span>}
-        </div>
-        <h1 className="text-center text-[15px] font-black leading-tight">{t('postal.statement.printTitle')}</h1>
-        <div className="space-y-1 text-end text-[8px] leading-3">
-          <p className="font-bold">{t('postal.statement.partyName')}: <bdi>{data.organization.name}</bdi></p>
-          {data.organization.phone ? <p><span className="font-semibold">{t('postal.statement.partyPhone')}:</span> <bdi dir="ltr">{data.organization.phone}</bdi></p> : null}
-          <p><span className="font-semibold">{t('postal.statement.partyCode')}:</span> <bdi dir="ltr">{data.organization.code}</bdi></p>
-        </div>
-      </header>
-
-      <div className="grid grid-cols-3 gap-2 border-b border-slate-300 py-2 text-[7.5px] leading-3" data-pdf-keep-together>
-        <div className="space-y-0.5">
-          <p><b>{t('postal.statement.printed')}:</b> <bdi dir="ltr">{dateTime(data.generated_at, printLang)}</bdi></p>
-          <p><b>{t('postal.statement.period')}:</b> <bdi dir="ltr">{periodLabel}</bdi></p>
-          <p><b>{t('postal.iqd')} · {t('postal.statement.closingBalance')}:</b> <bdi dir="ltr">{money(data.summary.closing_balance, printLang)}</bdi></p>
-        </div>
-        <div className="flex items-center justify-center gap-4 text-center">
-          <p><b>{t('postal.statement.shipmentCount')}:</b> <bdi dir="ltr">{new Intl.NumberFormat(printLang).format(counts.total)}</bdi></p>
-          <p><b>{t('postal.statement.baghdadShipments')}:</b> <bdi dir="ltr">{new Intl.NumberFormat(printLang).format(counts.baghdad)}</bdi></p>
-          <p><b>{t('postal.statement.provinceShipments')}:</b> <bdi dir="ltr">{new Intl.NumberFormat(printLang).format(counts.provinces)}</bdi></p>
-        </div>
-        <div className="space-y-0.5 text-end">
-          <p><b>{t('postal.statement.openingBalance')}:</b> <bdi dir="ltr">{money(data.summary.opening_balance, printLang)} {t('postal.iqd')}</bdi></p>
-          <p><b>{t('postal.statement.periodTotals')}:</b> <span>{t('postal.statement.debit')} {money(data.summary.debit_total, printLang)} · {t('postal.statement.credit')} {money(data.summary.credit_total, printLang)}</span></p>
-        </div>
-        <p className="col-span-3 text-[6px] leading-3 text-slate-600">{t('postal.statement.printSummaryHint')}</p>
-      </div>
-
-      {visibleColumns.length > 0 ? <table dir={isRtlPrintLanguage ? 'rtl' : 'ltr'} data-pdf-page-chunk className={`mt-2 w-full table-fixed border-collapse text-[8px] leading-[1.25] ${fillPageHeight ? 'min-h-0 flex-1' : ''}`}>
-        <colgroup>
-          {visibleColumns.map((column) => <col key={column.key} style={{ width: `${(column.width / visibleColumnWidthTotal) * 100}%` }} />)}
-        </colgroup>
-        <thead>
-          <tr className="bg-slate-200 font-bold">
-            {visibleColumns.map((column) => {
-              return <th key={column.key} dir={isRtlPrintLanguage ? 'rtl' : 'ltr'} className={headerCell}>{column.key === 'row_number' ? '#' : t(column.label)}</th>
-            })}
-          </tr>
-        </thead>
-        <tbody>
+      <PostalStatementPrintTable columns={visibleColumns} printLang={printLang} rowCount={groupedEntries.length}>
           {data.isFirstPage ? <tr className="bg-slate-50 font-semibold" data-pdf-keep-together>{renderSummaryCells('opening')}</tr> : null}
           {groupedEntries.length === 0 ? <tr><td className={`${cell} py-4 text-center text-slate-500`} colSpan={visibleColumns.length}>{t('postal.empty')}</td></tr> : null}
           {groupedEntries.map((row, index) => <tr key={row.shipmentId} className={index % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'} data-pdf-keep-together>
             {visibleColumns.map((column) => <Fragment key={column.key}>{columnCell(column.key, row, index)}</Fragment>)}
           </tr>)}
           {data.isLastPage ? <tr className="bg-slate-200 font-bold" data-pdf-keep-together>{renderSummaryCells('closing')}</tr> : null}
-        </tbody>
-      </table> : <p className="mt-2 border border-dashed border-slate-300 py-4 text-center text-[8px] text-slate-500">{t('postal.statement.noVisibleColumns')}</p>}
-
-      <div className="mt-auto pt-2">
-        {data.isLastPage ? <div className="grid grid-cols-2 gap-12 pb-2 text-[8px]" data-pdf-keep-together>
-          <div className="flex items-end gap-2"><span>{t('postal.statement.employeeSignature')}:</span><span className="min-w-36 flex-1 border-b border-dotted border-slate-600" /></div>
-          <div className="flex items-end gap-2"><span>{t('postal.statement.partySignature')}:</span><span className="min-w-36 flex-1 border-b border-dotted border-slate-600" /></div>
-        </div> : null}
-        <footer className="flex items-center justify-between border-t border-slate-300 pt-1 text-[7px] text-slate-600">
-          <span>{workspaceName || ''}</span>
-          <bdi dir="ltr">{t('postal.statement.pageNumber', { page: data.pageNumber, pages: data.pageCount })}</bdi>
-        </footer>
-      </div>
-    </section>
+      </PostalStatementPrintTable>
+    </PostalStatementPrintLayout>
   )
 }
 

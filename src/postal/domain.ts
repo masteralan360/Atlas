@@ -77,6 +77,7 @@ export interface PostalBranch {
   address: string | null;
   active: boolean;
   is_primary: boolean;
+  track_internal_delivery_expenses?: boolean;
 }
 export interface PostalOrganization {
   id: string;

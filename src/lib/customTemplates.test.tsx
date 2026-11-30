@@ -120,6 +120,42 @@ beforeAll(async () => {
     ;({ OrderDetailsPrintTemplate, OrderReceiptPrintTemplate } = await import('@/ui/components/orders/OrderPrintTemplates'))
 }, 120_000)
 
+describe('branch delivery expense statement templates', () => {
+    it('renders all expense pages and respects the editor column settings in the PDF', async () => {
+        const target = customTemplates.getCustomTemplateTarget(customTemplates.POSTAL_BRANCH_EXPENSE_STATEMENT_TEMPLATE_KEY)!
+        const date = '2026-11-28T12:00:00.000Z'
+        const branch = { id: 'branch', name: 'Baghdad Distributor', governorate: 'baghdad', address: null }
+        const entries = Array.from({ length: 9 }, (_, index) => ({
+            id: `expense-${index}`, workspace_id: 'workspace', shipment_id: `shipment-${index}`,
+            branch_id: branch.id, branch_name: branch.name, organization_name: `Merchant ${index + 1}`,
+            payee: 'Local Courier', governorate: 'basra', area: 'zubair', amount: 5000, paid: 2000,
+            shipment_number: index + 1, shipment_created_at: date, created_at: date, updated_at: date,
+            qr_id: '00000000-0000-4000-8000-000000000007',
+        }))
+        const options = {
+            printLang: 'en',
+            postalBranchExpenseStatementData: { branch, entries, amount: 45000n, paid: 18000n, generatedAt: date },
+        }
+        const layout = {
+            version: 1 as const, moduleTypeKey: target.moduleTypeKey, page: { widthMm: 297, heightMm: 210 },
+            fields: {}, hiddenFields: { payee: true }, annotations: [], texts: [], images: [], shapes: [], updatedAt: date,
+        }
+
+        await customTemplates.buildCustomTemplateLayoutPdf({ target, layout, values: {}, options, fieldMode: 'layoutOverrides' })
+
+        const pdf = vi.mocked(generateTemplatePdf).mock.lastCall?.[0]
+        expect(pdf).toMatchObject({ format: 'a4', pageSizeMm: layout.page })
+        expect(pdf?.pages).toHaveLength(2)
+        const [first, last] = pdf!.pages!.map((element) => renderToStaticMarkup(element))
+        expect(first).toContain('Baghdad Distributor')
+        expect(first).toContain('PS-2026-000001')
+        expect(first).not.toContain('PS-2026-000009')
+        expect(last).toContain('PS-2026-000009')
+        expect(last).toContain('27,000 IQD')
+        expect(first + last).not.toContain('Local Courier')
+    })
+})
+
 describe('dynamic Label Print custom templates', () => {
     it('registers an un-sized Products template and restores a saved custom page size', () => {
         const target = customTemplates.getCustomTemplateTarget('products.LabelPrint')

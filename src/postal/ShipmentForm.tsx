@@ -13,6 +13,7 @@ import {
   ImagePlus,
   Images,
   RefreshCw,
+  Truck,
   X,
 } from "lucide-react";
 import {
@@ -63,7 +64,9 @@ import {
   usePostalLocationCatalog,
   type PostalScope,
 } from "@/local-db/postal";
-import { LocationPicker } from "./shared";
+import { usePostalInternalExpense } from "@/local-db/postalInternalExpenses";
+import { canReadPostalStatement } from "@/local-db/postalStatementData";
+import { BranchPicker, LocationPicker, PostalError, PostalLoading } from "./shared";
 import { OrganizationAutoCompleteInput } from "./OrganizationAutoCompleteInput";
 import { ShipmentTariffSelector } from "./ShipmentTariffSelector";
 import { ShipmentAttachmentsDialog } from "@/ui/components/postal/ShipmentAttachmentsDialog";
@@ -112,6 +115,24 @@ export function ShipmentForm({
   const locationCatalogQuery = usePostalLocationCatalog(scope);
   const locationCatalog = locationCatalogQuery.data ?? emptyPostalLocationCatalog;
   const requiresOrganization = !editing && scope.role !== "merchant";
+  const canRecordInternalExpense = canReadPostalStatement(scope);
+  const internalExpenseQuery = usePostalInternalExpense(scope, editing ? source?.id ?? "" : "");
+  const internalExpense = canRecordInternalExpense ? internalExpenseQuery.data?.expense : null;
+  const [expenseDraft, setExpenseDraft] = useState<{
+    branch: { id: string; name: string } | null;
+    payee: string;
+    digits: string;
+  }>();
+  const expenseLocked = Boolean(internalExpense?.paid);
+  const savedExpenseInput = {
+    branch: internalExpense ? { id: internalExpense.branch_id, name: internalExpense.branch_name } : null,
+    payee: internalExpense?.payee ?? "",
+    digits: internalExpense ? String(internalExpense.amount) : "",
+  };
+  const expenseInput = !expenseLocked && expenseDraft ? expenseDraft : savedExpenseInput;
+  const internalExpenseAmount = signedIqd(expenseInput.digits, false);
+  const invalidInternalExpense = canRecordInternalExpense && !expenseLocked && expenseInput.branch
+    && (!expenseInput.payee.trim() || internalExpenseAmount === null || internalExpenseAmount <= 0);
   const [organizationQuery, setOrganizationQuery] = useState("");
   const [selectedOrganization, setSelectedOrganization] =
     useState<PostalOrganization | null>(null);
@@ -506,6 +527,7 @@ export function ShipmentForm({
     !deliveryFeeInvalid &&
     !deliveryFeeRequired &&
     !tariffRequirementMissing &&
+    !invalidInternalExpense &&
     attachmentRequirementMet;
   const showNegativePrefix = negative && amount.length > 0;
   const fieldError = (field: ValidationField) => {
@@ -591,6 +613,16 @@ export function ShipmentForm({
                 : {}),
               ...(requiresOrganization
                 ? { organization_id: selectedOrganization?.id }
+                : {}),
+              ...(canRecordInternalExpense && !expenseLocked && expenseDraft?.branch &&
+                (expenseDraft.branch.id !== internalExpense?.branch_id ||
+                  expenseDraft.payee.trim() !== internalExpense?.payee ||
+                  internalExpenseAmount !== internalExpense?.amount)
+                ? { internal_delivery_expense: {
+                    branch_id: expenseDraft.branch.id,
+                    payee: expenseDraft.payee.trim(),
+                    amount: internalExpenseAmount,
+                  } }
                 : {}),
             };
             const signature = JSON.stringify({
@@ -891,6 +923,69 @@ export function ShipmentForm({
                 );
               }}
             />
+            {canRecordInternalExpense && (
+              <fieldset className="min-w-0 space-y-3 rounded-lg border p-3 sm:p-4">
+                <legend className="px-1 text-sm font-semibold">
+                  <span className="flex items-center gap-2">
+                    <Truck className="h-4 w-4 text-primary" aria-hidden="true" />
+                    {t("postal.internalExpense.title")}
+                  </span>
+                </legend>
+                {editing && internalExpenseQuery.isPending ? <PostalLoading />
+                  : editing && internalExpenseQuery.error
+                    ? <PostalError retry={() => void internalExpenseQuery.refetch()} />
+                    : <>
+                      <BranchPicker
+                        scope={scope}
+                        value={expenseInput.branch}
+                        label={t("postal.internalExpense.branch")}
+                        disabled={isProcessing || expenseLocked}
+                        internalExpenseBranchesOnly
+                        required={Boolean(internalExpense)}
+                        onChange={(branch) => setExpenseDraft({
+                          branch,
+                          payee: expenseInput.branch?.id === branch.id ? expenseInput.payee : branch.name,
+                          digits: expenseInput.branch?.id === branch.id ? expenseInput.digits : "",
+                        })}
+                      />
+                      {expenseInput.branch && (
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="min-w-0 space-y-2">
+                            <Label htmlFor="postal-expense-payee">{t("postal.internalExpense.payee")} *</Label>
+                            <Input
+                              id="postal-expense-payee"
+                              value={expenseInput.payee}
+                              maxLength={120}
+                              disabled={isProcessing || expenseLocked}
+                              onChange={(e) => setExpenseDraft({ ...expenseInput, payee: e.target.value })}
+                            />
+                          </div>
+                          <div className="min-w-0 space-y-2">
+                            <Label htmlFor="postal-expense-amount">{t("postal.internalExpense.amount")} ({t("postal.iqd")}) *</Label>
+                            <Input
+                              id="postal-expense-amount"
+                              value={expenseInput.digits ? Number(expenseInput.digits).toLocaleString("en-US") : ""}
+                              dir="ltr"
+                              inputMode="numeric"
+                              placeholder="0"
+                              disabled={isProcessing || expenseLocked}
+                              onChange={(e) => {
+                                const digits = e.target.value.replace(/,/g, "");
+                                if (/^\d{0,12}$/.test(digits)) setExpenseDraft({ ...expenseInput, digits });
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                      {expenseInput.branch && !internalExpense && (
+                        <Button type="button" variant="ghost" size="sm" disabled={isProcessing}
+                          onClick={() => setExpenseDraft({ branch: null, payee: "", digits: "" })}>
+                          <X className="me-1 h-4 w-4" />{t("postal.internalExpense.clear")}
+                        </Button>
+                      )}
+                    </>}
+              </fieldset>
+            )}
             <div className="space-y-2">
               <Label htmlFor="shipment-address">{t("postal.address")}</Label>
               <Textarea

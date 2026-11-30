@@ -1,12 +1,6 @@
-negative delivery fee
-
 PWA Faster
 
-simplify sale details for coach
-
 sidebar redesign mobile view
-
-Post Service Notification
 
 Product Live Recongnition on camera
 

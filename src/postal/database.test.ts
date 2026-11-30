@@ -1166,4 +1166,97 @@ describe('Post Service PostgreSQL authorization and transactions', () => {
     expect(rpc.rows).toHaveLength(6)
     expect(rpc.rows.every((x) => !x.prosecdef && !x.anonymous)).toBe(true)
   })
+
+  it('records branch expenses and payouts atomically, with office-only visibility', async () => {
+    await pg.exec('RESET ROLE')
+    for (const name of [
+      '20261101232114_postal_branch_area_optional',
+      '20261103183515_postal_primary_branch',
+      '20261113140419_postal_command_dispatch_routes',
+      '20261130192049_postal_internal_delivery_expenses',
+    ]) {
+      await pg.exec(readFileSync(new URL(`../../supabase/migrations/${name}.sql`, import.meta.url), 'utf8'))
+    }
+    await pg.query("SELECT set_config('request.jwt.claim.role','service_role',false)")
+    await pg.query("UPDATE public.workspace_access_overrides SET value='grant' WHERE workspace_id=$1 AND value<>'grant'", [w])
+    await pg.query("SELECT set_config('request.jwt.claim.role','',false)")
+    const staffWithoutOffice = crypto.randomUUID()
+    await pg.query("INSERT INTO public.profiles VALUES ($1, 'Staff without office access', 'staff', $2, $2)", [staffWithoutOffice, w])
+    const organization = (await pg.query<{ organization_id: string }>(
+      'SELECT organization_id FROM public.postal_memberships WHERE user_id=$1', [merchant],
+    )).rows[0].organization_id
+
+    await actor(admin)
+    const branchForm = { workspace_id: w, name: 'Baghdad distributor', governorate: 'baghdad',
+      track_internal_delivery_expenses: true }
+    const branchRequest = crypto.randomUUID()
+    const saveBranch = async (payload: object, request = crypto.randomUUID()) => (await pg.query<{
+      branch: { id: string; track_internal_delivery_expenses: boolean }
+    }>('SELECT public.postal_save_branch($1::jsonb, $2) AS branch', [JSON.stringify(payload), request])).rows[0].branch
+    const distributor = await saveBranch(branchForm, branchRequest)
+    expect(await saveBranch(branchForm, branchRequest)).toEqual(distributor)
+    const standard = await saveBranch({ ...branchForm, name: 'Standard branch', track_internal_delivery_expenses: false })
+    expect(standard.track_internal_delivery_expenses).toBe(false)
+
+    const payload = { ...form, organization_id: organization, recipient_name: 'Expense recipient',
+      internal_delivery_expense: { branch_id: distributor.id, payee: 'South Iraq Logistics', amount: 5000 } }
+    await actor(staff)
+    await expect(command('create_shipment', {
+      ...payload, internal_delivery_expense: { ...payload.internal_delivery_expense, branch_id: standard.id },
+    })).rejects.toThrow('postal_internal_expense_branch_unavailable')
+    expect((await pg.query("SELECT id FROM public.postal_shipments WHERE recipient_name='Expense recipient'")).rows).toHaveLength(0)
+
+    const createId = crypto.randomUUID()
+    const created = await command('create_shipment', payload, createId)
+    expect(await command('create_shipment', payload, createId)).toEqual(created)
+    expect(created).toMatchObject({ cod_amount: -25000, delivery_fee: 6000 })
+    expect(created).not.toHaveProperty('internal_delivery_expense')
+    const expense = (await pg.query<{ id: string; updated_at: string }>(
+      'SELECT id, updated_at::text FROM public.postal_internal_expense_details WHERE shipment_id=$1', [created.id],
+    )).rows[0]
+    const payout = { id: created.id, expense_id: expense.id, expense_updated_at: expense.updated_at,
+      signed_amount: 2000, payment_method: 'cash', direction: 'outgoing' }
+    const payoutId = crypto.randomUUID()
+    const payment = await command('internal_delivery_expense_payment', payout, payoutId)
+    expect(await command('internal_delivery_expense_payment', payout, payoutId)).toEqual(payment)
+    expect(payment.payment_transaction).toMatchObject({ source_type: 'postal_internal_delivery_expense',
+      amount: 2000, direction: 'outgoing', counterparty_name: 'South Iraq Logistics', currency: 'iqd' })
+    await expect(command('internal_delivery_expense_payment', payout)).rejects.toThrow('postal_stale_shipment')
+    const fresh = (await pg.query<{ updated_at: string }>(
+      'SELECT updated_at::text FROM public.postal_internal_expense_details WHERE id=$1', [expense.id],
+    )).rows[0]
+    await expect(command('internal_delivery_expense_payment', {
+      ...payout, expense_updated_at: fresh.updated_at, signed_amount: 3001,
+    })).rejects.toThrow('postal_invalid_payment')
+    const statement = async (branchId: string, page = 1, search = 'Logistics') =>
+      (await pg.query<{ result: unknown }>(
+        'SELECT public.postal_internal_expense_statement($1,$2,$3,1,NULL,NULL,$4) AS result', [w, branchId, page, search],
+      )).rows[0].result
+    expect(await statement(distributor.id)).toMatchObject({
+      amount: '5000', paid: '2000', total: 1,
+      rows: [{ shipment_id: created.id, payee: 'South Iraq Logistics', governorate: 'erbil', area: 'ankawa' }],
+    })
+    expect(await statement(distributor.id, 2)).toMatchObject({ total: 1, rows: [] })
+    expect(await statement(standard.id)).toMatchObject({ total: 0, rows: [] })
+    expect(await statement(distributor.id, 1, 'unrelated')).toMatchObject({ total: 0, rows: [] })
+
+    await actor(admin)
+    await expect(command('delete_draft', { id: created.id, revision: created.revision }))
+      .rejects.toThrow('postal_internal_expense_paid')
+    await saveBranch({ ...branchForm, id: distributor.id, track_internal_delivery_expenses: false })
+    expect(await statement(distributor.id)).toMatchObject({ total: 1, paid: '2000' })
+    await expect(command('create_shipment', payload)).rejects.toThrow('postal_internal_expense_branch_unavailable')
+
+    for (const user of [merchant, staffWithoutOffice, outsider]) {
+      await actor(user)
+      await expect(command('create_shipment', payload)).rejects.toThrow('postal_not_authorized')
+      await expect(command('internal_delivery_expense_payment', payout)).rejects.toThrow('postal_not_authorized')
+      await expect(statement(distributor.id)).rejects.toThrow('postal_not_authorized')
+      expect((await pg.query('SELECT id FROM public.postal_internal_expense_details WHERE id=$1', [expense.id])).rows).toHaveLength(0)
+      expect((await pg.query('SELECT id FROM public.payment_transactions WHERE source_subrecord_id=$1', [expense.id])).rows).toHaveLength(0)
+    }
+    await actor(merchant)
+    expect((await pg.query('SELECT cod_amount, delivery_fee FROM public.postal_shipments WHERE id=$1', [created.id])).rows)
+      .toEqual([{ cod_amount: -25000, delivery_fee: 6000 }])
+  })
 })

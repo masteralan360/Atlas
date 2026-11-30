@@ -165,6 +165,7 @@ export function BranchDialog({
   const [address, setAddress] = useState(branch?.address ?? '')
   const [active, setActive] = useState(branch?.active ?? true)
   const [isPrimary, setIsPrimary] = useState(branch?.is_primary ?? false)
+  const [trackInternalExpenses, setTrackInternalExpenses] = useState(branch?.track_internal_delivery_expenses ?? false)
   const action = usePostalAction()
   const locationCatalogQuery = usePostalLocationCatalog(scope)
   const locationCatalog = locationCatalogQuery.data ?? emptyPostalLocationCatalog
@@ -179,6 +180,7 @@ export function BranchDialog({
     address: address.trim(),
     active,
     is_primary: active && isPrimary,
+    track_internal_delivery_expenses: trackInternalExpenses,
   }
   return (
     <AppDialog
@@ -252,6 +254,14 @@ export function BranchDialog({
                 }}
               />
               {t('postal.active')}
+            </Label>
+            <Label className="flex gap-2">
+              <Checkbox
+                checked={trackInternalExpenses}
+                disabled={action.busy}
+                onCheckedChange={(checked) => setTrackInternalExpenses(checked === true)}
+              />
+              {t('postal.internalExpense.track')}
             </Label>
             <Label className="flex gap-2">
               <Checkbox

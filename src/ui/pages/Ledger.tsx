@@ -190,6 +190,7 @@ type LedgerEntryType =
     | 'postal_cod'
     | 'postal_settlement'
     | 'postal_delivery_fee'
+    | 'postal_internal_delivery_expense'
     | 'pos_sale'
     | 'instant_pos_sale'
     | 'ecommerce_receivable'
@@ -371,6 +372,8 @@ function resolveSalePaymentMethod(
 
 function ledgerTypeLabel(type: LedgerEntryType, t: any) {
     switch (type) {
+        case 'postal_internal_delivery_expense':
+            return t('postal.internalExpense.payout')
         case 'pos_sale':
             return t('ledger.type.posSale', { defaultValue: 'POS Sale' })
         case 'instant_pos_sale':
@@ -1606,7 +1609,8 @@ function buildPaymentLedgerEntry(transaction: PaymentTransaction, context: Ledge
             return null
         case 'postal_cod':
         case 'postal_settlement':
-        case 'postal_delivery_fee': {
+        case 'postal_delivery_fee':
+        case 'postal_internal_delivery_expense': {
             const rawShipmentReference = transaction.metadata?.shipmentReference
             const shipmentReference = typeof rawShipmentReference === 'string' && /^PS-\d{4}-\d{6,}$/i.test(rawShipmentReference)
                 ? rawShipmentReference : null
@@ -1620,7 +1624,9 @@ function buildPaymentLedgerEntry(transaction: PaymentTransaction, context: Ledge
                         ? 'postal.collection'
                         : transaction.sourceType === 'postal_settlement'
                             ? 'postal.settlement'
-                            : 'postal.deliveryFeeCollection',
+                            : transaction.sourceType === 'postal_internal_delivery_expense'
+                                ? 'postal.internalExpense.payout'
+                                : 'postal.deliveryFeeCollection',
                 ),
                 ...relation,
                 routePath: shipmentReference ? `/post-service/shipments/${shipmentReference}` : '/post-service' }

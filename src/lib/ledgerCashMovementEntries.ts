@@ -148,6 +148,7 @@ export function getLedgerCashMovementFromPayment(
         case 'postal_cod':
         case 'postal_settlement':
         case 'postal_delivery_fee':
+        case 'postal_internal_delivery_expense':
         case 'rental_payment':
         case 'rental_deposit':
         case 'rental_deposit_refund':

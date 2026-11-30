@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLocation } from 'wouter'
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table'
-import { Building2, FileText, Link2, Unlink, RefreshCw, Search, Wallet, TrendingUp, TrendingDown, Scale, HandCoins, Printer, Loader2 } from 'lucide-react'
+import { Building2, FileText, Link2, Unlink, RefreshCw, Search, Wallet, TrendingUp, TrendingDown, Scale, HandCoins, Printer, Loader2, Truck } from 'lucide-react'
 import { Button, Card, CardContent, CardHeader, CardTitle, Badge, Input, Select, SelectTrigger, SelectValue, SelectContent, SelectItem, Table, TableHeader, TableHead, TableBody, TableRow, TableCell } from '@/ui/components'
 import { AppPagination } from '@/ui/components/AppPagination'
 import { DateRangeFilters } from '@/ui/components/DateRangeFilters'
@@ -35,6 +35,7 @@ import { PostalError, PostalLoading } from './shared'
 import { PrintFlow } from '@/ui/components/PrintFlow'
 import { useWorkspace } from '@/workspace'
 import { useToast } from '@/ui/components/use-toast'
+import { BranchExpenseStatement } from './BranchExpenseStatement'
 
 const KINDS: readonly PostalStatementKind[] = postalStatementDisplayConfig.showRecipientCollectionRows
   ? ['all', 'delivery_accrual', 'collection', 'settlement', 'delivery_fee']
@@ -42,7 +43,26 @@ const KINDS: readonly PostalStatementKind[] = postalStatementDisplayConfig.showR
 const kindKeys = { all: 'postal.statement.allTransactions', delivery_accrual: 'postal.statement.deliveryAccrual', collection: 'postal.statement.recipientMovements', settlement: 'postal.settlementEvent', delivery_fee: 'postal.deliveryFeeCollection' } as const
 export function OrganizationAccountStatement({ scope }: { scope: PostalScope }) {
   // Remount on workspace/viewer/permission changes so selections cannot leak scopes.
-  return <StatementContent key={JSON.stringify(scope)} scope={scope} />
+  return <StatementViews key={JSON.stringify(scope)} scope={scope} />
+}
+function StatementViews({ scope }: { scope: PostalScope }) {
+  const { t } = useTranslation()
+  const [branchExpenses, setBranchExpenses] = useState(false)
+  return (
+    <div className="min-w-0 space-y-4">
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" variant={branchExpenses ? 'outline' : 'secondary'} aria-pressed={!branchExpenses}
+          className="gap-2" onClick={() => setBranchExpenses(false)}>
+          <Building2 className="h-4 w-4" aria-hidden="true" />{t('postal.internalExpense.organizationCod')}
+        </Button>
+        <Button type="button" variant={branchExpenses ? 'secondary' : 'outline'} aria-pressed={branchExpenses}
+          className="gap-2" onClick={() => setBranchExpenses(true)}>
+          <Truck className="h-4 w-4" aria-hidden="true" />{t('postal.internalExpense.statement')}
+        </Button>
+      </div>
+      {branchExpenses ? <BranchExpenseStatement scope={scope} /> : <StatementContent scope={scope} />}
+    </div>
+  )
 }
 function StatementContent({ scope }: { scope: PostalScope }) {
   const { t, i18n } = useTranslation()

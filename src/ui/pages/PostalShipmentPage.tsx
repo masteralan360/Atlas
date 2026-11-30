@@ -81,6 +81,8 @@ import { ShipmentArchiveDialog } from '@/postal/ShipmentArchiveDialog'
 import { ShipmentRestoreDialog } from '@/postal/ShipmentRestoreDialog'
 import { OperationDialog } from '@/postal/OperationDialog'
 import { CodPaymentDialog } from '@/postal/CodPaymentDialog'
+import { usePostalInternalExpense, type PostalInternalExpense } from '@/local-db/postalInternalExpenses'
+import { canReadPostalStatement } from '@/local-db/postalStatementData'
 import { ShipmentQr } from '@/postal/ShipmentLabel'
 import { ShipmentAttachmentsDialog } from '@/ui/components/postal/ShipmentAttachmentsDialog'
 import { cleanupDeletedShipmentAttachments } from '@/postal/shipmentAttachments'
@@ -134,6 +136,10 @@ export default function PostalShipmentPage({
   const history = usePostalEvents(scope, shipmentUuid)
   const codHistory = usePostalCodHistory(scope, shipmentUuid)
   const deliveryFeeHistory = usePostalDeliveryFeeHistory(scope, shipmentUuid)
+  const canAccessInternalExpense = canReadPostalStatement(scope)
+  const internalExpenseQuery = usePostalInternalExpense(scope, shipmentUuid)
+  const internalExpense = canAccessInternalExpense ? internalExpenseQuery.data?.expense : null
+  const [payout, setPayout] = useState<PostalInternalExpense | null>(null)
   const [edit, setEdit] = useState(false)
   const [copy, setCopy] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -710,6 +716,49 @@ export default function PostalShipmentPage({
           </div>
         </section>
       )}
+      {canAccessInternalExpense && (
+        internalExpenseQuery.isPending ? <PostalLoading />
+          : internalExpenseQuery.error ? <PostalError retry={() => void internalExpenseQuery.refetch()} />
+            : internalExpense && (
+              <section className="space-y-4 rounded-xl border bg-card p-4 sm:p-5">
+                <h2 className="flex items-center gap-2 font-semibold">
+                  <Truck className="h-5 w-5 text-primary" aria-hidden="true" />
+                  {t('postal.internalExpense.title')}
+                </h2>
+                <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                  <div className="min-w-0">
+                    <dt className="text-sm text-muted-foreground">{t('postal.internalExpense.branch')}</dt>
+                    <dd className="break-words font-medium">{internalExpense.branch_name}</dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-sm text-muted-foreground">{t('postal.internalExpense.payee')}</dt>
+                    <dd className="break-words font-medium">{internalExpense.payee}</dd>
+                  </div>
+                  {([
+                    ['amount', internalExpense.amount],
+                    ['paid', internalExpense.paid],
+                    ['outstanding', internalExpense.amount - internalExpense.paid],
+                  ] as const).map(([label, amount]) => (
+                    <div key={label}>
+                      <dt className="text-sm text-muted-foreground">{t(`postal.internalExpense.${label}`)}</dt>
+                      <dd className="font-medium tabular-nums">
+                        <bdi>{amount.toLocaleString(i18n.language)} {t('postal.iqd')}</bdi>
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+                {internalExpense.paid < internalExpense.amount && (
+                  <div className="flex justify-end border-t pt-4">
+                    <Button className="w-full gap-2 sm:w-auto" disabled={internalExpenseQuery.isFetching}
+                      onClick={() => setPayout(internalExpense)}>
+                      <CircleDollarSign className="h-4 w-4" aria-hidden="true" />
+                      {t('postal.internalExpense.recordPayout')}
+                    </Button>
+                  </div>
+                )}
+              </section>
+            )
+      )}
       {history.isLoading ? (
         <PostalLoading />
       ) : history.error ? (
@@ -775,6 +824,16 @@ export default function PostalShipmentPage({
           summary={summary}
           kind={payment}
           onClose={() => setPayment(null)}
+        />
+      )}
+      {canAccessInternalExpense && payout?.shipment_id === shipment.id && (
+        <CodPaymentDialog
+          scope={scope}
+          shipment={shipment}
+          summary={summary}
+          kind="internal_delivery_expense"
+          internalExpense={payout}
+          onClose={() => setPayout(null)}
         />
       )}
       <DeleteConfirmationDialog

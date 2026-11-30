@@ -296,13 +296,19 @@ export function BranchPicker({
   label,
   disabled,
   excludedBranchIds,
+  internalExpenseBranchesOnly,
+  allowInactive = false,
+  required = true,
   onChange,
 }: {
   scope: PostalScope
-  value: PostalBranch | null
+  value: Pick<PostalBranch, 'id' | 'name'> & Partial<Pick<PostalBranch, 'is_primary'>> | null
   label: string
   disabled?: boolean
   excludedBranchIds?: readonly string[]
+  internalExpenseBranchesOnly?: boolean
+  allowInactive?: boolean
+  required?: boolean
   onChange: (value: PostalBranch) => void
 }) {
   const { t } = useTranslation()
@@ -316,6 +322,7 @@ export function BranchPicker({
     {
       ...scope,
       kind: 'branches',
+      internalExpenseBranchFilter: internalExpenseBranchesOnly ? (allowInactive ? 'all' : 'active') : undefined,
       search,
       page: pagination.currentPage,
       pageSize: pagination.pageSize,
@@ -331,11 +338,12 @@ export function BranchPicker({
   const excludedIds = new Set(excludedBranchIds ?? [])
   return (
     <div className="space-y-2">
-      <label className="text-sm font-medium">{label} *</label>
+      <label className="text-sm font-medium">{label}{required && ' *'}</label>
       <Button
         type="button"
         variant="outline"
         className="w-full justify-start"
+        aria-label={value ? `${label} · ${value.name}` : label}
         disabled={disabled}
         onClick={() => setOpen(true)}
       >
@@ -380,7 +388,7 @@ export function BranchPicker({
                     type="button"
                     variant="ghost"
                     key={branch.id}
-                    disabled={!branch.active || excludedIds.has(branch.id)}
+                    disabled={(!allowInactive && !branch.active) || excludedIds.has(branch.id)}
                     onClick={() => {
                       onChange(branch)
                       setOpen(false)

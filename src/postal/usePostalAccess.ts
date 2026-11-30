@@ -22,6 +22,8 @@ export function usePostalScope(): PostalScope {
         : 'office'
   const workspaceId = user?.workspaceId ?? ''
   const userId = user?.id ?? ''
+  const canReadInternalExpenses = role === 'admin'
+    || (user?.role === 'staff' && role === 'office' && permissionKeys.includes('postService.officeEmployee'))
   useEffect(() => {
     if (!workspaceId || !userId) return
     void retryPendingShipmentAttachmentCleanup(workspaceId)
@@ -70,6 +72,14 @@ export function usePostalScope(): PostalScope {
         refresh,
       )
     }
+    if (canReadInternalExpenses) {
+      channel.on('postgres_changes', {
+        event: '*', schema: 'public', table: 'postal_internal_delivery_expenses',
+        filter: `workspace_id=eq.${workspaceId}`,
+      }, () => {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.postal.internalExpenses(workspaceId) })
+      })
+    }
     channel.on(
       'postgres_changes',
       {
@@ -91,15 +101,14 @@ export function usePostalScope(): PostalScope {
       clearTimeout(timer)
       void supabase.removeChannel(channel)
     }
-  }, [workspaceId, userId])
+  }, [workspaceId, userId, canReadInternalExpenses])
   return {
     workspaceId,
     userId,
     role,
-    permissionScope: permissionKeys
-      .filter((x) => x.startsWith('postService.'))
-      .sort()
-      .join('|'),
+    permissionScope: user?.role === 'admin' || user?.role === 'staff'
+      ? permissionKeys.filter((x) => x.startsWith('postService.')).sort().join('|')
+      : '',
   }
 }
 export function usePostalAction() {
@@ -125,6 +134,12 @@ export function usePostalAction() {
         e && typeof e === 'object' && 'message' in e ? String(e.message) : ''
       const key = message.includes('stale_shipment')
         ? 'stale'
+        : message.includes('postal_internal_expense_branch_unavailable')
+          ? 'internalExpenseBranchUnavailable'
+          : message.includes('postal_internal_expense_paid')
+            ? 'internalExpensePaid'
+            : message.includes('postal_invalid_internal_expense')
+              ? 'invalidInternalExpense'
         : message.includes('postal_duplicate_branch_name')
           ? 'duplicateBranchName'
           : message.includes('postal_area_exists')
