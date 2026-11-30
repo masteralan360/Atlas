@@ -1165,6 +1165,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
     }
 
     const isSales = resolved.kind === 'sales'
+    const hideSalesOrderPricing = isSales && isCoachStaff
     const order = resolved.order
     const isApprovalRequested = isOrderApprovalRequested(order)
     const canEditOrder = !order.isArchived
@@ -1948,21 +1949,25 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                     </div>
                                                 </div>
 
-                                                <div className="grid grid-cols-3 gap-2">
+                                                <div className={cn('grid gap-2', hideSalesOrderPricing ? 'grid-cols-1' : 'grid-cols-3')}>
                                                     <InstallmentAmount
                                                         label={t('orders.details.plannedAmount', { defaultValue: 'Planned' })}
                                                         value={formatCurrency(installment.plannedAmount, currency, iqd)}
                                                     />
-                                                    <InstallmentAmount
-                                                        label={t('orders.details.paidAmount', { defaultValue: 'Paid' })}
-                                                        value={formatCurrency(installment.paidAmount, currency, iqd)}
-                                                        valueClassName="text-emerald-600"
-                                                    />
-                                                    <InstallmentAmount
-                                                        label={t('orders.details.outstanding') || 'Outstanding'}
-                                                        value={formatCurrency(installment.balanceAmount, currency, iqd)}
-                                                        valueClassName="font-bold"
-                                                    />
+                                                    {!hideSalesOrderPricing ? (
+                                                        <>
+                                                            <InstallmentAmount
+                                                                label={t('orders.details.paidAmount', { defaultValue: 'Paid' })}
+                                                                value={formatCurrency(installment.paidAmount, currency, iqd)}
+                                                                valueClassName="text-emerald-600"
+                                                            />
+                                                            <InstallmentAmount
+                                                                label={t('orders.details.outstanding') || 'Outstanding'}
+                                                                value={formatCurrency(installment.balanceAmount, currency, iqd)}
+                                                                valueClassName="font-bold"
+                                                            />
+                                                        </>
+                                                    ) : null}
                                                 </div>
                                             </div>
                                         )
@@ -2179,27 +2184,29 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                     </div>
                                 </div>
 
-                                <div className="rounded-3xl border border-border/50 bg-background/80 p-5 shadow-sm">
-                                    <div className="text-xs font-bold uppercase tracking-[0.18em] text-muted-foreground">{t('common.total') || 'Total'}</div>
-                                    <div className="mt-2 text-4xl font-black tracking-tight">{formatCurrency(order.total, currency, iqd)}</div>
-                                    <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
-                                        <div>
-                                            <div className="text-xs text-muted-foreground">{hasPendingDraftLoanRepayment
-                                                ? t('orders.draftFinancing.plannedInitialRepayment')
-                                                : t('orders.details.paidAmount', { defaultValue: 'Paid' })}</div>
-                                            <div className={cn('font-semibold', hasPendingDraftLoanRepayment ? 'text-violet-600' : 'text-emerald-600')}>
-                                                {formatCurrency(paidAmount, currency, iqd)}
+                                {!hideSalesOrderPricing ? (
+                                    <div className="rounded-3xl border border-border/50 bg-background/80 p-5 shadow-sm">
+                                        <div className="text-xs font-bold uppercase tracking-[0.18em] text-muted-foreground">{t('common.total') || 'Total'}</div>
+                                        <div className="mt-2 text-4xl font-black tracking-tight">{formatCurrency(order.total, currency, iqd)}</div>
+                                        <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
+                                            <div>
+                                                <div className="text-xs text-muted-foreground">{hasPendingDraftLoanRepayment
+                                                    ? t('orders.draftFinancing.plannedInitialRepayment')
+                                                    : t('orders.details.paidAmount', { defaultValue: 'Paid' })}</div>
+                                                <div className={cn('font-semibold', hasPendingDraftLoanRepayment ? 'text-violet-600' : 'text-emerald-600')}>
+                                                    {formatCurrency(paidAmount, currency, iqd)}
+                                                </div>
+                                                {hasPendingDraftLoanRepayment ? (
+                                                    <div className="mt-0.5 text-xs text-muted-foreground">{t('orders.draftFinancing.notPostedYet')}</div>
+                                                ) : null}
                                             </div>
-                                            {hasPendingDraftLoanRepayment ? (
-                                                <div className="mt-0.5 text-xs text-muted-foreground">{t('orders.draftFinancing.notPostedYet')}</div>
-                                            ) : null}
-                                        </div>
-                                        <div>
-                                            <div className="text-xs text-muted-foreground">{t('orders.details.outstanding') || 'Outstanding'}</div>
-                                            <div className="font-semibold">{formatCurrency(outstanding, currency, iqd)}</div>
+                                            <div>
+                                                <div className="text-xs text-muted-foreground">{t('orders.details.outstanding') || 'Outstanding'}</div>
+                                                <div className="font-semibold">{formatCurrency(outstanding, currency, iqd)}</div>
+                                            </div>
                                         </div>
                                     </div>
-                                </div>
+                                ) : null}
                             </div>
 
                             {hasPendingDraftLoanRepayment ? (
@@ -2376,7 +2383,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                             <div className="mt-1 font-medium">{freeBonusQuantity}{freeBonusItemUnitLabel ? ` ${freeBonusItemUnitLabel}` : ''}</div>
                                                         </div>
                                                     ) : null}
-                                                    <div className="rounded-2xl border bg-muted/20 p-3">
+                                                    {!hideSalesOrderPricing ? <div className="rounded-2xl border bg-muted/20 p-3">
                                                         <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">{t('orders.details.lineTotal') || 'Line Total'}</div>
                                                         {hasReturnAdjustment ? (
                                                             <ReturnedOrderValue
@@ -2385,11 +2392,11 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                                 originalValue={formatCurrency(item.lineTotal, currency, iqd)}
                                                             />
                                                         ) : <div className="mt-1 font-medium">{formatCurrency(item.lineTotal, currency, iqd)}</div>}
-                                                    </div>
-                                                    <div className="rounded-2xl border bg-muted/20 p-3">
+                                                    </div> : null}
+                                                    {!hideSalesOrderPricing ? <div className="rounded-2xl border bg-muted/20 p-3">
                                                         <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">{t('orders.details.unitPrice') || 'Unit Price'}</div>
                                                         <div className="mt-1 font-medium">{formatCurrency(item.convertedUnitPrice, currency, iqd)}</div>
-                                                    </div>
+                                                    </div> : null}
                                                     {(!isSales || canViewProfit) && (
                                                         <div className="rounded-2xl border bg-muted/20 p-3">
                                                             <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">{isSales ? (t('orders.details.itemProfit') || 'Item Profit') : (t('orders.details.receivedUnits') || 'Received Units')}</div>
@@ -2437,9 +2444,9 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                 <TableHead className="text-end">{t('orders.form.table.qty') || 'Qty'}</TableHead>
                                                 {showFreeBonus && <TableHead className="text-end">{t('orders.details.freeBonus', { defaultValue: 'Free Bonus' })}</TableHead>}
                                                 {!isSales && <TableHead className="text-end">{t('orders.details.received') || 'Received'}</TableHead>}
-                                                <TableHead className="text-end">{t('orders.form.table.price') || 'Unit Price'}</TableHead>
+                                                {!hideSalesOrderPricing && <TableHead className="text-end">{t('orders.form.table.price') || 'Unit Price'}</TableHead>}
                                                 {isSales && canViewProfit && <TableHead className="text-end">{t('orders.details.costPerUnit') || 'Cost / Unit'}</TableHead>}
-                                                <TableHead className="text-end">{t('common.total') || 'Total'}</TableHead>
+                                                {!hideSalesOrderPricing && <TableHead className="text-end">{t('common.total') || 'Total'}</TableHead>}
                                                 {isSales && canViewProfit && <TableHead className="text-end">{t('orders.details.itemProfit') || 'Item Profit'}</TableHead>}
                                                 {canReturnCurrentSalesOrder && <TableHead className="text-end">{t('common.actions') || 'Actions'}</TableHead>}
                                             </TableRow>
@@ -2522,16 +2529,16 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                          </TableCell>
                                                         {showFreeBonus && <TableCell className="text-end">{freeBonusQuantity}{freeBonusItemUnitLabel ? ` ${freeBonusItemUnitLabel}` : ''}</TableCell>}
                                                         {!isSales && <TableCell className="text-end">{itemReceived}</TableCell>}
-                                                        <TableCell className="text-end">{formatCurrency(item.convertedUnitPrice, currency, iqd)}</TableCell>
+                                                        {!hideSalesOrderPricing && <TableCell className="text-end">{formatCurrency(item.convertedUnitPrice, currency, iqd)}</TableCell>}
                                                         {isSales && canViewProfit && <TableCell className="text-end">{formatCurrency(getOrderLineSelectedUnitCost(salesItem), currency, iqd)}</TableCell>}
-                                                        <TableCell className="text-end font-semibold">
+                                                        {!hideSalesOrderPricing && <TableCell className="text-end font-semibold">
                                                             {hasReturnAdjustment ? (
                                                                 <ReturnedOrderValue
                                                                     currentValue={formatCurrency(remainingLineTotal, currency, iqd)}
                                                                     originalValue={formatCurrency(item.lineTotal, currency, iqd)}
                                                                 />
                                                             ) : formatCurrency(item.lineTotal, currency, iqd)}
-                                                        </TableCell>
+                                                        </TableCell>}
                                                         {isSales && canViewProfit && (
                                                             <TableCell className="text-end">
                                                                 {hasReturnAdjustment ? (
@@ -2565,11 +2572,11 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                 </div>
                             )}
 
-                            <div className="mt-4 grid gap-3 md:grid-cols-3">
-                                <div className="rounded-2xl border bg-muted/20 p-4">
+                            <div className={cn('mt-4 grid gap-3', hideSalesOrderPricing ? 'md:grid-cols-2' : 'md:grid-cols-3')}>
+                                {!hideSalesOrderPricing ? <div className="rounded-2xl border bg-muted/20 p-4">
                                     <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] text-muted-foreground"><ShoppingCart className="h-4 w-4" />{t('orders.details.subtotal') || 'Subtotal'}</div>
                                     <div className="mt-2 text-xl font-black">{formatCurrency(order.subtotal, currency, iqd)}</div>
-                                </div>
+                                </div> : null}
                                 <div className="rounded-2xl border bg-muted/20 p-4">
                                     <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] text-muted-foreground"><Receipt className="h-4 w-4" />{t('orders.details.discount') || 'Discount'}</div>
                                     <div className="mt-2 text-xl font-black">{formatCurrency(order.discount, currency, iqd)}</div>
@@ -2579,7 +2586,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                     <div className="mt-2 text-xl font-black">{formatCurrency(isSales ? (order as SalesOrder).tax : order.total, currency, iqd)}</div>
                                 </div>
                             </div>
-                            {orderAdjustments.length > 0 ? (
+                            {!hideSalesOrderPricing && orderAdjustments.length > 0 ? (
                                 <div className="mt-4 rounded-2xl border border-primary/20 bg-primary/5 p-4">
                                     <div className="flex flex-wrap items-center justify-between gap-3">
                                         <div className="text-sm font-black">{t('orders.adjustments.title', { defaultValue: 'Order Adjustments' })}</div>

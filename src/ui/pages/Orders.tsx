@@ -846,6 +846,9 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
         || (user?.role === 'staff' && !(activeTab === 'sales'
             && permissionKeys.includes('coach')
             && !permissionKeys.includes('orders.saleOrdersAccess')))
+    const hideSalesOrderTotal = activeTab === 'sales'
+        && user?.role === 'staff'
+        && permissionKeys.includes('coach')
     const canDeleteOrders = user?.role === 'admin'
     const canApproveOrderRequests = user?.role === 'admin'
     const availableSalesProductIdsByStorage = useMemo(() => {
@@ -1817,6 +1820,10 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
 
     function renderOrderTable() {
         const rows = paginatedOrders.rows
+        const columnCount = 9
+            + (activeTab === 'sales' ? 1 : 0)
+            + (activeTab === 'sales' && salesAgentCommissionsEnabled ? 1 : 0)
+            - (hideSalesOrderTotal ? 1 : 0)
 
         return (
             <div className="overflow-x-auto">
@@ -1829,7 +1836,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                             {activeTab === 'sales' ? <TableHead>{t('orders.table.createdBy')}</TableHead> : null}
                             <TableHead>{t('orders.table.items') || 'Items'}</TableHead>
                             <TableHead>{t('common.status') || 'Status'}</TableHead>
-                            <TableHead>{t('common.total') || 'Total'}</TableHead>
+                            {!hideSalesOrderTotal ? <TableHead>{t('common.total') || 'Total'}</TableHead> : null}
                             <TableHead>{t('orders.form.date') || 'Date'}</TableHead>
                             <TableHead>{t('orders.table.fulfilledDate', { defaultValue: 'Fulfilled date' })}</TableHead>
                             <TableHead>{t('orders.paymentStatus', { defaultValue: 'Payment status' })}</TableHead>
@@ -1839,7 +1846,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                     <TableBody>
                         {ordersPage.isLoading ? (
                             <TableRow>
-                                <TableCell colSpan={9 + (activeTab === 'sales' ? 1 : 0) + (activeTab === 'sales' && salesAgentCommissionsEnabled ? 1 : 0)}>
+                                <TableCell colSpan={columnCount}>
                                     <div className="flex min-h-60 items-center justify-center gap-2 text-center text-muted-foreground" aria-live="polite">
                                         <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
                                         {t('common.loading', { defaultValue: 'Loading...' })}
@@ -1848,13 +1855,13 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                             </TableRow>
                         ) : hasOrderListError ? (
                             <TableRow>
-                                <TableCell colSpan={9 + (activeTab === 'sales' ? 1 : 0) + (activeTab === 'sales' && salesAgentCommissionsEnabled ? 1 : 0)} className="py-12 text-center text-destructive">
+                                <TableCell colSpan={columnCount} className="py-12 text-center text-destructive">
                                     {t('orders.listLoadError')}
                                 </TableCell>
                             </TableRow>
                         ) : rows.length === 0 ? (
                             <TableRow>
-                                <TableCell colSpan={9 + (activeTab === 'sales' ? 1 : 0) + (activeTab === 'sales' && salesAgentCommissionsEnabled ? 1 : 0)} className="py-12 text-center text-muted-foreground">
+                                <TableCell colSpan={columnCount} className="py-12 text-center text-muted-foreground">
                                     {t('common.noData') || 'No data available'}
                                 </TableCell>
                             </TableRow>
@@ -1952,7 +1959,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                                             ) : null}
                                         </div>
                                     </TableCell>
-                                    <TableCell>{formatCurrency(row.total, row.currency, features.iqd_display_preference)}</TableCell>
+                                    {!hideSalesOrderTotal ? <TableCell>{formatCurrency(row.total, row.currency, features.iqd_display_preference)}</TableCell> : null}
                                     <TableCell>{formatDate(row.createdAt)}</TableCell>
                                     <TableCell>{row.actualDeliveryDate ? formatDate(row.actualDeliveryDate) : '—'}</TableCell>
                                     <TableCell>
@@ -2121,7 +2128,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
 
                             <div className={cn(
                                 'grid gap-2 border-y border-border/50 py-3',
-                                activeTab === 'sales' ? 'grid-cols-4' : 'grid-cols-3'
+                                activeTab === 'sales' ? (hideSalesOrderTotal ? 'grid-cols-3' : 'grid-cols-4') : 'grid-cols-3'
                             )}>
                                 <div className="text-center">
                                     <div className="text-[10px] text-muted-foreground font-bold uppercase tracking-tight">{t('orders.table.items') || 'Items'}</div>
@@ -2135,10 +2142,12 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                                         </div>
                                     </div>
                                 ) : null}
-                                <div className="text-center border-s border-border/50">
-                                    <div className="text-[10px] text-muted-foreground font-bold uppercase tracking-tight">{t('common.total') || 'Total'}</div>
-                                    <div className="text-[11px] font-bold text-primary">{formatCurrency(row.total, row.currency, features.iqd_display_preference)}</div>
-                                </div>
+                                {!hideSalesOrderTotal ? (
+                                    <div className="text-center border-s border-border/50">
+                                        <div className="text-[10px] text-muted-foreground font-bold uppercase tracking-tight">{t('common.total') || 'Total'}</div>
+                                        <div className="text-[11px] font-bold text-primary">{formatCurrency(row.total, row.currency, features.iqd_display_preference)}</div>
+                                    </div>
+                                ) : null}
                                 <div className="text-center border-s border-border/50">
                                     <div className="text-[10px] text-muted-foreground font-bold uppercase tracking-tight">{t('orders.paymentStatus', { defaultValue: 'Payment status' })}</div>
                                     <div className={cn(
@@ -3348,7 +3357,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                                         </div>
                                         <div className="truncate text-sm text-muted-foreground">{partnerName}</div>
                                         <div className="text-xs text-muted-foreground">
-                                            {formatDate(order.createdAt)} · {formatCurrency(order.total, order.currency, features.iqd_display_preference)}
+                                            {formatDate(order.createdAt)}{hideSalesOrderTotal ? '' : ` · ${formatCurrency(order.total, order.currency, features.iqd_display_preference)}`}
                                         </div>
                                     </div>
                                     <Button

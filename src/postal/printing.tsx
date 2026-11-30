@@ -1,6 +1,7 @@
 import { Children, cloneElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import type { TFunction } from 'i18next'
 import {
+  POSTAL_SHIPMENT_LABEL_TEMPLATE_KEY,
   buildCustomTemplateLayoutPdf,
   createCustomTemplatePreview,
   getStoredCustomTemplateLabel,
@@ -14,6 +15,7 @@ import { setPrintPreviewEditorSource } from '@/lib/printPreviewEditorStore'
 import type { CustomTemplateLayout, TemplatePreview } from '@/lib/printPreviewEditorStore'
 import { generateTemplatePdf } from '@/services/pdfGenerator'
 import { printPdfBlob } from '@/services/pdfPrintService'
+import { printService } from '@/services/printService'
 import { EmptyShipmentLabel, EmptyShipmentQrLabel } from './EmptyShipmentLabel'
 import { ShipmentLabel, SmallShipmentLabel } from './ShipmentLabel'
 import {
@@ -255,6 +257,39 @@ export async function buildPostalLabelPdf(
     printLang,
     pageSizeMm: { widthMm: 100, heightMm: 100 },
   })
+}
+
+export function findPrimaryPostalShipmentLabelTemplate(
+  templates: readonly StoredCustomTemplateRow[],
+): StoredCustomTemplateRow | undefined {
+  return templates.find((template) =>
+    template.primary && template.module_type_key === POSTAL_SHIPMENT_LABEL_TEMPLATE_KEY,
+  )
+}
+
+export async function printPostalLabelToSystemPrinter(
+  shipment: PostalShipment,
+  workspaceId: string,
+  sender: { organizationName: string; organizationPhoneNumber?: string; workspaceName: string },
+  printLang: string,
+  printerName: string,
+  t: TFunction,
+  template?: StoredCustomTemplateRow,
+  locationCatalog: PostalLocationCatalog = emptyPostalLocationCatalog,
+): Promise<string | null> {
+  const label = await buildPostalLabelPdf(
+    shipment,
+    workspaceId,
+    sender,
+    printLang,
+    template,
+    locationCatalog,
+  )
+  return printService.printPdfToSystemPrinter(
+    label,
+    printerName,
+    `${t('postal.shipmentLabel')} - ${formatPostalShipmentId(shipment)}`,
+  )
 }
 
 export function preparePostalCustomLabel(

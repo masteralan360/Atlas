@@ -134,7 +134,10 @@ import {
   savePostalAutoScanEnabled,
 } from '@/postal/autoScanSettings'
 import { loadPostalShipmentLabelTemplates } from '@/lib/postalShipmentLabelTemplates'
-import { buildPostalLabelPdf } from '@/postal/printing'
+import {
+  findPrimaryPostalShipmentLabelTemplate,
+  printPostalLabelToSystemPrinter,
+} from '@/postal/printing'
 import { createPostalShipmentListTemplatePreview } from '@/postal/ShipmentListPrintTemplate'
 import { PrintSelectionModal } from '@/ui/components/PrintSelectionModal'
 import { setPrintPreviewEditorSource } from '@/lib/printPreviewEditorStore'
@@ -184,6 +187,7 @@ type BulkAdvancePlan = {
   sourceState: PostalState
   targetState: PostalState
   destinationBranch: PostalBranch | null
+  printerName: string
 }
 type BulkAdvanceFailure = {
   shipment: PostalShipment
@@ -194,12 +198,21 @@ type BulkAdvanceSummary = {
   targetState: PostalState
   successful: PostalShipment[]
   failed: BulkAdvanceFailure[]
+  labelsSubmitted: number
+  labelPrintFailures: Array<{ shipment: PostalShipment; reasonKey: string }>
 }
 type BulkAdvanceProgress = {
   completed: number
   total: number
   currentShipment: string | null
-  phase: 'receiving' | 'advancing'
+  phase: 'receiving' | 'advancing' | 'printing'
+}
+
+function postalLabelPrintErrorKey(error: unknown) {
+  if (error instanceof AutoScanPrinterUnavailableError) return 'printerUnavailable'
+  if (error instanceof AutoScanPrinterPaperSizeUnsupportedError) return 'paperSizeUnsupported'
+  if (error instanceof AutoScanNativePrintingUnavailableError) return 'nativeUnavailable'
+  return 'printFailed'
 }
 
 function postalBulkErrorKey(error: unknown) {
@@ -273,6 +286,8 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   const [bulkDestinationBranch, setBulkDestinationBranch] = useState<PostalBranch | null>(null)
   const [bulkPreflightContexts, setBulkPreflightContexts] = useState<Record<string, PostalShipmentTransitionContext>>({})
   const [bulkPreflightLoading, setBulkPreflightLoading] = useState(false)
+  const [bulkPrinterChecking, setBulkPrinterChecking] = useState(false)
+  const bulkPrinterCheckingRef = useRef(false)
   const [bulkPlan, setBulkPlan] = useState<BulkAdvancePlan | null>(null)
   const [bulkReceiveOpen, setBulkReceiveOpen] = useState(false)
   const [bulkProgressOpen, setBulkProgressOpen] = useState(false)
@@ -418,19 +433,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
       }
 
       const templates = await templatesPromise?.catch(() => []) ?? []
-      const primaryTemplate = templates.find((template) => template.primary)
-      const label = await buildPostalLabelPdf(
-        shipment,
-        scope.workspaceId,
-        {
-          organizationName: organization.name,
-          organizationPhoneNumber: organization.phone ?? '',
-          workspaceName: workspaceName || 'Atlas',
-        },
-        language,
-        primaryTemplate,
-        locationCatalog,
-      )
+      const primaryTemplate = findPrimaryPostalShipmentLabelTemplate(templates)
       if (!canAutoPrintRef.current) return
       if (autoScanPrinterUnavailableRef.current) return
       const printerName = configuredPrinter
@@ -442,10 +445,19 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
         })
         return
       }
-      const destinationPath = await printService.printPdfToSystemPrinter(
-        label,
+      const destinationPath = await printPostalLabelToSystemPrinter(
+        shipment,
+        scope.workspaceId,
+        {
+          organizationName: organization.name,
+          organizationPhoneNumber: organization.phone ?? '',
+          workspaceName: workspaceName || 'Atlas',
+        },
+        language,
         printerName,
-        `${t('postal.shipmentLabel')} - ${formatPostalShipmentId(shipment)}`,
+        t,
+        primaryTemplate,
+        locationCatalog,
       )
       if (destinationPath) {
         const shipmentReference = formatPostalShipmentId(shipment)
@@ -626,6 +638,51 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   const openAutoScanPrinterDialog = (resumeAfterSave: boolean) => {
     resumeAutoScanAfterPrinterSaveRef.current = resumeAfterSave
     setAutoScanPrinterDialogOpen(true)
+  }
+  const ensureBulkLabelPrinterReady = async (): Promise<string | null> => {
+    if (!canPrintShipments || !canAutoPrint) {
+      toast({
+        title: t('common.error'),
+        description: t('postal.autoScan.printPermissionRequired'),
+        variant: 'destructive',
+      })
+      return null
+    }
+    let printerName = autoScanPrinterRef.current
+    if (!printerName) {
+      try {
+        printerName = await getPostalAutoScanPrinter(scope.workspaceId)
+      } catch {
+        printerName = null
+      }
+      if (printerName) {
+        autoScanPrinterRef.current = printerName
+        setAutoScanPrinter(printerName)
+      }
+    }
+    if (!printerName) {
+      toast({
+        title: t('common.error'),
+        description: t('postal.autoScan.printerRequired'),
+        variant: 'destructive',
+      })
+      openAutoScanPrinterDialog(false)
+      return null
+    }
+    try {
+      if (!await printService.isSystemPrinterAvailable(printerName)) {
+        throw new AutoScanPrinterUnavailableError()
+      }
+      return printerName
+    } catch (error) {
+      toast({
+        title: t('common.error'),
+        description: t(`postal.autoScan.${postalLabelPrintErrorKey(error)}`),
+        variant: 'destructive',
+      })
+      openAutoScanPrinterDialog(false)
+      return null
+    }
   }
   const onAutoScanPrinterDialogOpenChange = (open: boolean) => {
     if (!open) resumeAutoScanAfterPrinterSaveRef.current = false
@@ -846,6 +903,8 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     bulkRunRef.current = true
     const successful: PostalShipment[] = []
     const failed: BulkAdvanceFailure[] = []
+    const labelPrintFailures: Array<{ shipment: PostalShipment; reasonKey: string }> = []
+    let labelsSubmitted = 0
     const pendingAdvance: Array<{
       selectedShipment: PostalShipmentPageRow
       cursor: { shipment: PostalShipment; transfer?: PostalTransfer }
@@ -1028,6 +1087,80 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
           phase: 'advancing',
         })
       }
+
+      if (successful.length > 0) {
+        const printContext = autoScanContextRef.current
+        setBulkProgress({
+          completed: 0,
+          total: successful.length,
+          currentShipment: formatPostalShipmentId(successful[0]),
+          phase: 'printing',
+        })
+        try {
+          let templatesPromise = labelTemplatesPromiseRef.current
+          if (!templatesPromise) {
+            templatesPromise = loadPostalShipmentLabelTemplates(scope.workspaceId)
+              .then((result) => result.failed ? [] : result.templates)
+            labelTemplatesPromiseRef.current = templatesPromise
+          }
+          const templates = await templatesPromise.catch(() => [])
+          const primaryTemplate = findPrimaryPostalShipmentLabelTemplate(templates)
+          const printSuccessfulShipments = async () => {
+            for (let index = 0; index < successful.length; index += 1) {
+              const shipment = successful[index]
+              setBulkProgress({
+                completed: index,
+                total: successful.length,
+                currentShipment: formatPostalShipmentId(shipment),
+                phase: 'printing',
+              })
+              try {
+                const organization = await getPostalOrganization(scope, shipment.organization_id)
+                const destinationPath = await printPostalLabelToSystemPrinter(
+                  shipment,
+                  scope.workspaceId,
+                  {
+                    organizationName: organization.name,
+                    organizationPhoneNumber: organization.phone ?? '',
+                    workspaceName: printContext.workspaceName || 'Atlas',
+                  },
+                  printContext.language,
+                  plan.printerName,
+                  printContext.t,
+                  primaryTemplate,
+                  printContext.locationCatalog,
+                )
+                labelsSubmitted += 1
+                if (destinationPath) {
+                  console.info('[Bulk shipment label dev print] status=saved', {
+                    shipment: formatPostalShipmentId(shipment),
+                    destination_path: destinationPath,
+                  })
+                }
+              } catch (error) {
+                labelPrintFailures.push({ shipment, reasonKey: postalLabelPrintErrorKey(error) })
+              }
+              setBulkProgress({
+                completed: index + 1,
+                total: successful.length,
+                currentShipment: index + 1 < successful.length
+                  ? formatPostalShipmentId(successful[index + 1])
+                  : null,
+                phase: 'printing',
+              })
+            }
+          }
+          const printJob = autoScanQueueRef.current.then(printSuccessfulShipments)
+          autoScanQueueRef.current = printJob.catch(() => undefined)
+          await printJob
+        } catch {
+          for (const shipment of successful) {
+            if (!labelPrintFailures.some((failure) => failure.shipment.id === shipment.id)) {
+              labelPrintFailures.push({ shipment, reasonKey: 'printFailed' })
+            }
+          }
+        }
+      }
     } finally {
       bulkRunRef.current = false
       await refreshPostalRecipientPaymentCache(
@@ -1048,7 +1181,13 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
         // retain the completion summary if the final list refresh is delayed.
       }
       setBulkProgressOpen(false)
-      setBulkSummary({ targetState: plan.targetState, successful, failed })
+      setBulkSummary({
+        targetState: plan.targetState,
+        successful,
+        failed,
+        labelsSubmitted,
+        labelPrintFailures,
+      })
       setBulkShipmentsById({})
       setBulkSelectionMode(false)
       setBulkPlan(null)
@@ -1946,17 +2085,26 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
         <AppDialog
           open={bulkAdvanceOpen}
           onOpenChange={(open) => {
-            if (!open && !bulkRunRef.current) setBulkAdvanceOpen(false)
+            if (!open && !bulkRunRef.current && !bulkPrinterCheckingRef.current) setBulkAdvanceOpen(false)
           }}
         >
-          <AppDialogContent className="max-w-xl">
+          <AppDialogContent
+            className="max-w-xl"
+            showCloseButton={!bulkPrinterChecking}
+            onEscapeKeyDown={(event) => {
+              if (bulkPrinterChecking) event.preventDefault()
+            }}
+            onInteractOutside={(event) => {
+              if (bulkPrinterChecking) event.preventDefault()
+            }}
+          >
             <AppDialogHeader>
               <AppDialogTitle className="flex items-center gap-2">
                 <ShieldCheck className="h-5 w-5 text-primary" />
                 {t('postal.bulk.dialogTitle')}
               </AppDialogTitle>
             </AppDialogHeader>
-            <AppDialogBody className="space-y-4">
+            <AppDialogBody className="space-y-4" aria-busy={bulkPrinterChecking}>
               <div className="rounded-lg border bg-muted/30 p-3">
                 <p className="text-sm font-semibold">
                   {t('postal.bulk.selectedCount', { count: selectedBulkShipments.length })}
@@ -2010,37 +2158,52 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
               </p>
             </AppDialogBody>
             <AppDialogFooter>
-              <Button variant="outline" className="w-full sm:w-auto" onClick={() => setBulkAdvanceOpen(false)}>
+              <Button variant="outline" className="w-full sm:w-auto" disabled={bulkPrinterChecking} onClick={() => setBulkAdvanceOpen(false)}>
                 {t('common.cancel')}
               </Button>
               <Button
                 className="w-full sm:w-auto"
                 disabled={
+                  bulkPrinterChecking ||
                   !selectedBulkState ||
                   !bulkTargetState ||
                   !(bulkAdvanceTargets[selectedBulkState]?.includes(bulkTargetState)) ||
                   (bulkTargetNeedsDestination(selectedBulkState, bulkTargetState, bulkNeedsNewTransfer) && !bulkDestinationBranch)
                 }
                 onClick={() => {
-                  if (!selectedBulkState || !bulkTargetState) return
-                  const plan: BulkAdvancePlan = {
-                    shipments: [...selectedBulkShipments],
-                    sourceState: selectedBulkState,
-                    targetState: bulkTargetState,
-                    destinationBranch: bulkDestinationBranch,
-                  }
-                  setBulkPlan(plan)
-                  setBulkAdvanceOpen(false)
-                  if (selectedBulkState === 'draft') {
-                    setBulkReceiveOpen(true)
-                  } else {
-                    setBulkProgressOpen(true)
-                    void executeBulkAdvance(plan)
-                  }
+                  if (!selectedBulkState || !bulkTargetState || bulkPrinterCheckingRef.current) return
+                  bulkPrinterCheckingRef.current = true
+                  setBulkPrinterChecking(true)
+                  void (async () => {
+                    try {
+                      const printerName = await ensureBulkLabelPrinterReady()
+                      if (!printerName) return
+                      const plan: BulkAdvancePlan = {
+                        shipments: [...selectedBulkShipments],
+                        sourceState: selectedBulkState,
+                        targetState: bulkTargetState,
+                        destinationBranch: bulkDestinationBranch,
+                        printerName,
+                      }
+                      setBulkPlan(plan)
+                      setBulkAdvanceOpen(false)
+                      if (selectedBulkState === 'draft') {
+                        setBulkReceiveOpen(true)
+                      } else {
+                        setBulkProgressOpen(true)
+                        void executeBulkAdvance(plan)
+                      }
+                    } finally {
+                      bulkPrinterCheckingRef.current = false
+                      setBulkPrinterChecking(false)
+                    }
+                  })()
                 }}
               >
-                <ArrowRight className="me-2 h-4 w-4" />
-                {t('postal.bulk.confirmAdvance')}
+                {bulkPrinterChecking
+                  ? <Loader2 className="me-2 h-4 w-4 animate-spin" />
+                  : <ArrowRight className="me-2 h-4 w-4" />}
+                {bulkPrinterChecking ? t('common.loading') : t('postal.bulk.confirmAdvance')}
               </Button>
             </AppDialogFooter>
           </AppDialogContent>
@@ -2120,6 +2283,11 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
                     })}
                   </p>
                   {bulkSummary.successful.length > 0 && (
+                    <p className="text-sm text-muted-foreground">
+                      {t('postal.bulk.labelsSubmitted', { count: bulkSummary.labelsSubmitted })}
+                    </p>
+                  )}
+                  {bulkSummary.successful.length > 0 && (
                     <section className="space-y-2">
                       <h3 className="font-semibold">{t('postal.bulk.successful', { count: bulkSummary.successful.length })}</h3>
                       <ul className="max-h-80 space-y-2 overflow-auto pe-1 text-sm">
@@ -2134,6 +2302,21 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
                         {bulkSummary.failed.map(({ shipment, lastState, reasonKey }) =>
                           renderBulkSummaryShipment(shipment, { lastState, reasonKey }),
                         )}
+                      </ul>
+                    </section>
+                  )}
+                  {bulkSummary.labelPrintFailures.length > 0 && (
+                    <section className="space-y-2">
+                      <h3 className="font-semibold text-destructive">
+                        {t('postal.bulk.labelPrintFailures', { count: bulkSummary.labelPrintFailures.length })}
+                      </h3>
+                      <ul className="max-h-48 space-y-2 overflow-auto pe-1 text-sm">
+                        {bulkSummary.labelPrintFailures.map(({ shipment, reasonKey }) => (
+                          <li key={shipment.id} className="rounded-lg border border-destructive/30 p-3">
+                            <span className="font-semibold" dir="ltr">{formatPostalShipmentId(shipment)}</span>
+                            <span className="text-muted-foreground">{' · '}{t(`postal.autoScan.${reasonKey}`)}</span>
+                          </li>
+                        ))}
                       </ul>
                     </section>
                   )}

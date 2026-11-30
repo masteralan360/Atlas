@@ -175,6 +175,7 @@ export function CoachData() {
               viewerId={user.id}
               coachUserId={viewedCoachUserId}
               canOpenOrder={canAccessAsCoach || (canAccessAsAdmin && hasFeature('orders'))}
+              hideOrderValues={canAccessAsCoach}
             />
           ) : null}
         </>

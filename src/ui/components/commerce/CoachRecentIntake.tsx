@@ -31,11 +31,13 @@ export function CoachRecentIntake({
   viewerId,
   coachUserId,
   canOpenOrder,
+  hideOrderValues,
 }: {
   workspaceId: string
   viewerId: string
   coachUserId: string
   canOpenOrder: boolean
+  hideOrderValues: boolean
 }) {
   const { t, i18n } = useTranslation()
   const [, navigate] = useLocation()
@@ -74,7 +76,7 @@ export function CoachRecentIntake({
 
   return (
     <div className="space-y-5">
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className={hideOrderValues ? 'grid gap-3 sm:grid-cols-2' : 'grid gap-3 sm:grid-cols-3'}>
         <MetricCard
           title={t('commerceOperations.metrics.intakeOrders')}
           value={(page.data?.totalCount ?? 0).toLocaleString(i18n.resolvedLanguage || i18n.language)}
@@ -85,7 +87,9 @@ export function CoachRecentIntake({
           value={(page.data?.unpaidCount ?? 0).toLocaleString(i18n.resolvedLanguage || i18n.language)}
           icon={Wallet}
         />
-        <MetricCard title={t('commerceOperations.metrics.orderValue')} value={orderValue} icon={TrendingUp} />
+        {!hideOrderValues ? (
+          <MetricCard title={t('commerceOperations.metrics.orderValue')} value={orderValue} icon={TrendingUp} />
+        ) : null}
       </div>
 
       <DateRangeFilters label={t('commerceOperations.filters.orderDate')} />
@@ -137,7 +141,9 @@ export function CoachRecentIntake({
                     ) : null}
                   </div>
                   <div className="flex items-center justify-between gap-3 sm:justify-end">
-                    <p className="text-end font-bold">{formatCurrency(order.total, order.currency, features.iqd_display_preference)}</p>
+                    {!hideOrderValues ? (
+                      <p className="text-end font-bold">{formatCurrency(order.total, order.currency, features.iqd_display_preference)}</p>
+                    ) : null}
                     {canOpenOrder ? (
                       <Button variant="outline" size="sm" className="gap-2" onClick={() => navigate(`/orders/${order.id}`)}>
                         {t('commerceOperations.actions.openOrder')}

@@ -60,7 +60,7 @@ export function OperationDialog({
     completed: number
     total: number
     currentShipment: string | null
-    phase: 'receiving' | 'advancing'
+    phase: 'receiving' | 'advancing' | 'printing'
   } | null
   onBulkConfirm?: (input: {
     branch: PostalBranch
