@@ -18,8 +18,10 @@ import {
   useStockBatches,
   useStorages,
 } from "@/local-db";
-import { needsOfflineStockOperation } from "@/local-db/offlineStockOperations";
+import { hasPendingOfflineStockOperations } from "@/local-db/offlineStockOperations";
 import { useNetworkStatus } from "@/hooks/useNetworkStatus";
+import { queryClient } from "@/query/queryClient";
+import { queryKeys } from "@/query/queryKeys";
 import { isLocalWorkspaceMode } from "@/workspace/workspaceMode";
 import type {
   InventoryTransaction,
@@ -173,6 +175,7 @@ async function saveCrossWorkspaceTransferActivity(
       }
     },
   );
+  void queryClient.invalidateQueries({ queryKey: queryKeys.inventoryTransferTransactions.all(workspaceId) });
 }
 
 interface TransferWorkspaceOptionStorage {
@@ -596,7 +599,7 @@ export default function InventoryTransfer() {
   const sourceSnapshotKey = `${activeWorkspace?.id ?? ""}:${sourceStorageId}`;
   const [remoteSourceSnapshot, setRemoteSourceSnapshot] = useState<{
     key: string;
-    status: "loading" | "remote" | "local" | "error";
+    status: "loading" | "remote" | "error";
     inventory?: Awaited<ReturnType<typeof fetchInventoryStorageSnapshotFromSupabase>>["inventory"];
     products?: Awaited<ReturnType<typeof fetchInventoryStorageSnapshotFromSupabase>>["products"];
     stockBatches?: Awaited<ReturnType<typeof fetchStockBatchesForPositionsFromSupabase>>;
@@ -612,10 +615,6 @@ export default function InventoryTransfer() {
     setRemoteSourceSnapshot({ key, status: "loading" });
     void (async () => {
       try {
-        if (await needsOfflineStockOperation(activeWorkspace.id)) {
-          if (!cancelled) setRemoteSourceSnapshot({ key, status: "local" });
-          return;
-        }
         const snapshot = await fetchInventoryStorageSnapshotFromSupabase(activeWorkspace.id, sourceStorageId);
         const stockBatches = await fetchStockBatchesForPositionsFromSupabase(
           activeWorkspace.id,
@@ -635,6 +634,37 @@ export default function InventoryTransfer() {
   const hasRemoteStockAuthority = canReadRemoteSourceStock && currentRemoteSourceSnapshot?.status === "remote";
   const [targetWorkspaceId, setTargetWorkspaceId] = useState<string>("");
   const [targetStorageId, setTargetStorageId] = useState<string>("");
+  const targetSnapshotKey = `${targetWorkspaceId}:${targetStorageId}`;
+  const canReadRemoteDestinationStock = !!activeWorkspace?.id
+    && targetWorkspaceId === activeWorkspace.id
+    && !!targetStorageId
+    && !isLocalWorkspaceMode(targetWorkspaceId)
+    && networkOnline;
+  const [remoteDestinationSnapshot, setRemoteDestinationSnapshot] = useState<{
+    key: string;
+    status: "loading" | "remote" | "error";
+    inventory?: Awaited<ReturnType<typeof fetchInventoryStorageSnapshotFromSupabase>>["inventory"];
+  } | null>(null);
+  useEffect(() => {
+    if (!canReadRemoteDestinationStock) {
+      setRemoteDestinationSnapshot(null);
+      return;
+    }
+    const key = targetSnapshotKey;
+    let cancelled = false;
+    setRemoteDestinationSnapshot({ key, status: "loading" });
+    void fetchInventoryStorageSnapshotFromSupabase(targetWorkspaceId, targetStorageId)
+      .then((snapshot) => {
+        if (!cancelled) setRemoteDestinationSnapshot({ key, status: "remote", inventory: snapshot.inventory });
+      })
+      .catch(() => {
+        if (!cancelled) setRemoteDestinationSnapshot({ key, status: "error" });
+      });
+    return () => { cancelled = true; };
+  }, [canReadRemoteDestinationStock, targetSnapshotKey, targetStorageId, targetWorkspaceId]);
+  const currentRemoteDestinationSnapshot = remoteDestinationSnapshot?.key === targetSnapshotKey
+    ? remoteDestinationSnapshot
+    : null;
   const sourceStorageCardRef = useRef<HTMLDivElement>(null);
   const sourceHighlightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isSourceStorageHighlighted, setIsSourceStorageHighlighted] = useState(false);
@@ -775,7 +805,7 @@ export default function InventoryTransfer() {
   const sourceProducts = useMemo(
     () => {
       const batchesByProductId = new Map<string, StockBatch[]>();
-      const sourceBatchRows = canReadRemoteSourceStock && currentRemoteSourceSnapshot?.status !== "local"
+      const sourceBatchRows = canReadRemoteSourceStock
         ? currentRemoteSourceSnapshot?.stockBatches ?? []
         : stockBatches;
       for (const batch of sourceBatchRows) {
@@ -802,13 +832,12 @@ export default function InventoryTransfer() {
         );
       }
 
-      const shouldUseRemoteSnapshot = canReadRemoteSourceStock && currentRemoteSourceSnapshot?.status !== "local";
-      const sourceInventory = shouldUseRemoteSnapshot
+      const sourceInventory = canReadRemoteSourceStock
         ? currentRemoteSourceSnapshot?.inventory ?? []
         : inventory.filter((row) => row.storageId === sourceStorageId && row.quantity > 0);
       const sourceProductsById = new Map([
         ...products.map((product) => [product.id, product] as const),
-        ...(shouldUseRemoteSnapshot ? (currentRemoteSourceSnapshot?.products ?? []).map((product) => [product.id, product] as const) : []),
+        ...(canReadRemoteSourceStock ? (currentRemoteSourceSnapshot?.products ?? []).map((product) => [product.id, product] as const) : []),
       ]);
 
       return sourceInventory
@@ -986,7 +1015,10 @@ export default function InventoryTransfer() {
       return quantities;
     }
 
-    for (const row of inventory) {
+    const destinationInventory = canReadRemoteDestinationStock
+      ? currentRemoteDestinationSnapshot?.inventory ?? []
+      : inventory;
+    for (const row of destinationInventory) {
       if (row.storageId !== targetStorageId || row.isDeleted) {
         continue;
       }
@@ -997,7 +1029,7 @@ export default function InventoryTransfer() {
     }
 
     return quantities;
-  }, [inventory, isDestinationCurrentWorkspace, targetStorageId]);
+  }, [canReadRemoteDestinationStock, currentRemoteDestinationSnapshot, inventory, isDestinationCurrentWorkspace, targetStorageId]);
   const transferImpactItems = useMemo(
     () =>
       selectedTransferItems.filter(
@@ -1025,6 +1057,7 @@ export default function InventoryTransfer() {
   );
   const showTransferImpactPreview =
     isDestinationCurrentWorkspace &&
+    (!canReadRemoteDestinationStock || currentRemoteDestinationSnapshot?.status === "remote") &&
     sourceStorageId !== "" &&
     targetStorageId !== "" &&
     sourceStorageId !== targetStorageId &&
@@ -1077,6 +1110,21 @@ export default function InventoryTransfer() {
     fallbackDescription: string,
   ) => {
     const normalized = normalizeSupabaseActionError(error);
+    console.error("[InventoryTransfer] Transfer action failed", {
+      workspaceId: activeWorkspace?.id ?? null,
+      sourceStorageId,
+      destinationWorkspaceId: targetWorkspaceId,
+      destinationStorageId: targetStorageId,
+      productIds: selectedTransferItems.map((item) => item.productId),
+      rawError: error,
+      error: {
+        name: normalized.name,
+        message: normalized.message,
+        stack: normalized.stack,
+        code: (normalized as Error & { code?: unknown }).code,
+        status: (normalized as Error & { status?: unknown }).status,
+      },
+    });
     if (isRetriableWebRequestError(normalized)) {
       toast({
         title: t("inventoryTransfer.connectionErrorTitle", {
@@ -1107,7 +1155,9 @@ export default function InventoryTransfer() {
     );
     let localizedDescription: string | null = null;
 
-    if (crossWorkspaceStockError) {
+    if (message === t("inventory.offline.dependencyPending")) {
+      localizedDescription = message;
+    } else if (crossWorkspaceStockError) {
       localizedDescription = t("inventoryTransfer.productStockChanged", {
         product: crossWorkspaceStockError[1],
         storage: getStorageDisplayName(storagesById.get(sourceStorageId)),
@@ -1726,6 +1776,13 @@ export default function InventoryTransfer() {
         );
         movedCount = result.movedCount;
       } else {
+        if (
+          canReadRemoteSourceStock &&
+          (await hasPendingOfflineStockOperations(sourceWorkspaceId) ||
+            await hasPendingOfflineStockOperations(targetWorkspaceId))
+        ) {
+          throw new Error(t("inventory.offline.dependencyPending"));
+        }
         updateProgressToast({
           stageKey: "inventoryTransfer.progressSendingRequest",
           indeterminate: true,
@@ -1786,6 +1843,46 @@ export default function InventoryTransfer() {
         }
       }
 
+      if (canReadRemoteSourceStock && sourceStorageId) {
+        try {
+          const snapshot = await fetchInventoryStorageSnapshotFromSupabase(
+            activeWorkspace.id,
+            sourceStorageId,
+          );
+          const stockBatches = await fetchStockBatchesForPositionsFromSupabase(
+            activeWorkspace.id,
+            snapshot.inventory.map((row) => row.productId),
+            [sourceStorageId],
+          );
+          setRemoteSourceSnapshot({
+            key: `${activeWorkspace.id}:${sourceStorageId}`,
+            status: "remote",
+            ...snapshot,
+            stockBatches,
+          });
+        } catch (refreshError) {
+          console.error(
+            "[InventoryTransfer] Transfer succeeded but the source stock refresh failed:",
+            refreshError,
+          );
+        }
+      }
+      if (canReadRemoteDestinationStock && targetWorkspaceId && targetStorageId) {
+        try {
+          const snapshot = await fetchInventoryStorageSnapshotFromSupabase(targetWorkspaceId, targetStorageId);
+          setRemoteDestinationSnapshot({
+            key: `${targetWorkspaceId}:${targetStorageId}`,
+            status: "remote",
+            inventory: snapshot.inventory,
+          });
+        } catch (refreshError) {
+          console.error(
+            "[InventoryTransfer] Transfer succeeded but the destination stock refresh failed:",
+            refreshError,
+          );
+        }
+      }
+
       const targetStorage = availableTargetStorages.find(
         (storage) => storage.id === targetStorageId,
       );
@@ -1809,6 +1906,47 @@ export default function InventoryTransfer() {
       resetTransferSelection();
     } catch (error) {
       progressToast.dismiss();
+      const normalizedError = normalizeSupabaseActionError(error);
+      const originalErrorMessage = error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : error && typeof error === "object" && "message" in error
+            ? String((error as { message?: unknown }).message ?? "")
+            : "";
+      const shouldRefreshSourceStock = [
+        /inventory changed|stock changed/i,
+        /insufficient (?:regular )?(?:inventory|stock)/i,
+        /does not have enough inventory/i,
+        /batch .* enough stock|batch.*no longer available/i,
+      ].some((pattern) => pattern.test(`${originalErrorMessage} ${normalizedError.message}`));
+      if (
+        activeWorkspace?.id &&
+        sourceStorageId &&
+        canReadRemoteSourceStock &&
+        shouldRefreshSourceStock
+      ) {
+        const key = `${activeWorkspace.id}:${sourceStorageId}`;
+        void (async () => {
+          try {
+            const snapshot = await fetchInventoryStorageSnapshotFromSupabase(
+              activeWorkspace.id,
+              sourceStorageId,
+            );
+            const stockBatches = await fetchStockBatchesForPositionsFromSupabase(
+              activeWorkspace.id,
+              snapshot.inventory.map((row) => row.productId),
+              [sourceStorageId],
+            );
+            setRemoteSourceSnapshot({ key, status: "remote", ...snapshot, stockBatches });
+          } catch (refreshError) {
+            console.error(
+              "[InventoryTransfer] Failed to refresh source stock after a transfer conflict:",
+              refreshError,
+            );
+          }
+        })();
+      }
       showTransferActionError(
         error,
         t("inventoryTransfer.error", "Failed to transfer products"),

@@ -1,7 +1,18 @@
 import { useLiveQuery } from 'dexie-react-hooks'
+import { useQuery } from '@tanstack/react-query'
 
 import { QUANTITY_EPSILON, isPositiveQuantity, roundQuantity } from '@/lib/quantity'
-import { generateId } from '@/lib/utils'
+import { generateId, toCamelCase, toSnakeCase } from '@/lib/utils'
+import { getActiveBusinessUserId, isOnline } from '@/lib/network'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import i18n from '@/i18n/config'
+import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
+import { normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
+import { queryClient } from '@/query/queryClient'
+import { queryKeys } from '@/query/queryKeys'
+import { currentStockOperation } from './offlineStockContext'
+import { hasPendingOfflineStockOperations } from './offlineStockOperations'
 
 import { db } from './database'
 import { assertCurrentUserCanAccessStorage, canAccessStorage, useStorageAccess } from './storagePermissions'
@@ -11,7 +22,7 @@ import type {
     InventoryTransferTransactionType
 } from './models'
 
-// Transfer activity is intentionally device-local in every workspace mode.
+// Offline transfer activity remains local; online Cloud and Hybrid writes are server-confirmed.
 export interface InventoryTransferTransactionInput {
     id?: string
     productId: string
@@ -142,13 +153,121 @@ export async function createInventoryTransferTransactions(
         } satisfies InventoryTransferTransaction
     })
 
+    if (!isLocalWorkspaceMode(workspaceId) && isOnline(workspaceId) && currentStockOperation(workspaceId)) {
+        throw new Error(i18n.t('inventory.offline.dependencyPending'))
+    }
+
+    if (!isLocalWorkspaceMode(workspaceId) && isOnline(workspaceId)) {
+        if (await hasPendingOfflineStockOperations(workspaceId)) {
+            throw new Error(i18n.t('inventory.offline.dependencyPending'))
+        }
+        const client = getSupabaseClientForTable('inventory_transfer_transactions')
+        const remoteRows = transactions.map((transaction) => toSnakeCase({
+            id: transaction.id,
+            workspaceId: transaction.workspaceId,
+            productId: transaction.productId,
+            sourceStorageId: transaction.sourceStorageId,
+            destinationStorageId: transaction.destinationStorageId,
+            quantity: transaction.quantity,
+            batchAllocations: transaction.batchAllocations,
+            transferType: transaction.transferType,
+            reorderRuleId: transaction.reorderRuleId,
+            sourceWorkspaceId: transaction.sourceWorkspaceId,
+            destinationWorkspaceId: transaction.destinationWorkspaceId,
+            sourceWorkspaceName: transaction.sourceWorkspaceName,
+            destinationWorkspaceName: transaction.destinationWorkspaceName,
+            sourceStorageName: transaction.sourceStorageName,
+            destinationStorageName: transaction.destinationStorageName,
+            createdAt: transaction.createdAt,
+            updatedAt: transaction.updatedAt,
+            version: transaction.version,
+            isDeleted: transaction.isDeleted,
+        }))
+        const { data, error } = await runSupabaseAction('inventoryTransferActivity.create', () =>
+            client.from('inventory_transfer_transactions').insert(remoteRows).select('*')
+        )
+        if (error) throw error
+        if (!Array.isArray(data) || data.length !== transactions.length) {
+            throw new Error(i18n.t('inventory.errors.authoritativeResultMissing'))
+        }
+        const confirmed = data.map((row) => ({
+            ...(toCamelCase(row as Record<string, unknown>) as unknown as InventoryTransferTransaction),
+            syncStatus: 'synced' as const,
+            lastSyncedAt: new Date().toISOString(),
+        }))
+        try {
+            await db.inventory_transfer_transactions.bulkPut(confirmed)
+        } catch (cacheError) {
+            console.error('[InventoryTransfer] Server activity was created but its local cache update failed:', cacheError)
+        }
+        void queryClient.invalidateQueries({ queryKey: queryKeys.inventoryTransferTransactions.all(workspaceId) })
+        return confirmed
+    }
+
     await db.inventory_transfer_transactions.bulkPut(transactions)
     return transactions
 }
 
+async function fetchAuthoritativeTransferTransactions(workspaceId: string, signal?: AbortSignal) {
+    const client = getSupabaseClientForTable('inventory_transfer_transactions')
+    const pageSize = 1000
+    const remoteRows: InventoryTransferTransaction[] = []
+
+    for (let from = 0; ; from += pageSize) {
+        const response = await runSupabaseAction('inventoryTransferActivity.list', () => {
+            const request = client.from('inventory_transfer_transactions')
+                .select('*')
+                .eq('workspace_id', workspaceId)
+                .eq('is_deleted', false)
+                .order('created_at', { ascending: false })
+                .order('id', { ascending: false })
+                .range(from, from + pageSize - 1)
+            return signal ? request.abortSignal(signal) : request
+        })
+        if (response.error) throw normalizeSupabaseActionError(response.error)
+        if (!Array.isArray(response.data)) throw new Error(i18n.t('inventory.errors.authoritativeReadFailed'))
+
+        const pageRows = response.data.map((row) =>
+            toCamelCase(row as Record<string, unknown>) as unknown as InventoryTransferTransaction
+        )
+        if (pageRows.some((row) => row.workspaceId !== workspaceId || !row.id || !row.productId
+            || !row.sourceStorageId || !row.destinationStorageId || !isPositiveQuantity(Number(row.quantity)))) {
+            throw new Error(i18n.t('inventory.errors.authoritativeResultMissing'))
+        }
+        const fetchedAt = new Date().toISOString()
+        remoteRows.push(...pageRows.map((row) => ({
+            ...row,
+            syncStatus: 'synced' as const,
+            lastSyncedAt: fetchedAt,
+        })))
+        if (response.data.length < pageSize) break
+    }
+
+    const remoteIds = new Set(remoteRows.map((row) => row.id))
+    await db.transaction('rw', db.inventory_transfer_transactions, async () => {
+        const localRows = await db.inventory_transfer_transactions.where('workspaceId').equals(workspaceId).toArray()
+        for (const local of localRows) {
+            if (!remoteIds.has(local.id) && local.syncStatus === 'synced') {
+                await db.inventory_transfer_transactions.delete(local.id)
+            }
+        }
+        for (const remote of remoteRows) {
+            const local = localRows.find((row) => row.id === remote.id)
+            if (local?.syncStatus === 'pending' || local?.syncStatus === 'conflict') continue
+            await db.inventory_transfer_transactions.put({ ...remote, lastSyncedAt: new Date().toISOString() })
+        }
+    })
+
+    return remoteRows
+}
+
 export function useInventoryTransferTransactions(workspaceId: string | undefined) {
     const storageAccess = useStorageAccess(workspaceId)
-    const transactions = useLiveQuery(
+    const networkOnline = useNetworkStatus()
+    const userId = getActiveBusinessUserId()
+    const useRemoteSource = !!workspaceId && !isLocalWorkspaceMode(workspaceId)
+        && networkOnline && isOnline(workspaceId)
+    const localTransactions = useLiveQuery(
         async () => {
             if (!workspaceId) {
                 return []
@@ -169,6 +288,21 @@ export function useInventoryTransferTransactions(workspaceId: string | undefined
         },
         [storageAccess.signature, workspaceId]
     )
+    const remoteTransactions = useQuery({
+        queryKey: queryKeys.inventoryTransferTransactions.list(workspaceId, userId, storageAccess.signature),
+        queryFn: ({ signal }) => fetchAuthoritativeTransferTransactions(workspaceId!, signal),
+        enabled: useRemoteSource && storageAccess.isReady,
+        staleTime: 0,
+    })
 
-    return transactions ?? []
+    if (useRemoteSource) {
+        return storageAccess.isReady
+            ? (remoteTransactions.data ?? []).filter((row) => (
+                canAccessStorage(row.sourceStorageId, storageAccess)
+                && canAccessStorage(row.destinationStorageId, storageAccess)
+            ))
+            : []
+    }
+
+    return localTransactions ?? []
 }

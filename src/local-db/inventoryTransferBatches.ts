@@ -1,13 +1,16 @@
 import { currentStockOperation, setStockOperationRpc, usesLocalStockExecution } from './offlineStockContext'
 import { assertLocalStockDemands } from './stockReservationData'
-import { needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
+import { hasPendingOfflineStockOperations, runOfflineStockOperation } from './offlineStockOperations'
 import Dexie from 'dexie'
-import { getActiveBusinessUserId } from '@/lib/network'
+import { getActiveBusinessUserId, isOnline } from '@/lib/network'
+import { queryClient } from '@/query/queryClient'
+import { queryKeys } from '@/query/queryKeys'
 import { QUANTITY_EPSILON, isPositiveQuantity, roundQuantity } from '@/lib/quantity'
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
 import { isRetriableWebRequestError, runSupabaseAction } from '@/lib/supabaseRequest'
 import { generateId, toCamelCase, toSnakeCase } from '@/lib/utils'
-import { isDemoWorkspaceMode, isHybridWorkspaceMode } from '@/workspace/workspaceMode'
+import { isDemoWorkspaceMode, isHybridWorkspaceMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import i18n from '@/i18n/config'
 import { getLocalModeSqliteConnection } from './localModeSqlite'
 
 import { db } from './database'
@@ -262,7 +265,7 @@ export async function fetchInventoryTransferBatchHistory(query: InventoryTransfe
   if (!workspaceId) return { rows: [], totalCount: 0 }
   const normalizedQuery = { ...query, workspaceId, ...historyBounds(query) }
 
-  if (usesLocalStockExecution(workspaceId) && !isDemoWorkspaceMode(workspaceId)) {
+  if (isLocalWorkspaceMode(workspaceId) && !isDemoWorkspaceMode(workspaceId)) {
     return queryTransferBatchesFromSqlite(normalizedQuery)
   }
   if (isDemoWorkspaceMode(workspaceId)) {
@@ -282,7 +285,7 @@ export async function fetchInventoryTransferBatchHistory(query: InventoryTransfe
   )
 
   if (response.error) {
-    if (isHybridWorkspaceMode(workspaceId) && isRetriableWebRequestError(response.error)) {
+    if (isHybridWorkspaceMode(workspaceId) && !isOnline(workspaceId) && isRetriableWebRequestError(response.error)) {
       return queryTransferBatchesFromSqlite(normalizedQuery)
     }
     if (isDemoWorkspaceMode(workspaceId)) {
@@ -423,7 +426,7 @@ async function enrichDexieTransferBatchRows(
 export async function fetchInventoryTransferBatchDetails(workspaceId: string, batchId: string): Promise<InventoryTransferBatchDetails | null> {
   const normalizedWorkspaceId = workspaceId.trim()
   if (!normalizedWorkspaceId || !batchId.trim()) return null
-  if (usesLocalStockExecution(normalizedWorkspaceId) && !isDemoWorkspaceMode(normalizedWorkspaceId)) {
+  if (isLocalWorkspaceMode(normalizedWorkspaceId) && !isDemoWorkspaceMode(normalizedWorkspaceId)) {
     return fetchTransferBatchDetailsFromSqlite(normalizedWorkspaceId, batchId)
   }
   if (isDemoWorkspaceMode(normalizedWorkspaceId)) {
@@ -438,7 +441,7 @@ export async function fetchInventoryTransferBatchDetails(workspaceId: string, ba
     }),
   )
   if (response.error) {
-    if (isHybridWorkspaceMode(normalizedWorkspaceId) && isRetriableWebRequestError(response.error)) {
+    if (isHybridWorkspaceMode(normalizedWorkspaceId) && !isOnline(normalizedWorkspaceId) && isRetriableWebRequestError(response.error)) {
       return fetchTransferBatchDetailsFromSqlite(normalizedWorkspaceId, batchId)
     }
     if (isDemoWorkspaceMode(normalizedWorkspaceId)) {
@@ -824,6 +827,7 @@ function buildTransferActivityRows(input: {
   reorderRuleId?: string | null
   items: PlannedItem[]
 }) {
+  const queuedOffline = !!currentStockOperation(input.workspaceId)
   return input.items.map((item): InventoryTransferTransaction => ({
     id: generateId(),
     workspaceId: input.workspaceId,
@@ -844,9 +848,31 @@ function buildTransferActivityRows(input: {
     updatedAt: input.batch.transferredAt,
     version: 1,
     isDeleted: false,
-    syncStatus: 'synced',
-    lastSyncedAt: input.batch.lastSyncedAt,
+    syncStatus: queuedOffline ? 'pending' : 'synced',
+    lastSyncedAt: queuedOffline ? null : input.batch.lastSyncedAt,
   }))
+}
+
+function serializeTransferActivityRow(row: InventoryTransferTransaction) {
+  return {
+    id: row.id,
+    workspace_id: row.workspaceId,
+    product_id: row.productId,
+    source_storage_id: row.sourceStorageId,
+    destination_storage_id: row.destinationStorageId,
+    quantity: row.quantity,
+    batch_allocations: row.batchAllocations,
+    transfer_type: row.transferType,
+    reorder_rule_id: row.reorderRuleId,
+    source_workspace_id: row.sourceWorkspaceId,
+    destination_workspace_id: row.destinationWorkspaceId,
+    source_workspace_name: row.sourceWorkspaceName,
+    destination_workspace_name: row.destinationWorkspaceName,
+    source_storage_name: row.sourceStorageName,
+    destination_storage_name: row.destinationStorageName,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
+  }
 }
 
 function getTransferTransactionRows(input: {
@@ -1013,6 +1039,15 @@ async function createLocalTransferBatch(input: CreateInventoryTransferBatchInput
         syncStatus: 'synced',
         lastSyncedAt: timestamp,
       }
+      const transferActivityRows = buildTransferActivityRows({
+        workspaceId,
+        sourceStorageId,
+        destinationStorageId,
+        batch: batchRow,
+        transferType: input.transferType ?? 'manual',
+        reorderRuleId: input.reorderRuleId,
+        items: plannedItems,
+      })
 
       await db.inventory_transfer_batches.add(batchRow)
       const movementByPosition = new Map(transactions.map(row => [`${row.productId}:${row.storageId}`, row]))
@@ -1029,19 +1064,12 @@ async function createLocalTransferBatch(input: CreateInventoryTransferBatchInput
               audit_reference_type: movement?.referenceType, audit_notes: movement?.notes, audit_created_by: createdBy }
           }),
           stock_batch_changes: stockBatchChanges.map(change => ({ expected_version: change.expectedVersion, row: toSnakeCase({ ...change.row }) })),
+          transfer_activity_changes: transferActivityRows.map(serializeTransferActivityRow),
         },
       } })
       await db.inventory.bulkPut(inventoryRows)
       await db.inventory_transactions.bulkPut(transactions)
-      await db.inventory_transfer_transactions.bulkPut(buildTransferActivityRows({
-        workspaceId,
-        sourceStorageId,
-        destinationStorageId,
-        batch: batchRow,
-        transferType: input.transferType ?? 'manual',
-        reorderRuleId: input.reorderRuleId,
-        items: plannedItems,
-      }))
+      await db.inventory_transfer_transactions.bulkPut(transferActivityRows)
       if (stockBatchChanges.length > 0) {
         await db.stock_batches.bulkPut(stockBatchChanges.map(({ row }) => ({
           ...row,
@@ -1097,115 +1125,187 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
     [sourceStorageId, destinationStorageId],
     { requireAuthoritative: true },
   )))
-  await refreshStockBatchesFromSupabase(workspaceId)
-
-  const [sourceSnapshot, destinationSnapshot] = await Promise.all([
-    fetchInventoryStorageSnapshotFromSupabase(workspaceId, sourceStorageId),
-    fetchInventoryStorageSnapshotFromSupabase(workspaceId, destinationStorageId),
-  ])
   const productIds = items.map((item) => item.productId)
-  const authoritativeStockBatches = await fetchStockBatchesForPositionsFromSupabase(
-    workspaceId,
-    productIds,
-    [sourceStorageId, destinationStorageId],
-  )
-
-  const { plannedItems, stockBatchChanges } = await prepareItems(
-    workspaceId,
-    sourceStorageId,
-    destinationStorageId,
-    items,
-    timestamp,
-    {
-      inventory: [...sourceSnapshot.inventory, ...destinationSnapshot.inventory],
-      stockBatches: authoritativeStockBatches,
-    },
-  )
   const [sourceStorage, destinationStorage, workspace] = await Promise.all([
     db.storages.get(sourceStorageId),
     db.storages.get(destinationStorageId),
     db.workspaces.get(workspaceId),
   ])
   const createdBy = input.createdBy ?? getActiveBusinessUserId() ?? null
-  const { inventoryRows, transactions } = getTransferTransactionRows({
-    batchId,
-    workspaceId,
-    sourceStorageId,
-    destinationStorageId,
-    createdBy,
-    timestamp,
-    referenceType: input.referenceType?.trim() || 'inventory_transfer',
-    notes: input.notes?.trim() || null,
-    items: plannedItems,
-    local: false,
-  })
+  const client = getSupabaseClientForTable('inventory')
+  let plannedItems: PlannedItem[] = []
+  let transferActivityRows: InventoryTransferTransaction[] = []
+  let result: Record<string, unknown> | null = null
 
-  const transactionByPosition = new Map(transactions.map((transaction) => [
-    `${transaction.productId}:${transaction.storageId}`,
-    transaction,
-  ]))
-  const payload = {
-    batch: {
+  // A concurrent stock movement can invalidate the versions read before commit.
+  // Refresh and rebuild the requested transfer once so a harmless race does
+  // not force the user to start over.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) {
+      console.warn('[InventoryTransfer] Stock changed before commit; refreshing and retrying once.', {
+        workspaceId,
+        sourceStorageId,
+        destinationStorageId,
+        productIds,
+      })
+    }
+
+    await refreshStockBatchesFromSupabase(workspaceId)
+    const [sourceSnapshot, destinationSnapshot] = await Promise.all([
+      fetchInventoryStorageSnapshotFromSupabase(workspaceId, sourceStorageId, {
+        includeDeletedInventoryRows: true,
+      }),
+      fetchInventoryStorageSnapshotFromSupabase(workspaceId, destinationStorageId, {
+        includeDeletedInventoryRows: true,
+      }),
+    ])
+    const authoritativeStockBatches = await fetchStockBatchesForPositionsFromSupabase(
+      workspaceId,
+      productIds,
+      [sourceStorageId, destinationStorageId],
+    )
+
+    const prepared = await prepareItems(
+      workspaceId,
+      sourceStorageId,
+      destinationStorageId,
+      items,
+      timestamp,
+      {
+        inventory: [...sourceSnapshot.inventory, ...destinationSnapshot.inventory],
+        stockBatches: authoritativeStockBatches,
+      },
+    )
+    plannedItems = prepared.plannedItems
+
+    const activityBatch: InventoryTransferBatch = {
       id: batchId,
-      workspace_id: workspaceId,
-      source_workspace_id: input.sourceWorkspaceId || workspaceId,
-      source_workspace_name: input.sourceWorkspaceName ?? workspace?.name ?? null,
-      source_storage_id: sourceStorageId,
-      source_storage_name: sourceStorage?.name ?? null,
-      destination_workspace_id: input.destinationWorkspaceId || workspaceId,
-      destination_workspace_name: input.destinationWorkspaceName ?? workspace?.name ?? null,
-      destination_storage_id: destinationStorageId,
-      destination_storage_name: destinationStorage?.name ?? null,
-      transferred_at: timestamp,
+      workspaceId,
+      transferNumber: '',
+      sourceWorkspaceId: input.sourceWorkspaceId || workspaceId,
+      sourceWorkspaceName: input.sourceWorkspaceName ?? workspace?.name ?? null,
+      sourceStorageId,
+      sourceStorageName: sourceStorage?.name ?? null,
+      destinationWorkspaceId: input.destinationWorkspaceId || workspaceId,
+      destinationWorkspaceName: input.destinationWorkspaceName ?? workspace?.name ?? null,
+      destinationStorageId,
+      destinationStorageName: destinationStorage?.name ?? null,
+      performedBy: createdBy,
+      transferredAt: timestamp,
       status: 'completed',
       notes: input.notes?.trim() || null,
-      created_by: createdBy,
-    },
-    inventory_changes: inventoryRows.map((row) => {
-      const movement = transactionByPosition.get(`${row.productId}:${row.storageId}`)
-      return {
-        id: row.id,
-        workspace_id: row.workspaceId,
-        product_id: row.productId,
-        storage_id: row.storageId,
-        quantity: row.quantity,
-        expected_version: row.version - 1,
-        transfer_item_id: row.productId,
-        transfer_side: row.storageId === sourceStorageId ? 'source' : 'destination',
-        quantity_delta: movement?.quantityDelta,
-        audit_transaction_type: movement?.transactionType,
-        audit_reference_id: batchId,
-        audit_reference_type: movement?.referenceType,
-        audit_notes: movement?.notes,
-        audit_created_by: createdBy,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      version: 1,
+      isDeleted: false,
+      syncStatus: 'synced',
+      lastSyncedAt: timestamp,
+    }
+    transferActivityRows = buildTransferActivityRows({
+      workspaceId,
+      sourceStorageId,
+      destinationStorageId,
+      batch: activityBatch,
+      transferType: input.transferType ?? 'manual',
+      reorderRuleId: input.reorderRuleId,
+      items: plannedItems,
+    })
+
+    const { inventoryRows, transactions } = getTransferTransactionRows({
+      batchId,
+      workspaceId,
+      sourceStorageId,
+      destinationStorageId,
+      createdBy,
+      timestamp,
+      referenceType: input.referenceType?.trim() || 'inventory_transfer',
+      notes: input.notes?.trim() || null,
+      items: plannedItems,
+      local: false,
+    })
+    const transactionByPosition = new Map(transactions.map((transaction) => [
+      `${transaction.productId}:${transaction.storageId}`,
+      transaction,
+    ]))
+    const payload = {
+      batch: {
+        id: batchId,
+        workspace_id: workspaceId,
+        source_workspace_id: input.sourceWorkspaceId || workspaceId,
+        source_workspace_name: input.sourceWorkspaceName ?? workspace?.name ?? null,
+        source_storage_id: sourceStorageId,
+        source_storage_name: sourceStorage?.name ?? null,
+        destination_workspace_id: input.destinationWorkspaceId || workspaceId,
+        destination_workspace_name: input.destinationWorkspaceName ?? workspace?.name ?? null,
+        destination_storage_id: destinationStorageId,
+        destination_storage_name: destinationStorage?.name ?? null,
+        transferred_at: timestamp,
+        status: 'completed',
+        notes: input.notes?.trim() || null,
+        created_by: createdBy,
+      },
+      inventory_changes: inventoryRows.map((row) => {
+        const movement = transactionByPosition.get(`${row.productId}:${row.storageId}`)
+        return {
+          id: row.id,
+          workspace_id: row.workspaceId,
+          product_id: row.productId,
+          storage_id: row.storageId,
+          quantity: row.quantity,
+          expected_version: row.version - 1,
+          transfer_item_id: row.productId,
+          transfer_side: row.storageId === sourceStorageId ? 'source' : 'destination',
+          quantity_delta: movement?.quantityDelta,
+          audit_transaction_type: movement?.transactionType,
+          audit_reference_id: batchId,
+          audit_reference_type: movement?.referenceType,
+          audit_notes: movement?.notes,
+          audit_created_by: createdBy,
+        }
+      }),
+      stock_batch_changes: prepared.stockBatchChanges.map((change) => ({
+        expected_version: change.expectedVersion,
+        row: toSnakeCase({ ...change.row }),
+      })),
+      transfer_activity_changes: transferActivityRows.map(serializeTransferActivityRow),
+    }
+
+    const execute = () => runSupabaseAction(
+      'inventory.transfer_batch.commit',
+      () => client.rpc('apply_inventory_transfer_batch', {
+        p_operation_id: batchId,
+        p_payload: payload,
+      }),
+    )
+    let response = await execute()
+    if (response.error && isRetriableWebRequestError(response.error)) {
+      response = await execute()
+    }
+    if (response.error) {
+      throw response.error
+    }
+
+    const transferResult = response.data as {
+      conflict?: boolean
+      retry_after_ms?: unknown
+      [key: string]: unknown
+    } | null
+    if (transferResult?.conflict) {
+      if (attempt === 0) {
+        const retryAfterMs = Number(transferResult.retry_after_ms)
+        if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, Math.min(5_000, Math.trunc(retryAfterMs)))
+          })
+        }
+        continue
       }
-    }),
-    stock_batch_changes: stockBatchChanges.map((change) => ({
-      expected_version: change.expectedVersion,
-      row: toSnakeCase({ ...change.row }),
-    })),
+      throw new Error('Inventory changed on another device; refresh and retry')
+    }
+    result = transferResult
+    break
   }
 
-  const client = getSupabaseClientForTable('inventory')
-  const execute = () => runSupabaseAction(
-    'inventory.transfer_batch.commit',
-    () => client.rpc('apply_inventory_transfer_batch', {
-      p_operation_id: batchId,
-      p_payload: payload,
-    }),
-  )
-  let response = await execute()
-  if (response.error && isRetriableWebRequestError(response.error)) {
-    response = await execute()
-  }
-  if (response.error) {
-    throw response.error
-  }
-
-  const result = response.data as Record<string, unknown> | null
-  if (result?.conflict) {
-    throw new Error('Inventory changed on another device; refresh and retry')
-  }
   if (!result?.batch || !Array.isArray(result.inventory) || !Array.isArray(result.inventory_transactions)) {
     throw new Error('The transfer could not be confirmed by the server')
   }
@@ -1237,15 +1337,11 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
   const syncedProducts = Array.isArray(result.products)
     ? (result.products as Record<string, unknown>[])
     : []
-  const transferActivityRows = buildTransferActivityRows({
-    workspaceId,
-    sourceStorageId,
-    destinationStorageId,
-    batch,
-    transferType: input.transferType ?? 'manual',
-    reorderRuleId: input.reorderRuleId,
-    items: plannedItems,
-  })
+  const syncedTransferActivityRows = transferActivityRows.map((row) => ({
+    ...row,
+    syncStatus: 'synced' as const,
+    lastSyncedAt: syncedAt,
+  }))
 
   try {
     await db.transaction(
@@ -1262,7 +1358,7 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
         await db.inventory.bulkPut(syncedInventory)
         await db.inventory_transactions.bulkPut(syncedTransactions)
         await db.inventory_transfer_batches.put(batch)
-        await db.inventory_transfer_transactions.bulkPut(transferActivityRows)
+        await db.inventory_transfer_transactions.bulkPut(syncedTransferActivityRows)
         if (syncedStockBatches.length > 0) {
           await db.stock_batches.bulkPut(syncedStockBatches)
         }
@@ -1280,10 +1376,17 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
     console.error('[InventoryTransfer] Failed to refresh the local transfer cache:', error)
   }
 
-  await Promise.all(plannedItems.flatMap((item) => [
+  void queryClient.invalidateQueries({ queryKey: queryKeys.inventoryTransferTransactions.all(workspaceId) })
+
+  const assignmentUpdates = await Promise.allSettled(plannedItems.flatMap((item) => [
     ensureProductStorageAssignment(workspaceId, item.productId, sourceStorageId, { remoteAlreadyPersisted: true }),
     ensureProductStorageAssignment(workspaceId, item.productId, destinationStorageId, { remoteAlreadyPersisted: true }),
   ]))
+  for (const update of assignmentUpdates) {
+    if (update.status === 'rejected') {
+      console.error('[InventoryTransfer] Transfer succeeded but a local product-storage cache update failed:', update.reason)
+    }
+  }
   const emptiedSourceProducts = plannedItems
     .filter((item) => {
       const sourceRow = syncedInventory.find((row) => (
@@ -1320,11 +1423,22 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
  * changes as a single operation in the active workspace data store.
  */
 export async function createInventoryTransferBatch(input: CreateInventoryTransferBatchInput): Promise<InventoryTransferBatchResult> {
-  if (await needsOfflineStockOperation(input.workspaceId)) {
-    const batchId = input.batchId?.trim() || generateId()
-    return runOfflineStockOperation(input.workspaceId, 'transfer', () => createInventoryTransferBatch({ ...input, batchId }), { id: batchId })
-  }
   const workspaceId = input.workspaceId.trim()
+  if (!workspaceId) {
+    throw new Error('Workspace and storage are required for a transfer')
+  }
+  const localExecution = usesLocalStockExecution(workspaceId)
+  if (!isLocalWorkspaceMode(workspaceId) && isOnline(workspaceId) && currentStockOperation(workspaceId)) {
+    throw new Error(i18n.t('inventory.offline.dependencyPending'))
+  }
+  if (!localExecution && !isOnline(workspaceId)) {
+    const batchId = input.batchId?.trim() || generateId()
+    return runOfflineStockOperation(workspaceId, 'transfer', () => createInventoryTransferBatch({ ...input, batchId }), { id: batchId })
+  }
+  if (!localExecution && await hasPendingOfflineStockOperations(workspaceId)) {
+    throw new Error(i18n.t('inventory.offline.dependencyPending'))
+  }
+
   const sourceStorageId = input.sourceStorageId.trim()
   const destinationStorageId = input.destinationStorageId.trim()
   if (!workspaceId || !sourceStorageId || !destinationStorageId) {
@@ -1350,7 +1464,7 @@ export async function createInventoryTransferBatch(input: CreateInventoryTransfe
   const batchId = input.batchId?.trim() || generateId()
   const timestamp = input.transferredAt || new Date().toISOString()
 
-  if (usesLocalStockExecution(workspaceId)) {
+  if (localExecution) {
     return createLocalTransferBatch(normalizedInput, batchId, timestamp)
   }
   assertInventoryMutationConnectivity(workspaceId)

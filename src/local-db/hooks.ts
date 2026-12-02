@@ -1,6 +1,6 @@
 import { awaitStockDependency } from './offlineStockContext'
 import { usesLocalStockExecution } from './offlineStockContext'
-import { needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
+import { hasPendingOfflineStockOperations, needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Dexie from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
@@ -35,6 +35,7 @@ import {
 import {
     assertInventoryMutationConnectivity,
     deleteInventoryForProduct,
+    fetchInventoryStorageSnapshotFromSupabase,
     setProductInventoryFromLegacyInput,
     useInventory
 } from './inventory'
@@ -109,7 +110,7 @@ import { convertCurrencyAmountWithAvailableSnapshot, getEffectiveExchangeRatesSn
 import { salesExchangeRowsToSnapshots } from '@/lib/salesExchange'
 import { isRetriableWebRequestError, normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
 import { getSupabaseClientForTable, getSupabaseRemoteTableName, getWorkspaceScopedPartnerReadRpc } from '@/lib/supabaseSchema'
-import { getWorkspaceDataMode } from '@/workspace/workspaceMode'
+import { getWorkspaceDataMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { isCrudDebuggerEnabled, runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
 import { persistLoanAggregateRpcResult } from './loanTransactions'
 import {
@@ -4098,7 +4099,16 @@ export async function transferInventoryBetweenStorages(
 }
 export async function deleteStorage(id: string, moveProductsToStorageId: string): Promise<{ success: boolean, movedCount: number }> {
     const offlineStorage = await db.storages.get(id)
-    if (offlineStorage && await needsOfflineStockOperation(offlineStorage.workspaceId)) return runOfflineStockOperation(offlineStorage.workspaceId, 'storage', () => deleteStorage(id, moveProductsToStorageId))
+    if (offlineStorage && !isLocalWorkspaceMode(offlineStorage.workspaceId)
+        && isOnline(offlineStorage.workspaceId) && usesLocalStockExecution(offlineStorage.workspaceId)) {
+        throw new Error(i18n.t('inventory.offline.dependencyPending'))
+    }
+    if (offlineStorage && await needsOfflineStockOperation(offlineStorage.workspaceId)) {
+        if (isOnline(offlineStorage.workspaceId) && await hasPendingOfflineStockOperations(offlineStorage.workspaceId)) {
+            throw new Error(i18n.t('inventory.offline.dependencyPending'))
+        }
+        return runOfflineStockOperation(offlineStorage.workspaceId, 'storage', () => deleteStorage(id, moveProductsToStorageId))
+    }
     const existing = await db.storages.get(id)
     if (!existing) return { success: false, movedCount: 0 }
 
@@ -4109,11 +4119,16 @@ export async function deleteStorage(id: string, moveProductsToStorageId: string)
     }
 
     const now = new Date().toISOString()
-    const inventoryToMove = await db.inventory
-        .where('storageId')
-        .equals(id)
-        .and((row) => row.workspaceId === existing.workspaceId && !row.isDeleted && row.quantity > 0)
-        .toArray()
+    const inventoryToMove = !usesLocalStockExecution(existing.workspaceId)
+        && !isLocalWorkspaceMode(existing.workspaceId)
+        && isOnline(existing.workspaceId)
+        ? (await fetchInventoryStorageSnapshotFromSupabase(existing.workspaceId, id)).inventory
+            .filter((row) => !row.isDeleted && row.quantity > 0)
+        : await db.inventory
+            .where('storageId')
+            .equals(id)
+            .and((row) => row.workspaceId === existing.workspaceId && !row.isDeleted && row.quantity > 0)
+            .toArray()
     let reverseItems: Array<{
         productId: string
         quantity: number

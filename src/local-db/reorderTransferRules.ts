@@ -2,13 +2,13 @@ import { v5 as uuidv5 } from 'uuid'
 import { fetchInventoryTransferBatchDetails } from './inventoryTransferBatches'
 import { currentStockOperation } from './offlineStockContext'
 import { fetchStockAvailability, stockPositionKey } from './stockReservationData'
-import { needsOfflineStockOperation } from './offlineStockOperations'
+import { hasPendingOfflineStockOperations } from './offlineStockOperations'
 import { useEffect } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 
-import { supabase } from '@/auth/supabase'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { isOnline } from '@/lib/network'
+import i18n from '@/i18n/config'
 import { isNonNegativeQuantity, isPositiveQuantity, roundQuantity } from '@/lib/quantity'
 import { runSupabaseAction } from '@/lib/supabaseRequest'
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
@@ -133,20 +133,6 @@ async function runMutation<T>(label: string, promiseFactory: () => PromiseLike<T
     return runSupabaseAction(label, promiseFactory)
 }
 
-async function markRulesSynced(ids: string[]) {
-    if (ids.length === 0) {
-        return
-    }
-
-    const syncedAt = new Date().toISOString()
-    await Promise.all(ids.map((id) =>
-        db.reorder_transfer_rules.update(id, {
-            syncStatus: 'synced',
-            lastSyncedAt: syncedAt
-        })
-    ))
-}
-
 async function queueOfflineUpserts(
     rules: Array<ReorderTransferRule & { version: number }>,
     workspaceId: string
@@ -162,62 +148,135 @@ async function queueOfflineUpserts(
     ))
 }
 
-async function syncUpsertRules(rules: Array<ReorderTransferRule & { version: number }>, workspaceId: string) {
-    if (!rules.length || !shouldUseCloudBusinessData(workspaceId)) {
-        return
-    }
-
-    if (!isOnline()) {
-        await queueOfflineUpserts(rules, workspaceId)
-        return
-    }
-
-    try {
-        const client = getSupabaseClientForTable('reorder_transfer_rules')
-        const payload = rules.map((rule) => sanitizeRulePayload(rule as unknown as Record<string, unknown>))
-        const { error } = await runMutation('reorder_transfer_rules.sync', () =>
-            client.from('reorder_transfer_rules').upsert(payload)
-        )
-
-        if (error) {
-            throw error
-        }
-
-        await markRulesSynced(rules.map((rule) => rule.id))
-    } catch (error) {
-        console.error('[ReorderTransferRules] Failed to sync rules:', error)
-        await queueOfflineUpserts(rules, workspaceId)
-    }
+async function assertNoPendingRuleMutations(workspaceId: string, ruleIds: readonly string[]) {
+    const ids = new Set(ruleIds)
+    const pending = await db.offline_mutations.where('workspaceId').equals(workspaceId)
+        .filter((row) => row.entityType === 'reorder_transfer_rules'
+            && row.status !== 'synced'
+            && row.status !== 'discarded'
+            && ids.has(row.entityId))
+        .count()
+    if (pending > 0) throw new Error(i18n.t('inventory.offline.dependencyPending'))
 }
 
-async function syncSoftDeleteRule(ruleId: string, workspaceId: string) {
+async function persistRuleUpserts(rules: ReorderTransferRule[], workspaceId: string) {
+    if (!rules.length) return []
     if (!shouldUseCloudBusinessData(workspaceId)) {
-        return
+        await db.reorder_transfer_rules.bulkPut(rules)
+        return rules
     }
 
-    if (!isOnline()) {
-        await addToOfflineMutations('reorder_transfer_rules', ruleId, 'delete', { id: ruleId }, workspaceId)
-        return
+    if (!isOnline(workspaceId)) {
+        await db.reorder_transfer_rules.bulkPut(rules)
+        await queueOfflineUpserts(rules, workspaceId)
+        return rules
     }
 
-    try {
-        const client = getSupabaseClientForTable('reorder_transfer_rules')
-        const { error } = await runMutation('reorder_transfer_rules.delete', () =>
-            client
-                .from('reorder_transfer_rules')
-                .update({ is_deleted: true, updated_at: new Date().toISOString() })
-                .eq('id', ruleId)
-        )
+    await assertNoPendingRuleMutations(workspaceId, rules.map((rule) => rule.id))
+    const client = getSupabaseClientForTable('reorder_transfer_rules')
+    const payload = rules.map((rule) => sanitizeRulePayload(rule as unknown as Record<string, unknown>))
+    const { data, error } = await runMutation('reorder_transfer_rules.sync', () =>
+        client.from('reorder_transfer_rules').upsert(payload).select('*')
+    )
+    if (error) throw error
+    if (!Array.isArray(data) || data.length !== rules.length) {
+        throw new Error('Reorder transfer rules could not be confirmed by the server')
+    }
 
-        if (error) {
-            throw error
+    const syncedAt = new Date().toISOString()
+    const savedRules = data.map((row) => toCamelCase(row as Record<string, unknown>) as unknown as ReorderTransferRule)
+        .map((rule) => ({ ...rule, syncStatus: 'synced' as const, lastSyncedAt: syncedAt }))
+    await db.reorder_transfer_rules.bulkPut(savedRules)
+    return savedRules
+}
+
+async function persistRuleDelete(rule: ReorderTransferRule) {
+    const workspaceId = rule.workspaceId
+    if (!shouldUseCloudBusinessData(workspaceId)) {
+        await db.reorder_transfer_rules.put(rule)
+        return rule
+    }
+
+    if (!isOnline(workspaceId)) {
+        await db.reorder_transfer_rules.put(rule)
+        await addToOfflineMutations('reorder_transfer_rules', rule.id, 'delete', { id: rule.id }, workspaceId)
+        return rule
+    }
+
+    await assertNoPendingRuleMutations(workspaceId, [rule.id])
+    const client = getSupabaseClientForTable('reorder_transfer_rules')
+    const { data, error } = await runMutation('reorder_transfer_rules.delete', () =>
+        client.from('reorder_transfer_rules')
+            .update({ is_deleted: true, updated_at: rule.updatedAt, version: rule.version })
+            .eq('id', rule.id)
+            .eq('workspace_id', workspaceId)
+            .select('*')
+            .maybeSingle()
+    )
+    if (error) throw error
+    if (!data) throw new Error('Reorder rule could not be confirmed by the server')
+
+    const syncedAt = new Date().toISOString()
+    const savedRule = {
+        ...(toCamelCase(data as Record<string, unknown>) as unknown as ReorderTransferRule),
+        syncStatus: 'synced' as const,
+        lastSyncedAt: syncedAt,
+    }
+    await db.reorder_transfer_rules.put(savedRule)
+    return savedRule
+}
+
+async function fetchAuthoritativeReorderRules(workspaceId: string) {
+    const client = getSupabaseClientForTable('reorder_transfer_rules')
+    const { data, error } = await runMutation('reorder_transfer_rules.authoritative.fetch', () =>
+        client.from('reorder_transfer_rules').select('*').eq('workspace_id', workspaceId).eq('is_deleted', false)
+    )
+    if (error || !data) throw error ?? new Error('Reorder transfer rules are unavailable')
+
+    const fetchedAt = new Date().toISOString()
+    const remoteRules = data.map((row) => ({
+        ...(toCamelCase(row as Record<string, unknown>) as unknown as ReorderTransferRule),
+        syncStatus: 'synced' as const,
+        lastSyncedAt: fetchedAt,
+    }))
+    const remoteIds = new Set(remoteRules.map((rule) => rule.id))
+    await db.transaction('rw', db.reorder_transfer_rules, async () => {
+        const localRules = await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray()
+        for (const local of localRules) {
+            if (!remoteIds.has(local.id) && local.syncStatus === 'synced') {
+                await db.reorder_transfer_rules.delete(local.id)
+            }
         }
+        for (const remote of remoteRules) {
+            const local = localRules.find((rule) => rule.id === remote.id)
+            if (local?.syncStatus === 'pending' || local?.syncStatus === 'conflict') continue
+            await db.reorder_transfer_rules.put(remote)
+        }
+    })
+    return remoteRules
+}
 
-        await markRulesSynced([ruleId])
-    } catch (error) {
-        console.error('[ReorderTransferRules] Failed to delete rule:', error)
-        await addToOfflineMutations('reorder_transfer_rules', ruleId, 'delete', { id: ruleId }, workspaceId)
+async function fetchAuthoritativeReorderRule(workspaceId: string, ruleId: string) {
+    const client = getSupabaseClientForTable('reorder_transfer_rules')
+    const { data, error } = await runMutation('reorder_transfer_rules.authoritative.fetchOne', () =>
+        client.from('reorder_transfer_rules').select('*')
+            .eq('workspace_id', workspaceId)
+            .eq('id', ruleId)
+            .eq('is_deleted', false)
+            .maybeSingle()
+    )
+    if (error) throw error
+    if (!data) return null
+    const remote = {
+        ...(toCamelCase(data as Record<string, unknown>) as unknown as ReorderTransferRule),
+        syncStatus: 'synced' as const,
+        lastSyncedAt: new Date().toISOString(),
     }
+    const local = await db.reorder_transfer_rules.get(ruleId)
+    if (!local || (local.syncStatus !== 'pending' && local.syncStatus !== 'conflict')) {
+        await db.reorder_transfer_rules.put(remote)
+    }
+    return remote
 }
 
 async function persistRuleUpdate(existing: ReorderTransferRule, changes: Partial<ReorderTransferRule>) {
@@ -230,27 +289,41 @@ async function persistRuleUpdate(existing: ReorderTransferRule, changes: Partial
         ...getSyncMetadata(existing.workspaceId, now)
     }
 
-    await db.reorder_transfer_rules.put(updatedRule)
-    await syncUpsertRules([updatedRule], existing.workspaceId)
-    return updatedRule
+    const [savedRule] = await persistRuleUpserts([updatedRule], existing.workspaceId)
+    return savedRule
 }
 
 export async function cleanupExpiredReorderTransferRules(workspaceId: string) {
     const today = getTodayDateKey()
-    const expiredRules = await db.reorder_transfer_rules
-        .where('workspaceId')
-        .equals(workspaceId)
-        .and((rule) => isRuleExpired(rule, today))
-        .toArray()
+    const rules = shouldUseCloudBusinessData(workspaceId) && isOnline(workspaceId)
+        ? await fetchAuthoritativeReorderRules(workspaceId)
+        : await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray()
+    const expiredRules = rules.filter((rule) => isRuleExpired(rule, today))
 
     await Promise.all(expiredRules.map((rule) => deleteReorderTransferRule(rule.id)))
     return expiredRules.length
 }
 
-export async function evaluateReorderTransferRule(ruleId: string, triggerId?: string) {
-    const rule = await db.reorder_transfer_rules.get(ruleId)
+export async function evaluateReorderTransferRule(
+    ruleId: string,
+    triggerId?: string,
+    authoritativeRule?: ReorderTransferRule,
+) {
+    let rule = authoritativeRule ?? await db.reorder_transfer_rules.get(ruleId)
     if (!rule || rule.isDeleted) {
         return false
+    }
+
+    if (!isLocalWorkspaceMode(rule.workspaceId) && isOnline(rule.workspaceId) && currentStockOperation(rule.workspaceId)) {
+        return false
+    }
+    if (shouldUseCloudBusinessData(rule.workspaceId) && isOnline(rule.workspaceId)) {
+        if (await hasPendingOfflineStockOperations(rule.workspaceId)) return false
+        if (!authoritativeRule) {
+            const remoteRule = await fetchAuthoritativeReorderRule(rule.workspaceId, ruleId)
+            if (!remoteRule) return false
+            rule = remoteRule
+        }
     }
 
     if (runningRuleIds.has(ruleId)) {
@@ -277,9 +350,10 @@ export async function evaluateReorderTransferRule(ruleId: string, triggerId?: st
             return false
         }
 
-        const useRemoteStock = !isLocalWorkspaceMode(rule.workspaceId)
-            && isOnline(rule.workspaceId)
-            && !await needsOfflineStockOperation(rule.workspaceId)
+        const useRemoteStock = !isLocalWorkspaceMode(rule.workspaceId) && isOnline(rule.workspaceId)
+        if (useRemoteStock && await hasPendingOfflineStockOperations(rule.workspaceId)) {
+            return false
+        }
         if (useRemoteStock) {
             let stock: Awaited<ReturnType<typeof fetchStockAvailability>>
             try {
@@ -334,15 +408,14 @@ export async function evaluateReorderTransferRulesForProduct(workspaceId: string
 
     await cleanupExpiredReorderTransferRules(workspaceId)
 
-    const rules = await db.reorder_transfer_rules
-        .where('[workspaceId+productId]')
-        .equals([workspaceId, productId])
-        .and((rule) => !rule.isDeleted)
-        .toArray()
+    const allRules = shouldUseCloudBusinessData(workspaceId) && isOnline(workspaceId)
+        ? await fetchAuthoritativeReorderRules(workspaceId)
+        : await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray()
+    const rules = allRules.filter((rule) => rule.productId === productId && !rule.isDeleted)
 
     let triggeredCount = 0
     for (const rule of rules.sort((left, right) => left.createdAt.localeCompare(right.createdAt))) {
-        if (await evaluateReorderTransferRule(rule.id, triggerId)) {
+        if (await evaluateReorderTransferRule(rule.id, triggerId, rule)) {
             triggeredCount += 1
         }
     }
@@ -353,15 +426,14 @@ export async function evaluateReorderTransferRulesForProduct(workspaceId: string
 export async function evaluateAllReorderTransferRules(workspaceId: string) {
     await cleanupExpiredReorderTransferRules(workspaceId)
 
-    const rules = await db.reorder_transfer_rules
-        .where('workspaceId')
-        .equals(workspaceId)
-        .and((rule) => !rule.isDeleted)
-        .toArray()
+    const rules = shouldUseCloudBusinessData(workspaceId) && isOnline(workspaceId)
+        ? (await fetchAuthoritativeReorderRules(workspaceId)).filter((rule) => !rule.isDeleted)
+        : await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId)
+            .and((rule) => !rule.isDeleted).toArray()
 
     let triggeredCount = 0
     for (const rule of rules.sort((left, right) => left.createdAt.localeCompare(right.createdAt))) {
-        if (await evaluateReorderTransferRule(rule.id)) {
+        if (await evaluateReorderTransferRule(rule.id, undefined, rule)) {
             triggeredCount += 1
         }
     }
@@ -393,14 +465,18 @@ export function useReorderTransferRules(workspaceId: string | undefined) {
         if (!workspaceId) {
             return
         }
+        if (shouldUseCloudBusinessData(workspaceId) && online) return
 
-        void cleanupExpiredReorderTransferRules(workspaceId)
-    }, [workspaceId])
+        void cleanupExpiredReorderTransferRules(workspaceId).catch((error) => {
+            console.error('[ReorderTransferRules] Could not clean up expired rules:', error)
+        })
+    }, [online, workspaceId])
 
     useEffect(() => {
         if (!workspaceId || !rules || rules.length === 0 || initializedWorkspaceEvaluations.has(workspaceId)) {
             return
         }
+        if (shouldUseCloudBusinessData(workspaceId) && online) return
 
         initializedWorkspaceEvaluations.add(workspaceId)
         void evaluateAllReorderTransferRules(workspaceId)
@@ -412,41 +488,15 @@ export function useReorderTransferRules(workspaceId: string | undefined) {
                 return
             }
 
-            const { data, error } = await supabase
-                .from('reorder_transfer_rules')
-                .select('*')
-                .eq('workspace_id', workspaceId)
-                .eq('is_deleted', false)
-
-            if (!data || error || !await canReconcileCloudWorkspaceData(workspaceId)) {
-                return
-            }
-
-            if (!await canReconcileCloudWorkspaceData(workspaceId)) {
-                return
-            }
-            await db.transaction('rw', db.reorder_transfer_rules, async () => {
-                const remoteIds = new Set(data.map((item) => item.id))
-                const localItems = await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray()
-
-                for (const local of localItems) {
-                    if (!remoteIds.has(local.id) && local.syncStatus === 'synced') {
-                        await db.reorder_transfer_rules.delete(local.id)
-                    }
-                }
-
-                for (const remoteItem of data) {
-                    const localItem = toCamelCase(remoteItem as Record<string, unknown>) as unknown as ReorderTransferRule
-                    localItem.syncStatus = 'synced'
-                    localItem.lastSyncedAt = new Date().toISOString()
-                    await db.reorder_transfer_rules.put(localItem)
-                }
-            })
+            await fetchAuthoritativeReorderRules(workspaceId)
+            if (!await canReconcileCloudWorkspaceData(workspaceId)) return
 
             await evaluateAllReorderTransferRules(workspaceId)
         }
 
-        void fetchFromSupabase()
+        void fetchFromSupabase().catch((error) => {
+            console.error('[ReorderTransferRules] Could not refresh online rules:', error)
+        })
     }, [online, workspaceId])
 
     return rules ?? []
@@ -467,14 +517,16 @@ export async function createReorderTransferRule(workspaceId: string, input: Reor
         ...getSyncMetadata(workspaceId, now)
     }
 
-    await db.reorder_transfer_rules.put(rule)
-    await syncUpsertRules([rule], workspaceId)
-    await evaluateReorderTransferRule(rule.id)
+    const [savedRule] = await persistRuleUpserts([rule], workspaceId)
+    await evaluateReorderTransferRule(savedRule.id, undefined, savedRule)
     return (await db.reorder_transfer_rules.get(rule.id)) as ReorderTransferRule
 }
 
 export async function updateReorderTransferRule(id: string, input: ReorderTransferRuleInput) {
-    const existing = await db.reorder_transfer_rules.get(id)
+    const cached = await db.reorder_transfer_rules.get(id)
+    const existing = cached && shouldUseCloudBusinessData(cached.workspaceId) && isOnline(cached.workspaceId)
+        ? await fetchAuthoritativeReorderRule(cached.workspaceId, id)
+        : cached
     if (!existing || existing.isDeleted) {
         throw new Error('Reorder rule not found')
     }
@@ -486,19 +538,21 @@ export async function updateReorderTransferRule(id: string, input: ReorderTransf
 }
 
 export async function deleteReorderTransferRule(id: string) {
-    const existing = await db.reorder_transfer_rules.get(id)
+    const cached = await db.reorder_transfer_rules.get(id)
+    const existing = cached && shouldUseCloudBusinessData(cached.workspaceId) && isOnline(cached.workspaceId)
+        ? await fetchAuthoritativeReorderRule(cached.workspaceId, id)
+        : cached
     if (!existing || existing.isDeleted) {
         return
     }
 
     const now = new Date().toISOString()
-    await db.reorder_transfer_rules.put({
+    const deletedRule = {
         ...existing,
         isDeleted: true,
         updatedAt: now,
         version: existing.version + 1,
         ...getSyncMetadata(existing.workspaceId, now)
-    })
-
-    await syncSoftDeleteRule(id, existing.workspaceId)
+    }
+    await persistRuleDelete(deletedRule)
 }

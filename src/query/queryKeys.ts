@@ -179,6 +179,16 @@ export const queryKeys = {
       ...queryKeys.coachData.all(workspaceId), 'selected', viewerId, coachUserId,
     ] as const,
   },
+  inventoryTransferTransactions: {
+    all: (workspaceId: string | undefined) =>
+      ['atlas', 'workspace', workspaceId ?? 'unscoped', 'inventory-transfer-transactions'] as const,
+    list: (workspaceId: string | undefined, userId?: string | null, permissionScope?: string) => [
+      ...queryKeys.inventoryTransferTransactions.all(workspaceId),
+      'list',
+      userId ?? null,
+      permissionScope ?? null,
+    ] as const,
+  },
   inventoryTransactions: {
     all: (workspaceId: string | undefined) =>
       ['atlas', 'workspace', workspaceId ?? 'unscoped', 'inventory-transactions'] as const,

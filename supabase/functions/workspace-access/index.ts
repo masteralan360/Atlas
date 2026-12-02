@@ -2559,7 +2559,8 @@ async function handleTransferInventoryBetweenWorkspaces(
             created_by: user.id
         },
         inventory_changes: inventoryChanges,
-        stock_batch_changes: stockBatchChanges
+        stock_batch_changes: stockBatchChanges,
+        transfer_activity_changes: inventoryTransferTransactionRows,
     }
 
     const { data: commitData, error: commitError } = await adminClient.rpc(

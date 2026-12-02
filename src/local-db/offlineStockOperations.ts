@@ -32,7 +32,7 @@ export interface OfflineStockOperation {
 let installed = false
 
 function refreshOperationQueries(workspaceId: string) {
-  for (const queryKey of [queryKeys.invoiceHistory.all(workspaceId), queryKeys.stockAdjustments.all(workspaceId), queryKeys.stockReservations.all(workspaceId), queryKeys.inventoryTransactions.all(workspaceId), queryKeys.stockBatches.all(workspaceId), queryKeys.orders.all(workspaceId, 'sales'), queryKeys.orders.all(workspaceId, 'purchase')]) {
+  for (const queryKey of [queryKeys.invoiceHistory.all(workspaceId), queryKeys.stockAdjustments.all(workspaceId), queryKeys.stockReservations.all(workspaceId), queryKeys.inventoryTransactions.all(workspaceId), queryKeys.inventoryTransferTransactions.all(workspaceId), queryKeys.stockBatches.all(workspaceId), queryKeys.orders.all(workspaceId, 'sales'), queryKeys.orders.all(workspaceId, 'purchase')]) {
     void queryClient.invalidateQueries({ queryKey })
   }
 }
@@ -67,13 +67,18 @@ function installCapture() {
   }
 }
 
+export async function hasPendingOfflineStockOperations(workspaceId: string) {
+  return await db.offline_mutations.where('workspaceId').equals(workspaceId)
+    .filter(row => row.entityType === 'stock_operations' && row.status !== 'synced' && row.status !== 'discarded').count() > 0
+}
+
 export async function needsOfflineStockOperation(workspaceId: string) {
   if (isLocalWorkspaceMode(workspaceId) || currentStockOperation(workspaceId)) return false
   if (!isOnline(workspaceId)) return true
   // Preserve ordering when connectivity has returned but earlier work is not
-  // confirmed yet. A new online write must not jump ahead of the outbox.
-  return await db.offline_mutations.where('workspaceId').equals(workspaceId)
-    .filter(row => row.entityType === 'stock_operations' && row.status !== 'synced' && row.status !== 'discarded').count() > 0
+  // confirmed yet. Callers that require online authority must block instead
+  // of treating this queue as permission to make a new local write.
+  return hasPendingOfflineStockOperations(workspaceId)
 }
 
 export async function runOfflineStockOperation<T>(workspaceId: string, kind: StockOperationKind, task: () => Promise<T>, options: { id?: string; rpc?: StockOperationRpc } = {}): Promise<T> {
@@ -168,6 +173,16 @@ export async function replayOfflineStockOperation(payload: OfflineStockOperation
   const rpc = payload.rpc ? structuredClone(payload.rpc) : undefined
   if (rpc?.args.p_return_sale_item_id) rpc.args.p_return_sale_item_id = resolveStockAlias(aliases, 'sale_items', rpc.args.p_return_sale_item_id)
   if (Array.isArray(rpc?.args.p_items)) rpc.args.p_items = rpc.args.p_items.map(item => ({ ...item, sale_item_id: resolveStockAlias(aliases, 'sale_items', item.sale_item_id) }))
+  const transferPayload = rpc?.name === 'apply_inventory_transfer_batch'
+    && rpc.args.p_payload && typeof rpc.args.p_payload === 'object'
+    ? rpc.args.p_payload as Record<string, unknown>
+    : null
+  const transferActivityChanges = transferPayload?.transfer_activity_changes
+  const transferActivityIds = Array.isArray(transferActivityChanges)
+    ? transferActivityChanges
+      .map(row => row && typeof row === 'object' ? (row as Record<string, unknown>).id : null)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : []
   const { data, error } = await supabase.rpc(discardCount ? 'cancel_offline_stock_count' : 'apply_offline_stock_operation', {
     p_operation: {
       ...resolved, ...(rpc ? { rpc } : {}),
@@ -236,6 +251,14 @@ export async function replayOfflineStockOperation(payload: OfflineStockOperation
         sequenceId: row.sequenceId as number, invoiceid: `#${String(row.sequenceId).padStart(5, '0')}`, syncStatus: 'synced', lastSyncedAt: new Date().toISOString(),
       })
       if (confirmed.table === 'payment_transactions') await mirrorPaymentAccountTransactionLocally({ ...row, syncStatus: 'synced', lastSyncedAt: new Date().toISOString() } as unknown as PaymentTransaction)
+    }
+    if (transferActivityIds.length > 0) {
+      const syncedAt = new Date().toISOString()
+      const activityRows = await db.inventory_transfer_transactions.bulkGet(transferActivityIds)
+      for (const activity of activityRows) {
+        if (!activity || activity.workspaceId !== payload.workspaceId || activity.syncStatus === 'conflict') continue
+        await db.inventory_transfer_transactions.put({ ...activity, syncStatus: 'synced', lastSyncedAt: syncedAt })
+      }
     }
     for (const operation of later) {
       for (const effect of (operation.payload as unknown as OfflineStockOperation).effects) {

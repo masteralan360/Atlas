@@ -1,5 +1,9 @@
 PWA Faster
 
+stale POS quantity
+
+payment transaction fix print
+
 sidebar redesign mobile view
 
 Product Live Recongnition on camera

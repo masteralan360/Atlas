@@ -586,7 +586,8 @@ async function evaluateReorderRulesIfNeeded(input: {
 async function fetchPagedWorkspaceRows(
     tableName: 'inventory' | 'products',
     workspaceId: string,
-    applyFilters?: (query: any) => any
+    applyFilters?: (query: any) => any,
+    options: { includeDeletedInventoryRows?: boolean } = {}
 ) {
     if (!await canReconcileCloudWorkspaceData(workspaceId)) {
         return null
@@ -607,7 +608,10 @@ async function fetchPagedWorkspaceRows(
                 .from(tableName)
                 .select('*')
                 .eq('workspace_id', workspaceId)
-                .eq('is_deleted', false)
+
+        if (tableName === 'inventory' && !options.includeDeletedInventoryRows) {
+            query = query.eq('is_deleted', false)
+        }
 
         if (applyFilters) {
             query = applyFilters(query)
@@ -714,12 +718,21 @@ async function fetchProductsForInventoryRows(
 
 /** Read the current inventory positions and their visible products without
  * treating the Dexie snapshot as authoritative. */
-export async function fetchInventoryStorageSnapshotFromSupabase(workspaceId: string, storageId: string) {
+export async function fetchInventoryStorageSnapshotFromSupabase(
+    workspaceId: string,
+    storageId: string,
+    options: { includeDeletedInventoryRows?: boolean } = {}
+) {
     const normalizedStorageId = storageId.trim()
     if (!workspaceId || !normalizedStorageId || isLocalWorkspaceMode(workspaceId) || !isOnline(workspaceId)) {
         throw new Error(i18n.t('inventory.errors.onlineRequired'))
     }
-    const remoteInventory = await fetchPagedWorkspaceRows('inventory', workspaceId, (query) => query.eq('storage_id', normalizedStorageId))
+    const remoteInventory = await fetchPagedWorkspaceRows(
+        'inventory',
+        workspaceId,
+        (query) => query.eq('storage_id', normalizedStorageId),
+        options
+    )
     if (!remoteInventory) throw new Error(i18n.t('inventory.errors.authoritativeReadFailed'))
     const remoteProducts = await fetchProductsForInventoryRows(workspaceId, remoteInventory, { storageId: normalizedStorageId })
     if (!remoteProducts) throw new Error(i18n.t('inventory.errors.authoritativeReadFailed'))

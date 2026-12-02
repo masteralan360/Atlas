@@ -63,7 +63,7 @@ export async function fetchStockAvailability(workspaceId: string, positions: rea
     }
   }
   await cacheOfflineStockAvailability(workspaceId, rows, excludeOrderId)
-  return requireAuthoritative ? rows : readOfflineStockAvailability(workspaceId, stockPositions, excludeOrderId)
+  return rows
 }
 
 export async function assertStockDemands(workspaceId: string, demands: readonly StockDemand[], excludeOrderId?: string, requireAuthoritative = false) {
