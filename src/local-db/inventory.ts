@@ -2,6 +2,7 @@ import { awaitStockDependency } from './offlineStockContext'
 import { currentStockOperation, usesLocalStockExecution } from './offlineStockContext'
 import { useEffect, useMemo } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
+import { toLiveCollection } from './liveCollection'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import i18n from '@/i18n/config'
@@ -97,6 +98,7 @@ export type InventoryProduct = Product & {
 
 const INVENTORY_FETCH_PAGE_SIZE = 1000
 const INVENTORY_PRODUCT_FETCH_CHUNK_SIZE = 500
+const INVENTORY_PRODUCT_FETCH_CONCURRENCY = 4
 const INVENTORY_CONFLICT_COOLDOWN_MS = 5000
 const inventoryWorkspaceFetchesInFlight = new Map<string, Promise<boolean>>()
 type InventorySnapshotConflictReason = 'inventory_version' | 'sales_order_version'
@@ -105,6 +107,25 @@ type InventorySnapshotConflictCooldown = {
     reason: InventorySnapshotConflictReason
 }
 const inventorySnapshotConflictCooldowns = new Map<string, InventorySnapshotConflictCooldown>()
+
+async function mapConcurrent<T, TResult>(
+    items: readonly T[],
+    concurrency: number,
+    mapper: (item: T) => Promise<TResult>,
+): Promise<TResult[]> {
+    const results = new Array<TResult>(items.length)
+    const workerCount = Math.min(items.length, Math.max(1, Math.floor(concurrency) || 1))
+    let nextIndex = 0
+
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < items.length) {
+            const index = nextIndex++
+            results[index] = await mapper(items[index])
+        }
+    }))
+
+    return results
+}
 
 export interface InventoryWorkspaceFetchOptions {
     storageId?: string
@@ -689,10 +710,14 @@ async function fetchProductsForInventoryRows(
     }
 
     const client = getSupabaseClientForTable('products')
-    const rows: Record<string, unknown>[] = []
-
-    for (let index = 0; index < productIds.length; index += INVENTORY_PRODUCT_FETCH_CHUNK_SIZE) {
-        const chunk = productIds.slice(index, index + INVENTORY_PRODUCT_FETCH_CHUNK_SIZE)
+    const chunks = Array.from(
+        { length: Math.ceil(productIds.length / INVENTORY_PRODUCT_FETCH_CHUNK_SIZE) },
+        (_, index) => productIds.slice(
+            index * INVENTORY_PRODUCT_FETCH_CHUNK_SIZE,
+            (index + 1) * INVENTORY_PRODUCT_FETCH_CHUNK_SIZE,
+        ),
+    )
+    const productRowsByChunk = await mapConcurrent(chunks, INVENTORY_PRODUCT_FETCH_CONCURRENCY, async (chunk) => {
         const { data, error } = await runSupabaseAction('inventory.products.fetchByIds', () =>
             (client as any)
                 .rpc('get_visible_products_for_current_user', {
@@ -710,10 +735,69 @@ async function fetchProductsForInventoryRows(
 
         const productRows = (data as Array<{ product?: unknown }>).map((row) => row.product)
         if (productRows.some((row) => !row || typeof row !== 'object')) return null
-        rows.push(...(productRows as Record<string, unknown>[]))
+        return productRows as Record<string, unknown>[]
+    })
+
+    if (productRowsByChunk.some((rows) => rows === null)) return null
+    return productRowsByChunk.flatMap((rows) => rows ?? [])
+}
+
+/** Reads authoritative inventory rows for one storage without waiting for product metadata. */
+export async function fetchInventoryStorageInventoryFromSupabase(
+    workspaceId: string,
+    storageId: string,
+    options: { includeDeletedInventoryRows?: boolean } = {}
+): Promise<Inventory[]> {
+    const normalizedStorageId = storageId.trim()
+    if (!workspaceId || !normalizedStorageId || isLocalWorkspaceMode(workspaceId) || !isOnline(workspaceId)) {
+        throw new Error(i18n.t('inventory.errors.onlineRequired'))
     }
 
-    return rows
+    const remoteInventory = await fetchPagedWorkspaceRows(
+        'inventory',
+        workspaceId,
+        (query) => query.eq('storage_id', normalizedStorageId),
+        options
+    )
+    if (!remoteInventory) throw new Error(i18n.t('inventory.errors.authoritativeReadFailed'))
+
+    const fetchedAt = new Date().toISOString()
+    return remoteInventory.map((row) => ({
+        ...(toCamelCase(row) as unknown as Inventory),
+        syncStatus: 'synced' as const,
+        lastSyncedAt: fetchedAt,
+    }))
+}
+
+/** Reads only the visible product metadata for inventory rows already fetched from Supabase. */
+export async function fetchInventoryStorageProductsFromSupabase(
+    workspaceId: string,
+    storageId: string,
+    inventory: readonly Inventory[],
+): Promise<Product[]> {
+    const normalizedStorageId = storageId.trim()
+    if (!workspaceId || !normalizedStorageId || isLocalWorkspaceMode(workspaceId) || !isOnline(workspaceId)) {
+        throw new Error(i18n.t('inventory.errors.onlineRequired'))
+    }
+    if (inventory.length === 0) return []
+
+    const remoteProducts = await fetchProductsForInventoryRows(
+        workspaceId,
+        inventory.map((row) => ({ product_id: row.productId })),
+        { storageId: normalizedStorageId },
+    )
+    if (!remoteProducts) throw new Error(i18n.t('inventory.errors.authoritativeReadFailed'))
+
+    const fetchedAt = new Date().toISOString()
+    return remoteProducts.map((row) => {
+        const product = toCamelCase(row) as unknown as Product
+        return {
+            ...product,
+            skuKey: normalizeProductSku(product.sku),
+            syncStatus: 'synced' as const,
+            lastSyncedAt: fetchedAt,
+        }
+    })
 }
 
 /** Read the current inventory positions and their visible products without
@@ -1733,7 +1817,10 @@ export function useInventory(workspaceId: string | undefined, options: UseInvent
         [enabled, storageAccess.signature, storageId, workspaceId]
     )
 
-    return inventory ?? []
+    return useMemo(
+        () => toLiveCollection(inventory, enabled && Boolean(workspaceId) && inventory === undefined),
+        [enabled, inventory, workspaceId]
+    )
 }
 
 /** Returns products with positive stock in any selected storage using the scoped inventory index. */

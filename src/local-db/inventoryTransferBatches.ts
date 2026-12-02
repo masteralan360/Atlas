@@ -12,6 +12,7 @@ import { generateId, toCamelCase, toSnakeCase } from '@/lib/utils'
 import { isDemoWorkspaceMode, isHybridWorkspaceMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import i18n from '@/i18n/config'
 import { getLocalModeSqliteConnection } from './localModeSqlite'
+import { runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
 
 import { db } from './database'
 import { ensureProductStorageAssignment, removeProductStorageAssignment } from './productStorageAssignments'
@@ -27,8 +28,8 @@ import {
 import { buildInventoryMovementTransactionId } from './inventoryTransactions'
 import {
   planStockBatchTransfer,
+  cacheRemoteStockBatches,
   fetchStockBatchesForPositionsFromSupabase,
-  refreshStockBatchesFromSupabase,
   type StockBatchTransferSelection,
 } from './stockBatches'
 import type {
@@ -74,10 +75,21 @@ export interface InventoryTransferBatchItemResult {
   reverseBatchSelections: StockBatchTransferSelection[]
 }
 
+export type InventoryTransferProgressStage =
+  | 'validatingAccess'
+  | 'refreshingProductAssignments'
+  | 'checkingStock'
+  | 'preparing'
+  | 'committing'
+  | 'updatingCache'
+  | 'evaluatingReorderRules'
+
 export interface InventoryTransferBatchResult {
   batch: InventoryTransferBatch
   items: InventoryTransferBatchItemResult[]
   movedCount: number
+  inventory?: Inventory[]
+  stockBatches?: StockBatch[]
 }
 
 export interface InventoryTransferBatchHistoryItem {
@@ -117,6 +129,16 @@ export interface InventoryTransferBatchHistoryPage {
 }
 
 type LocalPayloadRow = { payload: string; product_count?: number | string }
+
+function measureTransferStage<T>(
+  trace: CrudTraceHandle | undefined,
+  labelKey: string,
+  layer: 'interaction' | 'application' | 'data' | 'network' | 'persistence' | 'response' | 'unknown',
+  work: () => Promise<T> | T,
+  detailsKey?: string,
+) {
+  return trace ? trace.measure(labelKey, layer, work, detailsKey) : work()
+}
 
 function parseLocalPayload<T>(value: string | null | undefined): T | null {
   if (!value) return null
@@ -954,14 +976,21 @@ function getTransferTransactionRows(input: {
   return { inventoryRows, transactions }
 }
 
-async function createLocalTransferBatch(input: CreateInventoryTransferBatchInput, batchId: string, timestamp: string) {
+async function createLocalTransferBatch(
+  input: CreateInventoryTransferBatchInput,
+  batchId: string,
+  timestamp: string,
+  trace?: CrudTraceHandle,
+  onProgress?: (stage: InventoryTransferProgressStage) => void,
+) {
   const workspaceId = input.workspaceId
   const sourceStorageId = input.sourceStorageId.trim()
   const destinationStorageId = input.destinationStorageId.trim()
   const items = normalizeItems(input.items)
   const createdBy = input.createdBy ?? getActiveBusinessUserId() ?? null
 
-  const committed = await db.transaction(
+  onProgress?.('committing')
+  const committed = await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferLocalCommit', 'persistence', () => db.transaction(
     'rw',
     [
       db.inventory,
@@ -1082,12 +1111,13 @@ async function createLocalTransferBatch(input: CreateInventoryTransferBatchInput
       }
       return { batch: batchRow, plannedItems }
     },
-  )
+  ), 'crudDebugger.details.localModePersistence')
 
-  await Promise.all(committed.plannedItems.flatMap((item) => [
+  onProgress?.('updatingCache')
+  await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferAssignmentCache', 'persistence', () => Promise.all(committed.plannedItems.flatMap((item) => [
     ensureProductStorageAssignment(workspaceId, item.productId, sourceStorageId, { remoteHydration: true }),
     ensureProductStorageAssignment(workspaceId, item.productId, destinationStorageId, { remoteHydration: true }),
-  ]))
+  ])), 'crudDebugger.details.inventoryTransferLocalCache')
   const emptiedSourceProducts = await Promise.all(committed.plannedItems.map(async (item) => {
     const remaining = await db.inventory
       .where('[workspaceId+storageId+productId]')
@@ -1113,29 +1143,37 @@ async function createLocalTransferBatch(input: CreateInventoryTransferBatchInput
     movedCount: committed.plannedItems.length,
   } satisfies InventoryTransferBatchResult
 }
-async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInput, batchId: string, timestamp: string) {
+async function createRemoteTransferBatch(
+  input: CreateInventoryTransferBatchInput,
+  batchId: string,
+  timestamp: string,
+  trace?: CrudTraceHandle,
+  onProgress?: (stage: InventoryTransferProgressStage) => void,
+) {
   const workspaceId = input.workspaceId
   const sourceStorageId = input.sourceStorageId.trim()
   const destinationStorageId = input.destinationStorageId.trim()
   const items = normalizeItems(input.items)
 
-  await Promise.all(items.map((item) => hydrateInventoryProductStoragesFromSupabase(
+  onProgress?.('refreshingProductAssignments')
+  await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferProductStorageHydration', 'network', () => Promise.all(items.map((item) => hydrateInventoryProductStoragesFromSupabase(
     workspaceId,
     item.productId,
     [sourceStorageId, destinationStorageId],
     { requireAuthoritative: true },
-  )))
+  ))), 'crudDebugger.details.inventoryTransferSupabaseRoundTrip')
   const productIds = items.map((item) => item.productId)
-  const [sourceStorage, destinationStorage, workspace] = await Promise.all([
+  const [sourceStorage, destinationStorage, workspace] = await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferStorageLookup', 'data', () => Promise.all([
     db.storages.get(sourceStorageId),
     db.storages.get(destinationStorageId),
     db.workspaces.get(workspaceId),
-  ])
+  ]), 'crudDebugger.details.inventoryTransferLocalCache')
   const createdBy = input.createdBy ?? getActiveBusinessUserId() ?? null
   const client = getSupabaseClientForTable('inventory')
   let plannedItems: PlannedItem[] = []
   let transferActivityRows: InventoryTransferTransaction[] = []
   let result: Record<string, unknown> | null = null
+  let authoritativeStockBatches: StockBatch[] = []
 
   // A concurrent stock movement can invalidate the versions read before commit.
   // Refresh and rebuild the requested transfer once so a harmless race does
@@ -1150,22 +1188,34 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
       })
     }
 
-    await refreshStockBatchesFromSupabase(workspaceId)
-    const [sourceSnapshot, destinationSnapshot] = await Promise.all([
-      fetchInventoryStorageSnapshotFromSupabase(workspaceId, sourceStorageId, {
-        includeDeletedInventoryRows: true,
-      }),
-      fetchInventoryStorageSnapshotFromSupabase(workspaceId, destinationStorageId, {
-        includeDeletedInventoryRows: true,
-      }),
-    ])
-    const authoritativeStockBatches = await fetchStockBatchesForPositionsFromSupabase(
-      workspaceId,
-      productIds,
-      [sourceStorageId, destinationStorageId],
+    onProgress?.('checkingStock')
+    const stockRead = await measureTransferStage(
+      trace,
+      'crudDebugger.stages.inventoryTransferAuthoritativeRead',
+      'network',
+      async () => {
+        const [sourceSnapshot, destinationSnapshot, authoritativeStockBatches] = await Promise.all([
+          fetchInventoryStorageSnapshotFromSupabase(workspaceId, sourceStorageId, {
+            includeDeletedInventoryRows: true,
+          }),
+          fetchInventoryStorageSnapshotFromSupabase(workspaceId, destinationStorageId, {
+            includeDeletedInventoryRows: true,
+          }),
+          fetchStockBatchesForPositionsFromSupabase(
+            workspaceId,
+            productIds,
+            [sourceStorageId, destinationStorageId],
+          ),
+        ])
+        return { sourceSnapshot, destinationSnapshot, authoritativeStockBatches }
+      },
+      'crudDebugger.details.inventoryTransferSupabaseRoundTrip',
     )
+    const { sourceSnapshot, destinationSnapshot } = stockRead
+    authoritativeStockBatches = stockRead.authoritativeStockBatches
 
-    const prepared = await prepareItems(
+    onProgress?.('preparing')
+    const prepared = await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferPreparation', 'application', () => prepareItems(
       workspaceId,
       sourceStorageId,
       destinationStorageId,
@@ -1175,7 +1225,7 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
         inventory: [...sourceSnapshot.inventory, ...destinationSnapshot.inventory],
         stockBatches: authoritativeStockBatches,
       },
-    )
+    ))
     plannedItems = prepared.plannedItems
 
     const activityBatch: InventoryTransferBatch = {
@@ -1277,13 +1327,17 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
         p_payload: payload,
       }),
     )
-    let response = await execute()
-    if (response.error && isRetriableWebRequestError(response.error)) {
-      response = await execute()
-    }
-    if (response.error) {
-      throw response.error
-    }
+    onProgress?.('committing')
+    const response = await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferRemoteCommit', 'network', async () => {
+      let response = await execute()
+      if (response.error && isRetriableWebRequestError(response.error)) {
+        response = await execute()
+      }
+      if (response.error) {
+        throw response.error
+      }
+      return response
+    }, 'crudDebugger.details.inventoryTransferSupabaseRoundTrip')
 
     const transferResult = response.data as {
       conflict?: boolean
@@ -1334,6 +1388,11 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
         lastSyncedAt: syncedAt,
       }))
     : []
+  const committedStockBatchIds = new Set(syncedStockBatches.map((row) => row.id))
+  const committedStockBatchSnapshot = [
+    ...authoritativeStockBatches.filter((row) => !committedStockBatchIds.has(row.id)),
+    ...syncedStockBatches,
+  ]
   const syncedProducts = Array.isArray(result.products)
     ? (result.products as Record<string, unknown>[])
     : []
@@ -1344,33 +1403,41 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
   }))
 
   try {
-    await db.transaction(
-      'rw',
-      [
-        db.inventory,
-        db.inventory_transactions,
-        db.inventory_transfer_batches,
-        db.inventory_transfer_transactions,
-        db.stock_batches,
-        db.products,
-      ],
-      async () => {
-        await db.inventory.bulkPut(syncedInventory)
-        await db.inventory_transactions.bulkPut(syncedTransactions)
-        await db.inventory_transfer_batches.put(batch)
-        await db.inventory_transfer_transactions.bulkPut(syncedTransferActivityRows)
-        if (syncedStockBatches.length > 0) {
-          await db.stock_batches.bulkPut(syncedStockBatches)
-        }
-        if (syncedProducts.length > 0) {
-          await db.products.bulkPut(syncedProducts.map((row) => ({
-            ...(toCamelCase(row) as Record<string, unknown>),
-            syncStatus: 'synced',
-            lastSyncedAt: syncedAt,
-          }) as never))
-        }
-      },
-    )
+    onProgress?.('updatingCache')
+    await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferCacheWrite', 'persistence', async () => {
+      try {
+        await cacheRemoteStockBatches(authoritativeStockBatches)
+      } catch (cacheError) {
+        console.error('[InventoryTransfer] Failed to refresh the local stock-batch cache:', cacheError)
+      }
+      await db.transaction(
+        'rw',
+        [
+          db.inventory,
+          db.inventory_transactions,
+          db.inventory_transfer_batches,
+          db.inventory_transfer_transactions,
+          db.stock_batches,
+          db.products,
+        ],
+        async () => {
+          await db.inventory.bulkPut(syncedInventory)
+          await db.inventory_transactions.bulkPut(syncedTransactions)
+          await db.inventory_transfer_batches.put(batch)
+          await db.inventory_transfer_transactions.bulkPut(syncedTransferActivityRows)
+          if (syncedStockBatches.length > 0) {
+            await db.stock_batches.bulkPut(syncedStockBatches)
+          }
+          if (syncedProducts.length > 0) {
+            await db.products.bulkPut(syncedProducts.map((row) => ({
+              ...(toCamelCase(row) as Record<string, unknown>),
+              syncStatus: 'synced',
+              lastSyncedAt: syncedAt,
+            }) as never))
+          }
+        },
+      )
+    }, 'crudDebugger.details.inventoryTransferLocalCache')
   } catch (error) {
     // PostgreSQL has committed the complete operation; local rows are only a cache.
     console.error('[InventoryTransfer] Failed to refresh the local transfer cache:', error)
@@ -1378,10 +1445,10 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
 
   void queryClient.invalidateQueries({ queryKey: queryKeys.inventoryTransferTransactions.all(workspaceId) })
 
-  const assignmentUpdates = await Promise.allSettled(plannedItems.flatMap((item) => [
+  const assignmentUpdates = await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferAssignmentCache', 'persistence', () => Promise.allSettled(plannedItems.flatMap((item) => [
     ensureProductStorageAssignment(workspaceId, item.productId, sourceStorageId, { remoteAlreadyPersisted: true }),
     ensureProductStorageAssignment(workspaceId, item.productId, destinationStorageId, { remoteAlreadyPersisted: true }),
-  ]))
+  ])), 'crudDebugger.details.inventoryTransferLocalCache')
   for (const update of assignmentUpdates) {
     if (update.status === 'rejected') {
       console.error('[InventoryTransfer] Transfer succeeded but a local product-storage cache update failed:', update.reason)
@@ -1415,6 +1482,8 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
       })),
     })),
     movedCount: plannedItems.length,
+    inventory: syncedInventory,
+    stockBatches: committedStockBatchSnapshot,
   } satisfies InventoryTransferBatchResult
 }
 
@@ -1422,7 +1491,12 @@ async function createRemoteTransferBatch(input: CreateInventoryTransferBatchInpu
  * Creates one transfer header and all of its inventory, audit, and stock-batch
  * changes as a single operation in the active workspace data store.
  */
-export async function createInventoryTransferBatch(input: CreateInventoryTransferBatchInput): Promise<InventoryTransferBatchResult> {
+async function createInventoryTransferBatchInternal(
+  input: CreateInventoryTransferBatchInput,
+  trace?: CrudTraceHandle,
+  onProgress?: (stage: InventoryTransferProgressStage) => void,
+): Promise<InventoryTransferBatchResult> {
+  onProgress?.('validatingAccess')
   const workspaceId = input.workspaceId.trim()
   if (!workspaceId) {
     throw new Error('Workspace and storage are required for a transfer')
@@ -1433,7 +1507,7 @@ export async function createInventoryTransferBatch(input: CreateInventoryTransfe
   }
   if (!localExecution && !isOnline(workspaceId)) {
     const batchId = input.batchId?.trim() || generateId()
-    return runOfflineStockOperation(workspaceId, 'transfer', () => createInventoryTransferBatch({ ...input, batchId }), { id: batchId })
+    return runOfflineStockOperation(workspaceId, 'transfer', () => createInventoryTransferBatchInternal({ ...input, batchId }, trace, onProgress), { id: batchId })
   }
   if (!localExecution && await hasPendingOfflineStockOperations(workspaceId)) {
     throw new Error(i18n.t('inventory.offline.dependencyPending'))
@@ -1449,10 +1523,10 @@ export async function createInventoryTransferBatch(input: CreateInventoryTransfe
   }
 
   const items = normalizeItems(input.items)
-  await Promise.all([
+  await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferStorageAccess', 'application', () => Promise.all([
     assertCurrentUserCanAccessStorage(workspaceId, sourceStorageId),
     assertCurrentUserCanAccessStorage(workspaceId, destinationStorageId),
-  ])
+  ]))
 
   const normalizedInput: CreateInventoryTransferBatchInput = {
     ...input,
@@ -1462,11 +1536,24 @@ export async function createInventoryTransferBatch(input: CreateInventoryTransfe
     items,
   }
   const batchId = input.batchId?.trim() || generateId()
+  trace?.setEntityId(batchId)
   const timestamp = input.transferredAt || new Date().toISOString()
 
   if (localExecution) {
-    return createLocalTransferBatch(normalizedInput, batchId, timestamp)
+    return createLocalTransferBatch(normalizedInput, batchId, timestamp, trace, onProgress)
   }
   assertInventoryMutationConnectivity(workspaceId)
-  return createRemoteTransferBatch(normalizedInput, batchId, timestamp)
+  return createRemoteTransferBatch(normalizedInput, batchId, timestamp, trace, onProgress)
+}
+
+export function createInventoryTransferBatch(
+  input: CreateInventoryTransferBatchInput,
+  trace?: CrudTraceHandle,
+  onProgress?: (stage: InventoryTransferProgressStage) => void,
+): Promise<InventoryTransferBatchResult> {
+  if (trace) return createInventoryTransferBatchInternal(input, trace, onProgress)
+  return runCrudOperation(
+    { action: 'create', entityKey: 'inventoryTransfer', entityId: input.batchId, workspaceId: input.workspaceId },
+    (operationTrace) => createInventoryTransferBatchInternal(input, operationTrace, onProgress),
+  )
 }

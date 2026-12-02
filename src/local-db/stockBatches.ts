@@ -3,6 +3,7 @@ import { currentStockOperation, usesLocalStockExecution, type StockOperationEffe
 import Dexie from 'dexie'
 import { useEffect, useMemo } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
+import { toLiveCollection } from './liveCollection'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -48,7 +49,27 @@ import type {
 
 const TABLE_NAME = 'stock_batches'
 const STOCK_BATCH_FETCH_PAGE_SIZE = 1000
+const STOCK_BATCH_POSITION_FETCH_CONCURRENCY = 4
 const stockBatchFetchesInFlight = new Map<string, Promise<boolean>>()
+
+async function mapConcurrent<T, TResult>(
+    items: readonly T[],
+    concurrency: number,
+    mapper: (item: T) => Promise<TResult>,
+): Promise<TResult[]> {
+    const results = new Array<TResult>(items.length)
+    const workerCount = Math.min(items.length, Math.max(1, Math.floor(concurrency) || 1))
+    let nextIndex = 0
+
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < items.length) {
+            const index = nextIndex++
+            results[index] = await mapper(items[index])
+        }
+    }))
+
+    return results
+}
 
 export interface StockBatchFetchOptions {
     storageId?: string
@@ -2145,7 +2166,10 @@ export function useStockBatches(workspaceId: string | undefined, options: UseSto
         void fetchFromSupabase()
     }, [enabled, online, storageId, syncRemote, workspaceId])
 
-    return batches ?? []
+    return useMemo(
+        () => toLiveCollection(batches, enabled && Boolean(workspaceId) && batches === undefined),
+        [batches, enabled, workspaceId]
+    )
 }
 
 export interface StockBatchGroup {
@@ -2334,9 +2358,12 @@ export async function fetchStockBatchesForPositionsFromSupabase(
     if (!isOnline(workspaceId)) throw new Error(i18n.t('inventory.errors.onlineRequired'))
 
     const client = getSupabaseClientForTable(TABLE_NAME)
-    const rows: StockBatch[] = []
-    for (let productOffset = 0; productOffset < products.length; productOffset += 200) {
-        const productChunk = products.slice(productOffset, productOffset + 200)
+    const productChunks = Array.from(
+        { length: Math.ceil(products.length / 200) },
+        (_, index) => products.slice(index * 200, (index + 1) * 200),
+    )
+    const rowsByProductChunk = await mapConcurrent(productChunks, STOCK_BATCH_POSITION_FETCH_CONCURRENCY, async (productChunk) => {
+        const rows: StockBatch[] = []
         for (let from = 0; ; from += STOCK_BATCH_FETCH_PAGE_SIZE) {
             const { data, error } = await runSupabaseAction('stockBatches.positions.fetch', () => client
                 .from(TABLE_NAME)
@@ -2354,11 +2381,12 @@ export async function fetchStockBatchesForPositionsFromSupabase(
             }
             if (data.length < STOCK_BATCH_FETCH_PAGE_SIZE) break
         }
-    }
-    return rows
+        return rows
+    })
+    return rowsByProductChunk.flat()
 }
 
-async function cacheRemoteStockBatches(rows: readonly StockBatch[]) {
+export async function cacheRemoteStockBatches(rows: readonly StockBatch[]) {
     if (rows.length === 0) return
     const fetchedAt = new Date().toISOString()
     await withoutStockBatchChangeEvents(() => db.transaction('rw', db.stock_batches, async () => {

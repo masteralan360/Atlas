@@ -16,7 +16,7 @@ import {
     getAccessibleBusinessPartnerIdsInLocalCache
 } from './businessPartnerAccess'
 import { canReconcileCloudWorkspaceData } from './cloudReconciliation'
-import { createInventoryTransferBatch } from './inventoryTransferBatches'
+import { createInventoryTransferBatch, type InventoryTransferProgressStage } from './inventoryTransferBatches'
 import { addToOfflineMutations } from './offlineMutations'
 import { ensureProductStorageAssignment, getProductStorageAssignments } from './productStorageAssignments'
 import { isSyncIntegrityError } from '@/sync/syncErrors'
@@ -4064,30 +4064,26 @@ export async function transferInventoryBetweenStorages(
         quantity: number
         batchSelections?: Array<{ batchId: string; quantity: number }>
     }>,
-    onProgress?: (progress: {
-        stage: 'transferring' | 'finalizing'
-        completed: number
-        total: number
-    }) => void
-): Promise<{ movedCount: number }> {
+    onProgress?: (stage: InventoryTransferProgressStage) => void,
+    trace?: CrudTraceHandle
+): Promise<Awaited<ReturnType<typeof createInventoryTransferBatch>>> {
     const result = await createInventoryTransferBatch({
         workspaceId,
         sourceStorageId,
         destinationStorageId: targetStorageId,
         items,
         transferType: 'manual',
-    })
-
-    for (let completed = 1; completed <= result.movedCount; completed += 1) {
-        onProgress?.({ stage: 'transferring', completed, total: result.movedCount })
-    }
-    onProgress?.({ stage: 'finalizing', completed: result.movedCount, total: result.movedCount })
+    }, trace, onProgress)
 
     if (result.movedCount > 0) {
+        onProgress?.('evaluatingReorderRules')
         const { evaluateReorderTransferRulesForProduct } = await awaitStockDependency(import('./reorderTransferRules'))
-        const evaluations = await Promise.allSettled(result.items.map((item) =>
+        const evaluateRules = () => Promise.allSettled(result.items.map((item) =>
             evaluateReorderTransferRulesForProduct(workspaceId, item.productId)
         ))
+        const evaluations = trace
+            ? await trace.measure('crudDebugger.stages.inventoryTransferReorderEvaluation', 'application', evaluateRules)
+            : await evaluateRules()
         for (const evaluation of evaluations) {
             if (evaluation.status === 'rejected') {
                 console.error('[InventoryTransfer] Failed to evaluate a reorder rule after transfer:', evaluation.reason)
@@ -4095,7 +4091,7 @@ export async function transferInventoryBetweenStorages(
         }
     }
 
-    return { movedCount: result.movedCount }
+    return result
 }
 export async function deleteStorage(id: string, moveProductsToStorageId: string): Promise<{ success: boolean, movedCount: number }> {
     const offlineStorage = await db.storages.get(id)

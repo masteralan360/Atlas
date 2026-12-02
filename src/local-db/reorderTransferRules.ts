@@ -293,6 +293,64 @@ async function persistRuleUpdate(existing: ReorderTransferRule, changes: Partial
     return savedRule
 }
 
+async function persistRuleTriggeredAt(rule: ReorderTransferRule, triggeredAt: string) {
+    const workspaceId = rule.workspaceId
+    if (!shouldUseCloudBusinessData(workspaceId) || !isOnline(workspaceId)) {
+        const latestLocalRule = await db.reorder_transfer_rules.get(rule.id)
+        return persistRuleUpdate(latestLocalRule ?? rule, { lastTriggeredAt: triggeredAt })
+    }
+
+    await assertNoPendingRuleMutations(workspaceId, [rule.id])
+    const client = getSupabaseClientForTable('reorder_transfer_rules')
+    const response = await runMutation('reorder_transfer_rules.markTriggered', () =>
+        (client as any).rpc('mark_reorder_transfer_rule_triggered', {
+            p_workspace_id: workspaceId,
+            p_rule_id: rule.id,
+            p_triggered_at: triggeredAt,
+        })
+    )
+    const { data, error } = response as { data: unknown; error: unknown }
+    if (error) throw error
+    if (!Array.isArray(data) || data.length !== 1 || !data[0] || typeof data[0] !== 'object') {
+        throw new Error('Reorder transfer rule could not be confirmed by the server')
+    }
+
+    const syncedAt = new Date().toISOString()
+    const savedRule = {
+        ...(toCamelCase(data[0] as Record<string, unknown>) as unknown as ReorderTransferRule),
+        syncStatus: 'synced' as const,
+        lastSyncedAt: syncedAt,
+    }
+
+    await db.transaction('rw', db.reorder_transfer_rules, async () => {
+        const localRule = await db.reorder_transfer_rules.get(rule.id)
+        if (!localRule) {
+            await db.reorder_transfer_rules.put(savedRule)
+            return
+        }
+        if (localRule.syncStatus === 'pending' || localRule.syncStatus === 'conflict') {
+            return
+        }
+
+        const hasLocalChangesSinceRead = localRule.version > rule.version
+            || localRule.updatedAt > rule.updatedAt
+        if (!hasLocalChangesSinceRead) {
+            await db.reorder_transfer_rules.put(savedRule)
+            return
+        }
+
+        await db.reorder_transfer_rules.update(rule.id, {
+            lastTriggeredAt: savedRule.lastTriggeredAt,
+            updatedAt: localRule.updatedAt > savedRule.updatedAt ? localRule.updatedAt : savedRule.updatedAt,
+            version: Math.max(localRule.version, savedRule.version),
+            syncStatus: 'synced' as const,
+            lastSyncedAt: syncedAt,
+        })
+    })
+
+    return savedRule
+}
+
 export async function cleanupExpiredReorderTransferRules(workspaceId: string) {
     const today = getTodayDateKey()
     const rules = shouldUseCloudBusinessData(workspaceId) && isOnline(workspaceId)
@@ -340,17 +398,7 @@ export async function evaluateReorderTransferRule(
     runningRuleIds.add(ruleId)
 
     try {
-        const [product, sourceStorage, destinationStorage] = await Promise.all([
-            db.products.get(rule.productId),
-            db.storages.get(rule.sourceStorageId),
-            db.storages.get(rule.destinationStorageId)
-        ])
-
-        if (!product || product.isDeleted || !sourceStorage || sourceStorage.isDeleted || !destinationStorage || destinationStorage.isDeleted) {
-            return false
-        }
-
-        const useRemoteStock = !isLocalWorkspaceMode(rule.workspaceId) && isOnline(rule.workspaceId)
+        const useRemoteStock = shouldUseCloudBusinessData(rule.workspaceId) && isOnline(rule.workspaceId)
         if (useRemoteStock && await hasPendingOfflineStockOperations(rule.workspaceId)) {
             return false
         }
@@ -371,6 +419,15 @@ export async function evaluateReorderTransferRule(
             if (!source || !destination) return false
             if (destination.onHand >= rule.minStockLevel || source.available < rule.transferQuantity) return false
         } else {
+            const [product, sourceStorage, destinationStorage] = await Promise.all([
+                db.products.get(rule.productId),
+                db.storages.get(rule.sourceStorageId),
+                db.storages.get(rule.destinationStorageId)
+            ])
+            if (!product || product.isDeleted || !sourceStorage || sourceStorage.isDeleted || !destinationStorage || destinationStorage.isDeleted) {
+                return false
+            }
+
             const destinationQuantity = await getInventoryQuantityForProductStorage(rule.productId, rule.destinationStorageId)
             if (destinationQuantity >= rule.minStockLevel) return false
             const sourceQuantity = await getInventoryQuantityForProductStorage(rule.productId, rule.sourceStorageId)
@@ -393,9 +450,7 @@ export async function evaluateReorderTransferRule(
             skipReorderCheck: true
         })
 
-        await persistRuleUpdate(rule, {
-            lastTriggeredAt: now
-        })
+        await persistRuleTriggeredAt(rule, now)
 
         return true
     } finally {

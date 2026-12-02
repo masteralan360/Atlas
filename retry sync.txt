@@ -4,6 +4,8 @@ stale POS quantity
 
 payment transaction fix print
 
+Local workspace
+
 sidebar redesign mobile view
 
 Product Live Recongnition on camera
