@@ -1,4 +1,5 @@
 import { useStockAvailability, useStockDemandGuard } from '@/local-db/stockReservations'
+import { usePosStockRealtime } from '@/local-db/posStockRealtime'
 import { StockReservationInfo, StockDemandNotice, SellableStockQuantity } from '@/ui/components/inventory/StockReservationInfo'
 import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense, type MouseEvent as ReactMouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -69,6 +70,7 @@ import {
 import { getActiveProductUoms, getCartInventoryQuantity, getUomDescriptors, indexProductUomsByProduct, inventoryQuantityToSellingAvailability } from '@/lib/productUoms'
 import { commitPosCheckout, PosCheckoutError, loadPosCurrencyConversionPolicy } from '@/local-db/posCheckout'
 import { PosCheckoutAttempt, PosCheckoutPendingError } from '@/lib/posCheckoutAttempt'
+import { runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
 import { formatCurrency, generateId, cn } from '@/lib/utils'
 import { roundOrderValue } from '@/lib/orderPrecision'
 import { CartItem } from '@/types'
@@ -804,6 +806,14 @@ export function POS() {
         }
         return [...storages, ...virtualStorages]
     }, [canSellActivities, hasFeature, storages, t])
+    const posRealtimeStorageIds = useMemo(() => {
+        const accessibleStorageIds = new Set(storages.map((storage) => storage.id))
+        const requestedStorageIds = requiresWorkspaceProductLookup
+            ? storages.map((storage) => storage.id)
+            : [selectedStorageId, ...cart.map((item) => item.storageId ?? '')]
+        return [...new Set(requestedStorageIds)].filter((storageId) => accessibleStorageIds.has(storageId))
+    }, [cart, requiresWorkspaceProductLookup, selectedStorageId, storages])
+    usePosStockRealtime(user?.workspaceId, posRealtimeStorageIds, !isLocalMode, requiresWorkspaceProductLookup)
 
     const showCartStorageLabels = useMemo(
         () => shouldShowPosCartStorageLabels(cart, selectedStorageId),
@@ -3559,31 +3569,46 @@ export function POS() {
         }
     }
 
-    const handleCheckout = async (loanRegistrationData?: LoanRegistrationData) => {
-        if (checkoutSubmissionInProgress.current || isLoading) return
-        const minimumViolation = cart.map((item) => getCartMinimumPriceViolation(item)).find(Boolean)
-        if (minimumViolation) {
-            toast({
-                variant: 'destructive',
-                title: t('messages.error'),
-                description: minimumViolation.currencyUnavailable
-                    ? t('products.minimumSellingPrice.currencyUnavailable', { productName: minimumViolation.product.name })
-                    : t('products.minimumSellingPrice.staffViolation', {
-                        productName: minimumViolation.product.name,
-                        minimumPrice: formatCurrency(minimumViolation.minimumSellingPrice, minimumViolation.currency, features.iqd_display_preference)
-                    })
-            })
-            return
-        }
+    const handleCheckoutCore = async (loanRegistrationData?: LoanRegistrationData, trace?: CrudTraceHandle) => {
+        const beginCheckout = () => {
+            if (checkoutSubmissionInProgress.current || isLoading) return false
+            const minimumViolation = cart.map((item) => getCartMinimumPriceViolation(item)).find(Boolean)
+            if (minimumViolation) {
+                toast({
+                    variant: 'destructive',
+                    title: t('messages.error'),
+                    description: minimumViolation.currencyUnavailable
+                        ? t('products.minimumSellingPrice.currencyUnavailable', { productName: minimumViolation.product.name })
+                        : t('products.minimumSellingPrice.staffViolation', {
+                            productName: minimumViolation.product.name,
+                            minimumPrice: formatCurrency(minimumViolation.minimumSellingPrice, minimumViolation.currency, features.iqd_display_preference)
+                        })
+                })
+                return false
+            }
 
-        checkoutSubmissionInProgress.current = true
-        // Lock the visible checkout controls before any validation or network work
-        // begins, preventing a second click from creating a duplicate sale.
-        setIsLoading(true)
+            checkoutSubmissionInProgress.current = true
+            // Lock the visible checkout controls before any validation or network work
+            // begins, preventing a second click from creating a duplicate sale.
+            setIsLoading(true)
+            return true
+        }
+        const canBeginCheckout = trace?.measureSync?.(
+            'crudDebugger.stages.posCheckoutClick',
+            'interaction',
+            beginCheckout,
+        ) ?? beginCheckout()
+        if (!canBeginCheckout) return
 
         try {
         if (cart.length === 0 || !user) return
-        if (paymentType !== 'order') await reservationGuard.assert()
+        if (paymentType !== 'order') {
+            if (trace) {
+                await trace.measure('crudDebugger.stages.posCheckoutStockDemandGuard', 'data', () => reservationGuard.assert())
+            } else {
+                await reservationGuard.assert()
+            }
+        }
 
         if (unavailableServiceCartItem) {
             toast({
@@ -3637,7 +3662,11 @@ export function POS() {
         // policy.
         if (!isLocalMode && isOnline(user.workspaceId)) {
             let authoritativeCurrencyConversionEnabled: boolean
-            try { authoritativeCurrencyConversionEnabled = await loadPosCurrencyConversionPolicy(user.workspaceId) }
+            try {
+                authoritativeCurrencyConversionEnabled = trace
+                    ? await trace.measure('crudDebugger.stages.posCheckoutCurrencyPolicy', 'network', () => loadPosCurrencyConversionPolicy(user.workspaceId), 'crudDebugger.details.supabaseRoundTrip')
+                    : await loadPosCurrencyConversionPolicy(user.workspaceId)
+            }
             catch (error) {
                 toast({ variant: 'destructive', title: t('messages.error'), description: normalizeSupabaseActionError(error).message })
                 return
@@ -3764,28 +3793,31 @@ export function POS() {
 
         let batchSalePlans: Awaited<ReturnType<typeof getStockBatchSalePlans>>
         const physicalCart = cart.filter((item) => !isService(findStockProduct(item.product_id, item.storageId)))
+        const loadBatchPlans = () => getStockBatchSalePlansForWorkspace(user.workspaceId, physicalCart.map((item) => {
+            const storageId = item.storageId || selectedStorageId
+            if (!storageId) {
+                throw new Error('Storage is required for batched sale items')
+            }
+
+            if (item.stock_source_type === 'batch' && !item.stock_source_batch_id) {
+                throw new Error(t('pos.stockSource.changed'))
+            }
+
+            return {
+                productId: item.product_id,
+                storageId,
+                quantity: getCartInventoryQuantity(item),
+                selectedBatchAllocations: item.stock_source_type === 'regular'
+                    ? []
+                    : item.stock_source_type === 'batch' && item.stock_source_batch_id
+                        ? [{ batchId: item.stock_source_batch_id, quantity: getCartInventoryQuantity(item) }]
+                        : undefined
+            }
+        }))
         try {
-            batchSalePlans = await getStockBatchSalePlansForWorkspace(user.workspaceId, physicalCart.map((item) => {
-                const storageId = item.storageId || selectedStorageId
-                if (!storageId) {
-                    throw new Error('Storage is required for batched sale items')
-                }
-
-                if (item.stock_source_type === 'batch' && !item.stock_source_batch_id) {
-                    throw new Error(t('pos.stockSource.changed'))
-                }
-
-                return {
-                    productId: item.product_id,
-                    storageId,
-                    quantity: getCartInventoryQuantity(item),
-                    selectedBatchAllocations: item.stock_source_type === 'regular'
-                        ? []
-                        : item.stock_source_type === 'batch' && item.stock_source_batch_id
-                            ? [{ batchId: item.stock_source_batch_id, quantity: getCartInventoryQuantity(item) }]
-                            : undefined
-                }
-            }))
+            batchSalePlans = trace
+                ? await trace.measure('crudDebugger.stages.posCheckoutBatchPlanning', 'data', loadBatchPlans)
+                : await loadBatchPlans()
         } catch (error) {
             const normalized = normalizeSupabaseActionError(error)
             toast({
@@ -3968,7 +4000,8 @@ export function POS() {
                 batchPlans: batchSalePlans, loanRegistration: validLoanRegistrationData,
                 atomicLoanPayload, account: paymentAccount
             }))
-            const result = await commitPosCheckout(checkoutInput)
+            trace?.setEntityId(checkoutInput.payload.id)
+            const result = await commitPosCheckout(checkoutInput, trace)
             if (result.pendingSync) toast({ title: t('inventory.offline.saved') })
             posCheckoutAttempt.current.clear()
             if (result.loanId && validLoanRegistrationData
@@ -4010,11 +4043,25 @@ export function POS() {
             toast({ variant: 'destructive', title: t('messages.error'),
                 description: error instanceof PosCheckoutPendingError
                     ? t('pos.checkoutPendingRecovery', { saleId: error.saleId }) : normalizeSupabaseActionError(error).message })
+            throw error
         }
         } finally {
             checkoutSubmissionInProgress.current = false
             setIsLoading(false)
         }
+    }
+
+    const handleCheckout = async (loanRegistrationData?: LoanRegistrationData) => {
+        if (checkoutSubmissionInProgress.current || isLoading) return
+        const checkoutRoute = getPosCheckoutRoute(paymentType, { isActivitiesStorage: isActivitiesCheckout, isServicesStorage, quickOrderEnabled })
+        if (checkoutRoute !== 'sale') return handleCheckoutCore(loanRegistrationData)
+
+        return runCrudOperation({
+            action: 'create',
+            entityKey: 'posSale',
+            entityId: posCheckoutAttempt.current.input?.payload.id,
+            workspaceId: user?.workspaceId,
+        }, (trace) => handleCheckoutCore(loanRegistrationData, trace)).catch(() => undefined)
     }
 
     const handleQuickOrderSubmit = async (
@@ -4414,6 +4461,7 @@ export function POS() {
                         {mobileView === 'grid' ? (
                             <MobileGrid
                                 workspaceId={user?.workspaceId}
+                                hasRemoteStockAuthority={hasRemoteStockAuthority}
                                 t={t}
                                 search={search}
                                 setSearch={setSearch}
@@ -4623,6 +4671,8 @@ export function POS() {
                                     const minStock = product.minStockLevel || 5
                                     const isLowStock = remainingQuantity <= minStock
                                     const isCriticalStock = remainingQuantity <= (minStock / 2)
+                                    const isCachedOutOfStock = !hasRemoteStockAuthority && remainingQuantity <= 0
+                                    const isCachedLowStock = !hasRemoteStockAuthority && isLowStock
                                     const priceBookPricing = isInfiniteActivity ? null : getPriceBookPricing(product)
                                     const basePrice = priceBookPricing?.price ?? product.price
                                     const priceCurrency = (priceBookPricing?.currency ?? product.currency) as CurrencyCode
@@ -4636,11 +4686,11 @@ export function POS() {
                                             data-product-id={product.id}
                                                 ref={el => productRefs.current[index] = el}
                                             onClick={() => selectCatalogProduct(product)}
-                                            disabled={!isInfiniteActivity && !isServiceProduct && remainingQuantity <= 0}
+                                            disabled={!hasRemoteStockAuthority && !isInfiniteActivity && !isServiceProduct && remainingQuantity <= 0}
                                             className={cn(
                                                 "group relative bg-card hover:bg-accent/5 rounded-[1.5rem] border border-border/50 p-4 transition-all duration-300 hover:shadow-2xl hover:shadow-primary/5 hover:-translate-y-1 flex flex-col gap-4 overflow-hidden text-left outline-none",
                                                 product.hasBatches && "border-sky-300/70 bg-gradient-to-br from-sky-50/70 via-card to-card shadow-[0_10px_30px_rgba(14,165,233,0.08)] dark:border-sky-500/25 dark:from-sky-500/10",
-                                                !isInfiniteActivity && !isServiceProduct && remainingQuantity <= 0 ? 'opacity-60 cursor-not-allowed' : '',
+                                                !hasRemoteStockAuthority && !isInfiniteActivity && !isServiceProduct && remainingQuantity <= 0 ? 'opacity-60 cursor-not-allowed' : '',
                                                 // Keyboard focus highlight (Electron only)
                                                 (isPosKeyboardSelectionEnabled && focusedSection === 'grid' && focusedProductIndex === index) ? "ring-2 ring-primary ring-offset-2 ring-offset-background scale-[1.02] shadow-lg z-10 box-shadow-[0_0_0_2px_hsl(var(--primary))]" : ""
                                             )}
@@ -4665,9 +4715,9 @@ export function POS() {
                                                 {isServiceProduct && <div className="absolute top-2 right-2 rounded-full bg-primary/10 px-2 py-1 text-[10px] font-black uppercase text-primary">Service</div>}
                                                 {showQuantityIndicator && !isInfiniteActivity && !isServiceProduct && <div className={cn(
                                                     "absolute top-2 right-2 px-2.5 py-1.5 rounded-2xl text-[12px] font-black uppercase tracking-tighter shadow-md z-10",
-                                                    remainingQuantity <= 0
+                                                    isCachedOutOfStock
                                                         ? "bg-destructive text-destructive-foreground"
-                                                        : isLowStock
+                                                        : isCachedLowStock
                                                             ? isCriticalStock
                                                                 ? "bg-red-500 text-white shadow-[0_0_8px_rgba(239,68,68,0.4)]"
                                                                 : "bg-amber-400 text-amber-950"
@@ -6852,6 +6902,7 @@ function MobileHeader({
 
 interface MobileGridProps {
     workspaceId?: string
+    hasRemoteStockAuthority: boolean
     t: any
     search: string
     setSearch: (s: string) => void
@@ -6888,7 +6939,7 @@ interface MobileGridProps {
     showCategories: boolean
 }
 
-function MobileGrid({ workspaceId, t, search, setSearch, setIsSkuModalOpen, setIsBarcodeModalOpen, setIsCameraProductScannerOpen, isDeviceScannerAutoEnabled, filteredProducts, catalogColumns, gridRef, cart, selectCatalogProduct, getProductCardStockDisplay, getCartItemKey, onHoldForFreeOnlyOrder, canUseOrderFreeBonus, quickOrderEnabled, updateQuantity, features, getDisplayImageUrl, categories, selectedStorageId, selectedCategory, setSelectedCategory, getActiveDiscount, getPriceBookPricing, showQuantityIndicator, showCategories }: MobileGridProps) {
+function MobileGrid({ workspaceId, hasRemoteStockAuthority, t, search, setSearch, setIsSkuModalOpen, setIsBarcodeModalOpen, setIsCameraProductScannerOpen, isDeviceScannerAutoEnabled, filteredProducts, catalogColumns, gridRef, cart, selectCatalogProduct, getProductCardStockDisplay, getCartItemKey, onHoldForFreeOnlyOrder, canUseOrderFreeBonus, quickOrderEnabled, updateQuantity, features, getDisplayImageUrl, categories, selectedStorageId, selectedCategory, setSelectedCategory, getActiveDiscount, getPriceBookPricing, showQuantityIndicator, showCategories }: MobileGridProps) {
     const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const suppressCatalogClickRef = useRef(false)
     const productRows = useMemo(() => {
@@ -7021,6 +7072,8 @@ function MobileGrid({ workspaceId, t, search, setSearch, setIsSkuModalOpen, setI
                     const minStock = product.minStockLevel || 5
                     const isLowStock = remainingQuantity <= minStock
                     const isCriticalStock = remainingQuantity <= (minStock / 2)
+                    const isCachedOutOfStock = !hasRemoteStockAuthority && remainingQuantity <= 0
+                    const isCachedLowStock = !hasRemoteStockAuthority && isLowStock
                     const priceBookPricing = isInfiniteActivity ? null : getPriceBookPricing(product)
                     const basePrice = priceBookPricing?.price ?? product.price
                     const priceCurrency = (priceBookPricing?.currency ?? product.currency) as CurrencyCode
@@ -7050,7 +7103,7 @@ function MobileGrid({ workspaceId, t, search, setSearch, setIsSkuModalOpen, setI
                                     e.preventDefault()
                                     return
                                 }
-                                if (isInfiniteActivity || isServiceProduct || remainingQuantity > 0) selectCatalogProduct(product);
+                                if (hasRemoteStockAuthority || isInfiniteActivity || isServiceProduct || remainingQuantity > 0) selectCatalogProduct(product);
                             }}
                             onPointerDown={(event) => {
                                 if (event.pointerType !== 'touch'
@@ -7096,9 +7149,9 @@ function MobileGrid({ workspaceId, t, search, setSearch, setIsSkuModalOpen, setI
                                 {/* Stock Badge */}
                                 {showQuantityIndicator && !isInfiniteActivity && !isServiceProduct && <div data-testid="pos-product-quantity" className={cn(
                                     "absolute top-2 right-2 backdrop-blur-md px-2.5 py-1 rounded-xl text-[10px] font-black border transition-colors duration-300",
-                                    remainingQuantity <= 0
+                                    isCachedOutOfStock
                                         ? "bg-destructive text-destructive-foreground border-destructive/20"
-                                        : isLowStock
+                                        : isCachedLowStock
                                             ? isCriticalStock
                                                 ? "bg-red-500 text-white border-red-400 shadow-[0_0_8px_rgba(239,68,68,0.4)]"
                                                 : "bg-amber-400 text-amber-950 border-amber-300/50"
@@ -7129,7 +7182,7 @@ function MobileGrid({ workspaceId, t, search, setSearch, setIsSkuModalOpen, setI
                                     </div>
                                 )}
 
-                                {!isInfiniteActivity && remainingQuantity <= 0 && (
+                                {!hasRemoteStockAuthority && !isInfiniteActivity && remainingQuantity <= 0 && (
                                     <div className="absolute inset-0 bg-background/60 backdrop-blur-[2px] flex items-center justify-center text-xs font-bold text-destructive">
                                         {t('pos.outOfStock') || 'Out of stock'}
                                     </div>
@@ -7179,7 +7232,7 @@ function MobileGrid({ workspaceId, t, search, setSearch, setIsSkuModalOpen, setI
                                 <MobileCatalogQuantityButton
                                     ariaLabel={t('pos.addOne')}
                                     className="text-primary"
-                                    disabled={!isInfiniteActivity && remainingQuantity <= 0}
+                                    disabled={!hasRemoteStockAuthority && !isInfiniteActivity && remainingQuantity <= 0}
                                     onAdjust={() => selectCatalogProduct(product)}
                                 >
                                     <Plus className="w-3 h-3" />

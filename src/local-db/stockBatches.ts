@@ -32,7 +32,7 @@ import {
 } from './database'
 import { canReconcileCloudWorkspaceData } from './cloudReconciliation'
 import { getInventoryQuantityForProductStorage, useInventoryProducts, type InventoryProduct } from './inventory'
-import { fetchStockAvailability, stockPositionKey } from './stockReservationData'
+import { fetchStockAvailability, stockPositionKey, type StockPosition } from './stockReservationData'
 import { addToOfflineMutations } from './offlineMutations'
 import {
     assertCurrentUserCanAccessStorage,
@@ -2384,6 +2384,69 @@ export async function fetchStockBatchesForPositionsFromSupabase(
         return rows
     })
     return rowsByProductChunk.flat()
+}
+
+/** Refreshes only the batch positions that changed remotely, preserving local pending/conflicting rows. */
+export async function refreshStockBatchesForPositionsFromSupabase(
+    workspaceId: string,
+    positions: readonly StockPosition[],
+): Promise<void> {
+    const uniquePositions = [...new Map(
+        positions
+            .filter((position) => position.productId && position.storageId)
+            .map((position) => [stockPositionKey(position), position] as const),
+    ).values()]
+    if (!workspaceId || uniquePositions.length === 0 || isLocalWorkspaceMode(workspaceId) || !isOnline(workspaceId)
+        || !await canReconcileCloudWorkspaceData(workspaceId)) return
+
+    // Query by storage to keep each request exact; productIds and storageIds
+    // are combined as an IN pair by the existing paged fetcher.
+    const positionsByStorage = new Map<string, StockPosition[]>()
+    for (const position of uniquePositions) {
+        positionsByStorage.set(position.storageId, [...(positionsByStorage.get(position.storageId) ?? []), position])
+    }
+    const remoteGroups = await Promise.all([...positionsByStorage].map(([storageId, storagePositions]) =>
+        fetchStockBatchesForPositionsFromSupabase(
+            workspaceId,
+            storagePositions.map((position) => position.productId),
+            [storageId],
+        ),
+    ))
+    if (!await canReconcileCloudWorkspaceData(workspaceId)) return
+    const remoteByPosition = new Map<string, StockBatch[]>()
+    for (const batch of remoteGroups.flat()) {
+        const key = stockPositionKey(batch)
+        remoteByPosition.set(key, [...(remoteByPosition.get(key) ?? []), batch])
+    }
+
+    const fetchedAt = new Date().toISOString()
+    await withoutStockBatchChangeEvents(() => db.transaction('rw', db.stock_batches, async () => {
+        for (const position of uniquePositions) {
+            const key = stockPositionKey(position)
+            const localRows = await db.stock_batches
+                .where('[productId+storageId]')
+                .equals([position.productId, position.storageId])
+                .and((row) => row.workspaceId === workspaceId)
+                .toArray()
+            const remoteRows = remoteByPosition.get(key) ?? []
+            const remoteIds = new Set(remoteRows.map((row) => row.id))
+            const staleIds = localRows
+                .filter((row) => row.syncStatus === 'synced' && !remoteIds.has(row.id))
+                .map((row) => row.id)
+            if (staleIds.length > 0) await db.stock_batches.bulkDelete(staleIds)
+
+            const localById = new Map(localRows.map((row) => [row.id, row] as const))
+            const cacheRows = remoteRows.filter((remoteRow) => {
+                const localRow = localById.get(remoteRow.id)
+                if (localRow?.syncStatus === 'pending' || localRow?.syncStatus === 'conflict') return false
+                const localUpdatedAt = Date.parse(localRow?.updatedAt ?? '')
+                const remoteUpdatedAt = Date.parse(remoteRow.updatedAt)
+                return !(localRow && Number.isFinite(localUpdatedAt) && Number.isFinite(remoteUpdatedAt)
+                    && localUpdatedAt > remoteUpdatedAt)
+            }).map((row) => ({ ...row, syncStatus: 'synced' as const, lastSyncedAt: fetchedAt }))
+            if (cacheRows.length > 0) await db.stock_batches.bulkPut(cacheRows)
+        }
+    }))
 }
 
 export async function cacheRemoteStockBatches(rows: readonly StockBatch[]) {

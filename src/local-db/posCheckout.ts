@@ -27,6 +27,7 @@ import { applyOfflinePosStockEffects } from './offlinePosStock'
 import { hydrateInventoryTransactionsForReferences } from './inventoryTransactions'
 import { persistLoanAggregateRpcResult } from './loanTransactions'
 import { getLocalAccessibleServiceIdsInCurrentTransaction } from './serviceAccess'
+import { runCrudOperation, type CrudTraceHandle, type CrudStageLayer } from '@/dev/crud-debugger/trace'
 
 export interface PosCheckoutItem {
     id?: string
@@ -308,9 +309,19 @@ async function saveLocal(input: PosCheckoutInput, loanDependencies?: LoanBusines
 }
 
 /** Production checkout persistence, shared by /pos and isolated developer tests. */
-async function queuePosCheckout(input: PosCheckoutInput): Promise<{ sequenceId: number | undefined; loanId: string | null; pendingSync?: boolean }> {
+function measureCheckoutStage<T>(
+    trace: CrudTraceHandle | undefined,
+    labelKey: string,
+    layer: CrudStageLayer,
+    work: () => Promise<T> | T,
+    detailsKey?: string,
+): Promise<T> | T {
+    return trace ? trace.measure(labelKey, layer, work, detailsKey) : work()
+}
+
+async function queuePosCheckout(input: PosCheckoutInput, trace?: CrudTraceHandle): Promise<{ sequenceId: number | undefined; loanId: string | null; pendingSync?: boolean }> {
     const p = input.payload
-    const result = await runOfflineStockOperation(p.workspace_id, 'checkout', () => commitPosCheckout(input), {
+    const result = await runOfflineStockOperation(p.workspace_id, 'checkout', () => commitPosCheckoutInternal(input, trace), {
         id: p.id,
         rpc: input.atomicLoanPayload
             ? { name: 'complete_sale_with_loan', args: { payload: p, p_loan: input.atomicLoanPayload } }
@@ -319,10 +330,32 @@ async function queuePosCheckout(input: PosCheckoutInput): Promise<{ sequenceId: 
     return { ...result, pendingSync: true }
 }
 
-export async function commitPosCheckout(input: PosCheckoutInput): Promise<{ sequenceId: number | undefined; loanId: string | null; pendingSync?: boolean }> {
-    input = { ...input, payload: { ...input.payload, items: input.payload.items.map(item => ({ ...item, id: item.id ?? generateId() })) } }
+export function commitPosCheckout(
+    input: PosCheckoutInput,
+    trace?: CrudTraceHandle,
+): Promise<{ sequenceId: number | undefined; loanId: string | null; pendingSync?: boolean }> {
+    if (trace) {
+        trace.setEntityId(input.payload.id)
+        return commitPosCheckoutInternal(input, trace)
+    }
+    return runCrudOperation({
+        action: 'create',
+        entityKey: 'posSale',
+        entityId: input.payload.id,
+        workspaceId: input.payload.workspace_id,
+    }, (trace) => commitPosCheckoutInternal(input, trace))
+}
+
+async function commitPosCheckoutInternal(
+    input: PosCheckoutInput,
+    trace?: CrudTraceHandle,
+): Promise<{ sequenceId: number | undefined; loanId: string | null; pendingSync?: boolean }> {
+    input = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutPreparation', 'application', () => ({
+        ...input,
+        payload: { ...input.payload, items: input.payload.items.map(item => ({ ...item, id: item.id ?? generateId() })) },
+    }))
     if (!currentStockOperation(input.payload.workspace_id)) {
-        const recorded = await db.offline_mutations.get(input.payload.id)
+        const recorded = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutOperationLookup', 'data', () => db.offline_mutations.get(input.payload.id))
         if (recorded?.entityType === 'stock_operations') {
             const previous = (recorded.payload.rpc as { args?: { payload?: PosCheckoutPayload } } | undefined)?.args?.payload
             const terms = (p: PosCheckoutPayload) => JSON.stringify({ ...p, items: p.items.map(({ id: _id, ...item }) => item) })
@@ -331,14 +364,23 @@ export async function commitPosCheckout(input: PosCheckoutInput): Promise<{ sequ
                 || args?.p_account_id !== (input.account?.id ?? null) && !input.atomicLoanPayload
                 || JSON.stringify(args?.p_loan ?? null) !== JSON.stringify(input.atomicLoanPayload ?? null)
                 || !previous || terms(previous) !== terms(input.payload)) throw new Error(i18n.t('messages.checkoutFailed'))
-            const saved = await db.sales.get(input.payload.id)
-            if (saved) return { sequenceId: saved.sequenceId, loanId: (await db.loans.where('saleId').equals(saved.id).first())?.id ?? null, pendingSync: recorded.status !== 'synced' }
+            const saved = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutExistingSaleLookup', 'data', () => db.sales.get(input.payload.id))
+            if (saved) {
+                const loan = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutExistingLoanLookup', 'data', () => db.loans.where('saleId').equals(saved.id).first())
+                const pendingSync = recorded.status !== 'synced'
+                if (pendingSync) trace?.addPendingStage('crudDebugger.stages.posCheckoutSyncQueued', 'network', 'crudDebugger.details.queuedForSync')
+                return { sequenceId: saved.sequenceId, loanId: loan?.id ?? null, pendingSync }
+            }
         }
     }
-    if (await needsOfflineStockOperation(input.payload.workspace_id)) return queuePosCheckout(input)
+    if (await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutQueueCheck', 'data', () => needsOfflineStockOperation(input.payload.workspace_id))) {
+        const queued = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutOfflineQueue', 'persistence', () => queuePosCheckout(input, trace), 'crudDebugger.details.queuedForSync')
+        trace?.addPendingStage('crudDebugger.stages.posCheckoutSyncQueued', 'network', 'crudDebugger.details.queuedForSync')
+        return queued
+    }
     let committed = false
     try {
-        validate(input)
+        await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutValidation', 'application', () => validate(input))
         const { payload: p } = input
         if (usesLocalStockExecution(p.workspace_id)) {
             const minimumPriceValidationItems = input.minimumPriceValidationItems ?? p.items.map((item) => ({
@@ -347,18 +389,18 @@ export async function commitPosCheckout(input: PosCheckoutInput): Promise<{ sequ
                 unitFactor: item.unit_factor ?? 1,
                 currency: item.original_currency
             }))
-            await assertStaffMinimumSellingPrices({
+            await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutMinimumPriceValidation', 'application', () => assertStaffMinimumSellingPrices({
                 workspaceId: p.workspace_id,
                 actingUserRole: input.user.role,
                 items: minimumPriceValidationItems
-            })
+            }))
             const storageIds = [...new Set([
                 ...p.items.flatMap((item) => item.storage_id ? [item.storage_id] : []),
                 ...input.batchPlans.map((plan) => plan.storageId)
             ])]
-            await Promise.all(storageIds.map((storageId) =>
+            await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutStorageValidation', 'application', () => Promise.all(storageIds.map((storageId) =>
                 assertCurrentUserCanAccessStorage(p.workspace_id, storageId)
-            ))
+            )))
             let loanDependencies: LoanBusinessPartnerDependencies | undefined
             if (input.loanRegistration?.linkedPartyType === 'business_partner'
                 && input.loanRegistration.linkedPartyId) {
@@ -368,12 +410,12 @@ export async function commitPosCheckout(input: PosCheckoutInput): Promise<{ sequ
                     recalculateBusinessPartnerSummary: businessPartners.recalculateBusinessPartnerSummary
                 }
             }
-            const result = await saveLocal(input, loanDependencies)
+            const result = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutLocalCommit', 'persistence', () => saveLocal(input, loanDependencies))
             if (currentStockOperation(p.workspace_id)) return result
             // Automatic reorder transfers are follow-up work, outside the sale.
             const { evaluateReorderTransferRulesForProduct } = await awaitStockDependency(import('./reorderTransferRules'))
-            await Promise.allSettled([...new Set(p.items.filter(item => item.storage_id).map(item => item.product_id))]
-                .map(id => evaluateReorderTransferRulesForProduct(p.workspace_id, id)))
+            await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutReorderEvaluation', 'application', () => Promise.allSettled([...new Set(p.items.filter(item => item.storage_id).map(item => item.product_id))]
+                .map(id => evaluateReorderTransferRulesForProduct(p.workspace_id, id))))
             return result
         }
         if (!isOnline(p.workspace_id)) throw new Error(i18n.t('inventory.errors.onlineRequired'))
@@ -386,32 +428,41 @@ export async function commitPosCheckout(input: PosCheckoutInput): Promise<{ sequ
                     p_account_id: input.account?.id ?? null,
                     p_account_name_snapshot: input.account?.name ?? null
                 })
-        let response = await runSupabaseAction('pos.completeSale', call)
-        if (response.error && isRetriableWebRequestError(response.error)) {
-            response = await runSupabaseAction('pos.completeSale.verify', call)
-        }
-        if (response.error) throw response.error
+        const response = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutRemoteCommit', 'network', async () => {
+            let result = await runSupabaseAction('pos.completeSale', call)
+            if (result.error && isRetriableWebRequestError(result.error)) {
+                result = await runSupabaseAction('pos.completeSale.verify', call)
+            }
+            if (result.error) throw result.error
+            return result
+        }, 'crudDebugger.details.supabaseRoundTrip')
         // A transport success with an invalid result is also an uncertain commit.
         committed = true
-        const result = response.data as {
-            sequence_id?: number
-            loan_aggregate?: unknown
-            payment_transaction?: Record<string, unknown> | null
-        } | null
-        if (!result || !Number.isInteger(result.sequence_id) || Number(result.sequence_id) < 1
-            || (p.payment_method === 'loan' && !result.loan_aggregate)) throw new Error('Invalid checkout result')
+        const result = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutResponseValidation', 'response', () => {
+            const data = response.data as {
+                sequence_id?: number
+                loan_aggregate?: unknown
+                payment_transaction?: Record<string, unknown> | null
+            } | null
+            if (!data || !Number.isInteger(data.sequence_id) || Number(data.sequence_id) < 1
+                || (p.payment_method === 'loan' && !data.loan_aggregate)) throw new Error('Invalid checkout result')
+            return data
+        })
         if (p.payment_method !== 'loan' && p.total_amount > 0) {
-            const paymentRow = result.payment_transaction
-            if (!paymentRow
-                || paymentRow.id !== p.id || paymentRow.workspace_id !== p.workspace_id
-                || paymentRow.source_type !== 'pos_sale' || paymentRow.source_record_id !== p.id
-                || paymentRow.direction !== 'incoming' || Number(paymentRow.amount) !== p.total_amount
-                || paymentRow.currency !== p.settlement_currency || paymentRow.payment_method !== p.payment_method
-                || paymentRow.account_id !== (input.account?.id ?? null)) {
-                throw new Error('Invalid checkout payment result')
-            }
+            const paymentRow = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutPaymentValidation', 'response', () => {
+                const row = result.payment_transaction
+                if (!row
+                    || row.id !== p.id || row.workspace_id !== p.workspace_id
+                    || row.source_type !== 'pos_sale' || row.source_record_id !== p.id
+                    || row.direction !== 'incoming' || Number(row.amount) !== p.total_amount
+                    || row.currency !== p.settlement_currency || row.payment_method !== p.payment_method
+                    || row.account_id !== (input.account?.id ?? null)) {
+                    throw new Error('Invalid checkout payment result')
+                }
+                return row
+            })
             try {
-                await cacheConfirmedPaymentTransaction(paymentRow, p.workspace_id)
+                await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutPaymentCache', 'persistence', () => cacheConfirmedPaymentTransaction(paymentRow, p.workspace_id), 'crudDebugger.details.dexiePersistence')
             } catch (cacheError) {
                 // The atomic RPC is authoritative; a local cache failure must
                 // not turn a completed sale into a retryable checkout error.
@@ -425,14 +476,16 @@ export async function commitPosCheckout(input: PosCheckoutInput): Promise<{ sequ
                 .catch(error => console.warn('[POS] Stock batch reconciliation failed:', error))
         }
         // A completed projection is safe to reattach after an idempotent replay.
-        const existingInvoice = await db.invoices.get(p.id)
+        const existingInvoice = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutProjectionLookup', 'data', () => db.invoices.get(p.id))
         if (existingInvoice?.workspaceId === p.workspace_id) {
-            const loan = await db.loans.where('saleId').equals(p.id).first()
+            const loan = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutExistingLoanLookup', 'data', () => db.loans.where('saleId').equals(p.id).first())
             scheduleReconciliation()
             return { sequenceId: result.sequence_id, loanId: loan?.id ?? null }
         }
-        const aggregate = result.loan_aggregate ? await persistLoanAggregateRpcResult(result.loan_aggregate) : null
-        await db.transaction('rw', db.tables, async () => {
+        const aggregate = result.loan_aggregate
+            ? await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutLoanProjection', 'persistence', () => persistLoanAggregateRpcResult(result.loan_aggregate), 'crudDebugger.details.dexiePersistence')
+            : null
+        await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutLocalProjection', 'persistence', () => db.transaction('rw', db.tables, async () => {
             if (await db.invoices.get(p.id)) return
             for (const item of p.items) if (item.storage_id) await adjustInventoryQuantity({
                 workspaceId: p.workspace_id, productId: item.product_id, storageId: item.storage_id,
@@ -450,13 +503,17 @@ export async function commitPosCheckout(input: PosCheckoutInput): Promise<{ sequ
                 createdByName: input.user.name, createdAt: input.timestamp, updatedAt: input.timestamp,
                 syncStatus: 'synced', lastSyncedAt: input.timestamp, version: 1, isDeleted: false
             })
-        })
+        }), 'crudDebugger.details.dexiePersistence')
         // Remote hydration is follow-up work; the local invoice checkpoint is
         // written before checkout returns, preventing duplicate stock effects.
         scheduleReconciliation()
         return { sequenceId: result.sequence_id, loanId: aggregate?.loan.id ?? null }
     } catch (cause) {
-        if (!committed && !usesLocalStockExecution(input.payload.workspace_id) && isRetriableWebRequestError(cause)) return queuePosCheckout(input)
+        if (!committed && !usesLocalStockExecution(input.payload.workspace_id) && isRetriableWebRequestError(cause)) {
+            const queued = await measureCheckoutStage(trace, 'crudDebugger.stages.posCheckoutOfflineQueue', 'persistence', () => queuePosCheckout(input, trace), 'crudDebugger.details.queuedForSync')
+            trace?.addPendingStage('crudDebugger.stages.posCheckoutSyncQueued', 'network', 'crudDebugger.details.queuedForSync')
+            return queued
+        }
         throw new PosCheckoutError(committed, input.payload.id, cause)
     }
 }

@@ -42,6 +42,12 @@ export interface CrudTraceHandle {
     work: () => Promise<T> | T,
     detailsKey?: string
   ): Promise<T>
+  measureSync?<T>(
+    labelKey: string,
+    layer: CrudStageLayer,
+    work: () => T,
+    detailsKey?: string
+  ): T
   addPendingStage(labelKey: string, layer: CrudStageLayer, detailsKey?: string): void
   setEntityId(entityId: string): void
   setWorkspaceMode(mode: CrudWorkspaceMode): void
@@ -253,6 +259,40 @@ export async function runCrudOperation<T>(
       updateActiveTrace(id, (trace) => ({ ...trace, status: 'pending', stages: [...trace.stages, stage] }))
       try {
         const result = await work()
+        const durationMs = Math.max(0, monotonicNow() - stageStart)
+        updateActiveTrace(id, (trace) => ({
+          ...trace,
+          stages: trace.stages.map((item) => item.id === stageId
+            ? { ...item, status: 'success', endedAt: new Date().toISOString(), durationMs }
+            : item)
+        }))
+        return result
+      } catch (error) {
+        const durationMs = Math.max(0, monotonicNow() - stageStart)
+        const status = isCancellation(error) ? 'cancelled' : 'failure'
+        updateActiveTrace(id, (trace) => ({
+          ...trace,
+          stages: trace.stages.map((item) => item.id === stageId
+            ? { ...item, status, endedAt: new Date().toISOString(), durationMs, error: safeError(error) }
+            : item)
+        }))
+        throw error
+      }
+    },
+    measureSync<TStage>(labelKey: string, layer: CrudStageLayer, work: () => TStage, detailsKey?: string) {
+      const stageId = createId()
+      const stage: CrudTraceStage = {
+        id: stageId,
+        labelKey,
+        layer,
+        status: 'pending',
+        startedAt: new Date().toISOString(),
+        detailsKey
+      }
+      updateActiveTrace(id, (trace) => ({ ...trace, status: 'pending', stages: [...trace.stages, stage] }))
+      const stageStart = monotonicNow()
+      try {
+        const result = work()
         const durationMs = Math.max(0, monotonicNow() - stageStart)
         updateActiveTrace(id, (trace) => ({
           ...trace,
