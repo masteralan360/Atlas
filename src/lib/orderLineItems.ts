@@ -1,4 +1,4 @@
-import { roundQuantity } from '@/lib/quantity'
+import { roundQuantity } from './quantity.ts'
 
 type OrderLineQuantityLike = {
   quantity?: unknown

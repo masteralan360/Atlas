@@ -1,4 +1,4 @@
-import type { Loan, LoanCategory, LoanDirection } from '@/local-db/models'
+import type { Loan, LoanCategory, LoanDirection } from '../local-db/models.ts'
 
 type Translate = (key: string, options?: Record<string, unknown>) => string
 

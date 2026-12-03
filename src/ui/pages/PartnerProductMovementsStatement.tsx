@@ -34,6 +34,7 @@ import { PartnerProductMovementsTable } from '@/ui/components/crm/PartnerProduct
 import { PARTNER_PRODUCT_MOVEMENTS_FRESHNESS_TABLE_NAMES } from '@/lib/partnerProductMovementsLiveData'
 import type { CustomTemplateLayout } from '@/lib/printPreviewEditorStore'
 import { usePartnerProductMovements } from '@/hooks/usePartnerProductMovements'
+import { usePartnerProductMovementsPeriod } from '@/hooks/usePartnerProductMovementsPeriod'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import {
     useWorkspaceContacts
@@ -144,14 +145,35 @@ export function PartnerProductMovementsStatement() {
         }
     }, [selectedStatementTemplateId, statementTemplates])
 
-    const {
-        partner,
-        statementData,
-        isRefreshing,
-        refreshError,
-        liveRefreshProgress,
-        retryLiveRefresh
-    } = usePartnerProductMovements(workspaceId, selectedPartnerId, statementPeriod)
+    const useScopedRemoteStatement = Boolean(workspaceId && !isLocalMode && online)
+    const remoteStatement = usePartnerProductMovementsPeriod(
+        workspaceId,
+        selectedPartnerId,
+        statementPeriod,
+        {
+            enabled: useScopedRemoteStatement,
+            accumulateProducts: activeStatementTemplate.configuration.accumulateProducts
+        }
+    )
+    // An empty workspace scope keeps the disabled Dexie hooks from resolving
+    // the active workspace while the remote statement is in use.
+    const localWorkspaceId = useScopedRemoteStatement ? '' : workspaceId
+    const localStatement = usePartnerProductMovements(
+        localWorkspaceId,
+        useScopedRemoteStatement ? null : selectedPartnerId,
+        statementPeriod
+    )
+    const partner = useScopedRemoteStatement ? remoteStatement.partner : localStatement.partner
+    const isRefreshing = useScopedRemoteStatement ? remoteStatement.isLoading : localStatement.isRefreshing
+    const refreshError = useScopedRemoteStatement ? Boolean(remoteStatement.error) : localStatement.refreshError
+    const liveRefreshProgress = useScopedRemoteStatement ? null : localStatement.liveRefreshProgress
+    const retryLiveRefresh = useCallback(() => {
+        if (useScopedRemoteStatement) {
+            remoteStatement.retry()
+            return
+        }
+        localStatement.retryLiveRefresh()
+    }, [localStatement.retryLiveRefresh, remoteStatement.retry, useScopedRemoteStatement])
     const liveRefreshProgressPercent = liveRefreshProgress && liveRefreshProgress.totalSources > 0
         ? Math.min(100, Math.round((liveRefreshProgress.completedSources / liveRefreshProgress.totalSources) * 100))
         : 0
@@ -163,8 +185,12 @@ export function PartnerProductMovementsStatement() {
         })
         : ''
     const statement = useMemo(() => {
-        if (!statementData) return null
-        const builtStatement = buildPartnerProductMovements(statementData, activeStatementTemplate.configuration.accumulateProducts)
+        const builtStatement = useScopedRemoteStatement
+            ? remoteStatement.statement
+            : localStatement.statementData
+                ? buildPartnerProductMovements(localStatement.statementData, activeStatementTemplate.configuration.accumulateProducts)
+                : null
+        if (!builtStatement) return null
         if (activeStatementTemplate.configuration.showReturns) return builtStatement
         const entries = builtStatement.entries.filter(entry => entry.kind !== 'return')
         return {
@@ -172,7 +198,7 @@ export function PartnerProductMovementsStatement() {
             entries,
             hasCommission: entries.some(entry => entry.commissionPerProduct !== null)
         }
-    }, [statementData, activeStatementTemplate.configuration.accumulateProducts, activeStatementTemplate.configuration.showReturns])
+    }, [remoteStatement.statement, localStatement.statementData, useScopedRemoteStatement, activeStatementTemplate.configuration.accumulateProducts, activeStatementTemplate.configuration.showReturns])
     const statementColumns = getPartnerProductMovementsVisibleColumns(activeStatementTemplate.configuration, {
         showProductCommissionColumns: statement?.hasCommission === true
     })
@@ -454,7 +480,7 @@ export function PartnerProductMovementsStatement() {
                         <p className="mt-1 max-w-lg text-sm text-muted-foreground">
                             {t('businessPartners.productMovements.refreshingDescription')}
                         </p>
-                        <div className="mt-5 w-full max-w-lg space-y-2" aria-live="polite">
+                        {liveRefreshProgress && <div className="mt-5 w-full max-w-lg space-y-2" aria-live="polite">
                             <Progress
                                 value={liveRefreshProgressPercent}
                                 className="h-2.5 bg-primary/15"
@@ -464,7 +490,7 @@ export function PartnerProductMovementsStatement() {
                             <p className="text-xs font-medium text-muted-foreground">
                                 {liveRefreshProgressLabel}
                             </p>
-                        </div>
+                        </div>}
                     </CardContent>
                 </Card>
             ) : refreshError ? (

@@ -2,18 +2,18 @@ import type {
   AgentCommissionEntry, AgentProductCommissionEntry, InventoryTransaction, Loan, OrderReturn, OrderReturnItem,
   Product, PurchaseOrder, Sale, SaleItem, SaleProductExchange, SaleReturn, SaleReturnItem,
   SalesOrder, SalesOrderAgentAssignment
-} from '@/local-db/models'
+} from '../local-db/models.ts'
 import {
   getOrderLineFulfilledQuantity,
   getOrderLineFreeBonusInventoryQuantity,
   getOrderLineInventoryQuantity,
   getOrderLinePaidInventoryQuantity,
   getOrderLineUnitFactor
-} from '@/lib/orderLineItems'
-import { roundQuantity } from '@/lib/quantity'
-import { sumTrackedCommissionEntriesByCurrency, type PartnerAccountStatementPeriod } from '@/lib/partnerAccountStatement'
-import { getCommissionEntryMode } from '@/local-db/commissionMode'
-import { getLoanDetailsPath } from '@/lib/loanPresentation'
+} from './orderLineItems.ts'
+import { roundQuantity } from './quantity.ts'
+import { sumTrackedCommissionEntriesByCurrency, type PartnerAccountStatementPeriod } from './partnerAccountStatement.ts'
+import { getCommissionEntryMode } from '../local-db/commissionMode.ts'
+import { getLoanDetailsPath } from './loanPresentation.ts'
 
 export type ProductMovementDirection = 'sold' | 'purchased'
 export type ProductMovementReference = { label: string; path: string }
@@ -42,6 +42,7 @@ export type PartnerProductMovementsData = {
   assignments: SalesOrderAgentAssignment[]
   commissions: AgentProductCommissionEntry[]
   commissionEntries?: AgentCommissionEntry[]
+  hasTrackedCommissionHistory?: boolean
   orderReturns: OrderReturn[]
   orderReturnItems: OrderReturnItem[]
   loans: Loan[]
@@ -100,6 +101,12 @@ export function buildPartnerProductMovements(data: PartnerProductMovementsData, 
     snapshotsByLine.set(key, rows)
   }
   const snapshotsForLine = (orderId: string, itemId: string, returnId: string | null = null) => snapshotsByLine.get(JSON.stringify([orderId, itemId, returnId])) || []
+  const orderReturnItemsByReturnId = new Map<string, OrderReturnItem[]>()
+  for (const returned of unique(active(data.orderReturnItems))) {
+    const rows = orderReturnItemsByReturnId.get(returned.returnId) || []
+    rows.push(returned)
+    orderReturnItemsByReturnId.set(returned.returnId, rows)
+  }
   const orderDate = (order: SalesOrder | PurchaseOrder, type: string) => timestamp(order.actualDeliveryDate)
     || inventoryDates.get(JSON.stringify([order.id, type])) || null
   const add = (row: PartnerProductMovement) => { if (Number.isFinite(row.quantity) && Math.abs(row.quantity) >= 0.000001) raw.push(row) }
@@ -160,7 +167,8 @@ export function buildPartnerProductMovements(data: PartnerProductMovementsData, 
   for (const orderReturn of unique(active(data.orderReturns)).filter(row => row.status === 'posted')) {
     const order = orderById.get(orderReturn.orderId)
     if (!order) continue
-    for (const returned of unique(active(data.orderReturnItems)).filter(row => row.returnId === orderReturn.id && canAccessStorage(row.restoredStorageId))) {
+    for (const returned of orderReturnItemsByReturnId.get(orderReturn.id) || []) {
+      if (!canAccessStorage(returned.restoredStorageId)) continue
       const item = order.items.find(row => row.id === returned.orderItemId)
       if (!item || !getOrderLineFulfilledQuantity(item, order.status === 'completed')) continue
       const base: PartnerProductMovement = {
@@ -190,8 +198,10 @@ export function buildPartnerProductMovements(data: PartnerProductMovementsData, 
 
   // POS has no direct partner field. Established loan links identify its partner,
   // including installment-financed POS; two financing records still yield one sale.
-  const linkedSales = new Set(active(data.loans).filter(loan => loan.linkedPartyType === 'business_partner'
-    && loan.linkedPartyId === data.partnerId && loan.saleId).map(loan => loan.saleId!))
+  const linkedPartnerLoans = active(data.loans).filter(loan => loan.linkedPartyType === 'business_partner'
+    && loan.linkedPartyId === data.partnerId && loan.saleId)
+  const linkedSales = new Set(linkedPartnerLoans.map(loan => loan.saleId!))
+  const loanBySaleId = new Map(linkedPartnerLoans.map(loan => [loan.saleId!, loan]))
   const sales = unique(active(data.sales)).filter(sale => linkedSales.has(sale.id))
   const saleById = new Map(sales.map(sale => [sale.id, sale]))
   const visibleItemIds = new Map(sales.map(sale => {
@@ -208,7 +218,7 @@ export function buildPartnerProductMovements(data: PartnerProductMovementsData, 
     quantity: positive(item.quantity), direction: 'sold', kind: 'sale', note: null,
     currency: sale.settlementCurrency.toLowerCase(), commissionPerProduct: null, totalProductCommission: null,
     references: [{ label: sale.sequenceId ? `SALE-${sale.sequenceId}` : `SALE-${sale.id.slice(0, 8).toUpperCase()}`,
-      path: (() => { const loan = data.loans.find(row => row.saleId === sale.id && row.linkedPartyId === data.partnerId && !row.isDeleted); return loan ? getLoanDetailsPath(loan, loan.id) : '/sales' })() }]
+      path: (() => { const loan = loanBySaleId.get(sale.id); return loan ? getLoanDetailsPath(loan, loan.id) : '/sales' })() }]
   })
   for (const item of saleItems) add(posBase(saleById.get(item.saleId)!, item))
   const returns = unique(active(data.saleReturns)).filter(row => row.status === 'posted' && saleById.has(row.saleId))
@@ -251,7 +261,8 @@ export function buildPartnerProductMovements(data: PartnerProductMovementsData, 
     quantities.set(key, total)
     if (row.totalProductCommission !== null) amounts.set(row.currency, roundQuantity((amounts.get(row.currency) || 0) + row.totalProductCommission))
   }
-  const hasTrackedCommissionHistory = trackedCommissionEntries.length > 0
+  const hasTrackedCommissionHistory = data.hasTrackedCommissionHistory === true
+    || trackedCommissionEntries.length > 0
     || commissions.some(entry => getCommissionEntryMode(entry) === 'tracked')
   const trackedCommissionTotals = hasTrackedCommissionHistory
     ? sumTrackedCommissionEntriesByCurrency(trackedCommissionEntries, data.agentIds, data.period)
