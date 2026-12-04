@@ -987,6 +987,19 @@ export function useProduct(id: string | undefined) {
     const online = useNetworkStatus()
     const storageAccess = useStorageAccess(undefined)
     const serviceAccess = useServiceAccessIds(undefined)
+    const sourceProduct = useLiveQuery(
+        () => id ? db.products.get(id) : undefined,
+        [id],
+    )
+    const sourceWorkspaceId = sourceProduct?.workspaceId
+
+    useEffect(() => {
+        if (!id || !sourceWorkspaceId || !online || !shouldUseCloudBusinessData(sourceWorkspaceId)) return
+        void fetchProductCategoryAssignments(sourceWorkspaceId, [id]).catch((error) => {
+            console.error('[Products] Failed to hydrate product categories:', error)
+        })
+    }, [id, online, sourceWorkspaceId])
+
     const product = useLiveQuery(
         async () => {
             if (!id) return undefined
@@ -1002,15 +1015,11 @@ export function useProduct(id: string | undefined) {
                     .toArray(),
                 getProductStorageAssignments(row.workspaceId, [row.id])
             ])
-            let categoryAssignments = await getProductCategoryAssignments(row.workspaceId, [row.id])
-            if (online && shouldUseCloudBusinessData(row.workspaceId)) {
-                await fetchProductCategoryAssignments(row.workspaceId, [row.id])
-                categoryAssignments = await getProductCategoryAssignments(row.workspaceId, [row.id])
-            }
+            const categoryAssignments = await getProductCategoryAssignments(row.workspaceId, [row.id])
             const [categorizedRow] = attachProductCategoryIds([row], categoryAssignments)
             return filterProductsByStorageAccess([categorizedRow], inventoryRows, storageAccess, assignmentRows)[0]
         },
-        [id, online, serviceAccess.ids, storageAccess.signature]
+        [id, serviceAccess.ids, storageAccess.signature]
     )
     return product
 }

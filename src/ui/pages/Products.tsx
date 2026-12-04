@@ -372,6 +372,59 @@ function ProductFilterMultiSelect({
     )
 }
 
+function ProductCategoryCell({ label }: { label: string }) {
+    const labelRef = useRef<HTMLSpanElement>(null)
+    const [isTruncated, setIsTruncated] = useState(false)
+
+    useEffect(() => {
+        const element = labelRef.current
+        if (!element) return
+
+        const updateTruncation = () => {
+            setIsTruncated(element.scrollWidth > element.clientWidth)
+        }
+        updateTruncation()
+
+        if (typeof ResizeObserver === 'undefined') return
+        const observer = new ResizeObserver(updateTruncation)
+        observer.observe(element)
+        return () => observer.disconnect()
+    }, [isTruncated, label])
+
+    const categoryLabel = (
+        <span
+            ref={labelRef}
+            aria-label={isTruncated ? label : undefined}
+            tabIndex={isTruncated ? 0 : undefined}
+            className={cn(
+                'block w-full truncate whitespace-nowrap',
+                isTruncated && 'cursor-help underline decoration-dotted underline-offset-4',
+            )}
+        >
+            {label}
+        </span>
+    )
+
+    if (!isTruncated) return categoryLabel
+
+    return (
+        <TooltipProvider delayDuration={250}>
+            <Tooltip>
+                <TooltipTrigger asChild>
+                    {categoryLabel}
+                </TooltipTrigger>
+                <TooltipContent
+                    side="top"
+                    align="start"
+                    className="max-h-[70vh] max-w-sm overflow-y-auto break-words whitespace-normal text-start"
+                >
+                    {label}
+                </TooltipContent>
+            </Tooltip>
+        </TooltipProvider>
+    )
+}
+
 export function Products() {
     const { user, session } = useAuth()
     const hideCosts = useHideCosts()
@@ -3218,7 +3271,9 @@ export function Products() {
                                                                 </TableCell>
                                                                 <TableCell className="font-mono text-sm">{product.sku}</TableCell>
                                                                 <TableCell className="font-medium"><div className="flex flex-wrap items-center gap-2">{isContinuation && <span className="inline-flex max-w-full items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[9px] font-bold text-primary"><GitBranch className="h-3 w-3 shrink-0" />{t('products.variants.continuedFrom', { parent: continuationParentName ?? '' })}</span>}<span>{product.name}</span>{isService(product) && <span className="inline-flex rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wide text-violet-700 dark:text-violet-300">{t('services.badge')}</span>}{isPrimary && <span className="inline-flex rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wide text-primary">{t('products.variants.primary', { defaultValue: 'Primary' })}</span>}{isVariant && <span className="inline-flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground"><GitBranch className="h-3 w-3" />{t('products.variants.variant', { defaultValue: 'Variant' })}</span>}</div></TableCell>
-                                                                <TableCell>{getProductCategoryName(product)}</TableCell>
+                                                                <TableCell className="w-[12rem] max-w-[12rem] overflow-hidden">
+                                                                    <ProductCategoryCell label={getProductCategoryName(product)} />
+                                                                </TableCell>
                                                                 <TableCell>{isService(product) ? '—' : (renderStorage(product.id) ?? getStorageName(product.storageId))}</TableCell>
                                                                 {priceBooksEnabled && <TableCell>{renderPriceBooks(product.id)}</TableCell>}
                                                                 <TableCell className="text-right">
