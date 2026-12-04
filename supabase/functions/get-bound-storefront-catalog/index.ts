@@ -26,6 +26,7 @@ type CategoryRow = {
     id: string
     name: string
 }
+type ProductCategoryRow = { product_id: string; category_id: string }
 
 type ProductImageRow = {
     product_id: string
@@ -121,11 +122,26 @@ Deno.serve(async (req) => {
             }
         }
 
-        const categoryIds = Array.from(new Set(
-            visibleProducts.productRows
-                .map((product) => product.category_id)
-                .filter((value): value is string => Boolean(value))
-        ))
+        const visibleProductIdsForCategories = visibleProducts.productRows.map((product) => product.id)
+        const productCategoryRows = await loadRowsInBatches<ProductCategoryRow>(visibleProductIdsForCategories, async (batchIds) => {
+            const { data, error } = await adminClient
+                .from('product_categories')
+                .select('product_id, category_id')
+                .eq('workspace_id', context.workspace.id)
+                .eq('is_deleted', false)
+                .in('product_id', batchIds)
+            return { data: data as ProductCategoryRow[] | null, error }
+        })
+        const categoryIdsByProductId = new Map<string, string[]>()
+        for (const assignment of productCategoryRows) {
+            const ids = categoryIdsByProductId.get(assignment.product_id) ?? []
+            ids.push(assignment.category_id)
+            categoryIdsByProductId.set(assignment.product_id, ids)
+        }
+        for (const product of visibleProducts.productRows) {
+            categoryIdsByProductId.set(product.id, Array.from(new Set(categoryIdsByProductId.get(product.id) ?? [])))
+        }
+        const categoryIds = Array.from(new Set([...categoryIdsByProductId.values()].flat()))
         const categoryNameById = new Map<string, string>()
         if (categoryIds.length > 0) {
             const categories = await loadRowsInBatches<CategoryRow>(categoryIds, async (batchIds) => {
@@ -222,6 +238,10 @@ Deno.serve(async (req) => {
             products: visibleProducts.productRows.map((product, index) => {
                 const resolvedPrice = resolveModePrice(product, mode, visibleProducts.priceBookItemsByProductId)
                 const discount = getJumlaKhaleejStorefrontDiscount(product, discountByProductId)
+                const productCategoryIds = categoryIdsByProductId.get(product.id) ?? []
+                const productCategoryNames = productCategoryIds
+                    .map((categoryId) => categoryNameById.get(categoryId))
+                    .filter((name): name is string => Boolean(name))
                 return {
                     id: product.id,
                     parent_product_id: product.parent_product_id,
@@ -232,8 +252,12 @@ Deno.serve(async (req) => {
                     price: resolvedPrice.price,
                     currency: resolvedPrice.currency ?? context.workspace.default_currency ?? 'iqd',
                     unit: product.unit ?? 'pcs',
-                    category_id: product.category_id,
-                    category_name: product.category_id ? (categoryNameById.get(product.category_id) ?? null) : null,
+                    category_ids: productCategoryIds,
+                    category_names: productCategoryNames,
+                    // Keep older storefront builds working; these values are
+                    // projections from product_categories, not product fields.
+                    category_id: productCategoryIds[0] ?? null,
+                    category_name: productCategoryNames[0] ?? null,
                     image_url: directImageUrls[index]
                         ?? fallbackImageUrls[fallbackImageIndex++]
                         ?? resolvedLogoUrl,

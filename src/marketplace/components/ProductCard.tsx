@@ -81,7 +81,7 @@ export function ProductCard({
 
                 <div className="flex flex-1 flex-col border-t border-[#edf0f4] pt-4">
                     <p className="min-h-4 text-[11px] font-black uppercase tracking-[0.18em] text-[#4c5857]">
-                        {product.category_name || ''}
+                        {product.category_names.join(', ')}
                     </p>
                     <h3 className="mt-2 line-clamp-2 min-h-[3.25rem] text-lg font-semibold leading-snug text-[#151b28]">
                         {product.name}

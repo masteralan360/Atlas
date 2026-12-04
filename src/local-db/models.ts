@@ -62,7 +62,11 @@ export interface Product extends BaseEntity {
   parentProductId?: string | null
   name: string
   description: string
+  /** All product category memberships, loaded from product_categories. */
+  categoryIds?: string[]
+  /** @deprecated Read only during pre-v170 cache migration; assignments use product_categories. */
   categoryId?: string | null
+  /** @deprecated Legacy text snapshot; category assignments use product_categories. */
   category?: string | null
   storageId?: string | null
   /** Durable catalog boundary, independent from current stock positions. */
@@ -84,6 +88,12 @@ export interface Product extends BaseEntity {
   canBeReturned: boolean
   returnRules?: string
   createdBy?: string | null
+}
+
+/** One product-to-category membership. The relation table is authoritative. */
+export interface ProductCategoryAssignment extends BaseEntity {
+  productId: string
+  categoryId: string
 }
 
 /** Product membership in a storage remains after its inventory reaches zero. */
@@ -2756,6 +2766,7 @@ export interface SyncQueueItem {
     | 'stock_operations'
     | 'products'
     | 'product_storage_assignments'
+    | 'product_categories'
     | 'product_uoms'
     | 'product_barcodes'
     | 'price_books'
@@ -2997,6 +3008,7 @@ export interface OfflineMutation {
     | 'stock_operations'
     | 'products'
     | 'product_storage_assignments'
+    | 'product_categories'
     | 'product_uoms'
     | 'product_barcodes'
     | 'price_books'

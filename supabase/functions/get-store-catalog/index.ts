@@ -34,10 +34,10 @@ type ProductRow = {
     price: number
     currency: string | null
     unit: string | null
-    category_id: string | null
     image_url: string | null
     created_at: string | null
 }
+type ProductCategoryRow = { product_id: string; category_id: string }
 type CategoryRow = { id: string; name: string }
 type ContactRow = { type: string; value: string; label: string | null; is_primary: boolean | null }
 type InventoryRow = { product_id: string; storage_id: string; quantity: number | string | null; created_at: string | null }
@@ -53,6 +53,8 @@ type MappedProduct = {
     price: number
     currency: string
     unit: string
+    category_ids: string[]
+    category_names: string[]
     category_id: string | null
     category_name: string | null
     image_url: string | null
@@ -250,17 +252,34 @@ Deno.serve(async (req) => {
 
         const { data: products, error: productsError } = await adminClient
             .from('products')
-            .select('id, name, sku, description, price, currency, unit, category_id, image_url, created_at')
+            .select('id, name, sku, description, price, currency, unit, image_url, created_at')
             .eq('workspace_id', resolved.workspace.id)
             .eq('is_deleted', false)
             .in('id', visibleProductIds)
         if (productsError) return errorResponse(productsError.message, 500)
 
         const productRows = (products ?? []) as ProductRow[]
-        const categoryIds = Array.from(new Set(productRows.map((product) => product.category_id).filter((value): value is string => Boolean(value))))
+        const { data: assignmentRows, error: assignmentError } = productRows.length > 0
+            ? await adminClient.from('product_categories')
+                .select('product_id, category_id')
+                .eq('workspace_id', resolved.workspace.id)
+                .eq('is_deleted', false)
+                .in('product_id', productRows.map((product) => product.id))
+            : { data: [], error: null }
+        if (assignmentError) return errorResponse(assignmentError.message, 500)
+        const categoryIdsByProductId = new Map<string, string[]>()
+        for (const assignment of (assignmentRows ?? []) as ProductCategoryRow[]) {
+            const ids = categoryIdsByProductId.get(assignment.product_id) ?? []
+            ids.push(assignment.category_id)
+            categoryIdsByProductId.set(assignment.product_id, ids)
+        }
+        for (const product of productRows) {
+            categoryIdsByProductId.set(product.id, Array.from(new Set(categoryIdsByProductId.get(product.id) ?? [])))
+        }
+        const categoryIds = Array.from(new Set([...categoryIdsByProductId.values()].flat()))
         const [{ data: categories, error: categoryError }, priceOverride] = await Promise.all([
             categoryIds.length > 0
-                ? adminClient.from('categories').select('id, name').in('id', categoryIds).eq('is_deleted', false).order('name', { ascending: true })
+                ? adminClient.from('categories').select('id, name').eq('workspace_id', resolved.workspace.id).in('id', categoryIds).eq('is_deleted', false).order('name', { ascending: true })
                 : Promise.resolve({ data: [], error: null }),
             fetchStorefrontPriceOverride(adminClient, resolved.workspace.id, resolved.storefrontId, storefrontRules)
         ])
@@ -269,9 +288,10 @@ Deno.serve(async (req) => {
         const categoryNameById = new Map(((categories ?? []) as CategoryRow[]).map((category) => [category.id, category.name] as const))
         const categoryCoverUrlById = new Map<string, string>()
         for (const product of productRows) {
-            if (product.category_id && !categoryCoverUrlById.has(product.category_id)) {
+            for (const categoryId of categoryIdsByProductId.get(product.id) ?? []) {
+                if (categoryCoverUrlById.has(categoryId)) continue
                 const imageUrl = resolvePublicAssetUrl(product.image_url)
-                if (imageUrl) categoryCoverUrlById.set(product.category_id, imageUrl)
+                if (imageUrl) categoryCoverUrlById.set(categoryId, imageUrl)
             }
         }
         const discountBySourceAndProductId = new Map<string, ResolvedWorkspaceDiscountRow>()
@@ -293,6 +313,8 @@ Deno.serve(async (req) => {
             const sourceStorageId = inventorySources.sourceStorageIdByProductId.get(product.id)!
             const resolvedDiscount = discountBySourceAndProductId.get(`${sourceStorageId}:${product.id}`)
             const marketplaceAddedAt = inventorySources.marketplaceAddedAtByProductId.get(product.id) ?? product.created_at ?? null
+            const productCategoryIds = categoryIdsByProductId.get(product.id) ?? []
+            const productCategoryNames = productCategoryIds.map((categoryId) => categoryNameById.get(categoryId)).filter((name): name is string => Boolean(name))
             return {
                 id: product.id,
                 name: product.name,
@@ -301,8 +323,12 @@ Deno.serve(async (req) => {
                 price: basePrice,
                 currency: overrideItem?.currency ?? product.currency ?? resolved.workspace.default_currency ?? 'iqd',
                 unit: product.unit ?? 'pcs',
-                category_id: product.category_id,
-                category_name: product.category_id ? categoryNameById.get(product.category_id) ?? null : null,
+                category_ids: productCategoryIds,
+                category_names: productCategoryNames,
+                // Compatibility projection for clients that have not yet
+                // moved to the category arrays.
+                category_id: productCategoryIds[0] ?? null,
+                category_name: productCategoryNames[0] ?? null,
                 image_url: resolvePublicAssetUrl(product.image_url),
                 discount_price: resolvedDiscount ? computeDiscountPrice(basePrice, resolvedDiscount.discount_type, resolvedDiscount.discount_value) : null,
                 discount_type: resolvedDiscount?.discount_type ?? null,
@@ -315,8 +341,8 @@ Deno.serve(async (req) => {
             }
         })
         const matches = mappedProducts
-            .filter((product) => !categoryId || product.category_id === categoryId)
-            .filter((product) => !search || `${product.name} ${product.sku} ${product.description} ${product.category_name ?? ''}`.toLocaleLowerCase().includes(search))
+            .filter((product) => !categoryId || product.category_ids.includes(categoryId))
+            .filter((product) => !search || `${product.name} ${product.sku} ${product.description} ${product.category_names.join(' ')}`.toLocaleLowerCase().includes(search))
             .filter((product) => {
                 if (priceMax === null) return true
                 if (currency && product.currency.toLowerCase() !== currency) return false

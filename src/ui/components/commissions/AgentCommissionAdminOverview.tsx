@@ -4,7 +4,15 @@ import { useTranslation } from 'react-i18next'
 import { useDateRange } from '@/context/DateRangeContext'
 import { DateRangeFilters } from '@/ui/components/DateRangeFilters'
 
-import { useAgentCommissionEntries, usePaymentObligations, useSalesOrderAgentAssignments, useSalesOrders, type IQDDisplayPreference, type PaymentObligation } from '@/local-db'
+import {
+    useAgentCommissionEntries,
+    usePaymentObligations,
+    usePriceBooks,
+    useSalesOrderAgentAssignments,
+    useSalesOrders,
+    type IQDDisplayPreference,
+    type PaymentObligation
+} from '@/local-db'
 import {
     Badge,
     Button,
@@ -27,6 +35,77 @@ import { filterAgentCommissionPeriod } from './agentCommissionDateRange'
 import { sumTrackedCommissionEntriesByCurrency } from '@/lib/partnerAccountStatement'
 import { createPartnerAccountStatementPeriod } from '@/lib/partnerAccountStatementPeriod'
 
+type SalesOrderPricingLine = {
+    priceBookId?: string | null
+    price_book_id?: string | null
+    lineTotal?: number | null
+    convertedUnitPrice?: number | null
+    quantity?: number | null
+}
+
+type SalesOrderPricingSnapshot = {
+    items?: SalesOrderPricingLine[] | null
+    total?: number | null
+    createdAt?: string | null
+}
+
+type SavedPriceSource =
+    | { kind: 'native' }
+    | { kind: 'priceBook'; priceBookId: string }
+    | { kind: 'unknown' }
+
+// Matches the price_books table's introduction in 20260718150000_add_price_books.sql.
+const PRICE_BOOKS_AVAILABLE_AT = Date.parse('2026-07-18T15:00:00.000Z')
+
+function getSavedPriceSource(line: SalesOrderPricingLine): SavedPriceSource {
+    const record = line as SalesOrderPricingLine & Record<string, unknown>
+    const hasCamelCaseSnapshot = Object.prototype.hasOwnProperty.call(record, 'priceBookId')
+    const hasSnakeCaseSnapshot = Object.prototype.hasOwnProperty.call(record, 'price_book_id')
+    if (!hasCamelCaseSnapshot && !hasSnakeCaseSnapshot) return { kind: 'unknown' }
+
+    const value = hasCamelCaseSnapshot ? record.priceBookId : record.price_book_id
+    if (value === null || value === '') return { kind: 'native' }
+    return typeof value === 'string' ? { kind: 'priceBook', priceBookId: value } : { kind: 'unknown' }
+}
+
+function getOrderLineValue(line: SalesOrderPricingLine) {
+    const storedLineTotal = line.lineTotal == null ? Number.NaN : Number(line.lineTotal)
+    if (Number.isFinite(storedLineTotal)) return Math.max(0, storedLineTotal)
+
+    const calculatedLineTotal = Number(line.convertedUnitPrice) * Number(line.quantity)
+    return Number.isFinite(calculatedLineTotal) ? Math.max(0, calculatedLineTotal) : 0
+}
+
+/** Split an order's final total by the saved line-value proportions. */
+function splitOrderValueByPriceSource(order: SalesOrderPricingSnapshot, oldestPriceBookId: string | null) {
+    const lines = Array.isArray(order.items) ? order.items : []
+    const lineValues = lines.map((line) => {
+        let source = getSavedPriceSource(line)
+        const orderCreatedAt = order.createdAt ? Date.parse(order.createdAt) : Number.NaN
+        // Before Price Books existed, a line without a source snapshot could only use native pricing.
+        if (source.kind === 'unknown'
+            && Number.isFinite(orderCreatedAt)
+            && orderCreatedAt < PRICE_BOOKS_AVAILABLE_AT) {
+            source = { kind: 'native' }
+        }
+        return { amount: getOrderLineValue(line), source }
+    })
+    const merchandiseValue = lineValues.reduce((sum, line) => sum + line.amount, 0)
+    const orderTotal = Number(order.total ?? 0)
+    if (!Number.isFinite(orderTotal) || merchandiseValue <= 0) {
+        return { nativePriceSales: 0, oldestPriceBookSales: 0 }
+    }
+
+    return lineValues.reduce((totals, line) => {
+        const allocatedOrderValue = orderTotal * line.amount / merchandiseValue
+        if (line.source.kind === 'native') totals.nativePriceSales += allocatedOrderValue
+        if (line.source.kind === 'priceBook' && line.source.priceBookId === oldestPriceBookId) {
+            totals.oldestPriceBookSales += allocatedOrderValue
+        }
+        return totals
+    }, { nativePriceSales: 0, oldestPriceBookSales: 0 })
+}
+
 export function AgentCommissionAdminOverview({
     workspaceId,
     iqdPreference,
@@ -45,6 +124,13 @@ export function AgentCommissionAdminOverview({
     const allEntries = useAgentCommissionEntries(workspaceId)
     const allAssignments = useSalesOrderAgentAssignments(workspaceId)
     const allSalesOrders = useSalesOrders(workspaceId)
+    const priceBooks = usePriceBooks(workspaceId)
+    const oldestPriceBook = useMemo(
+        () => [...priceBooks].sort((left, right) => (
+            left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id)
+        ))[0] ?? null,
+        [priceBooks]
+    )
     const statementPeriod = useMemo(
         () => createPartnerAccountStatementPeriod(dateRange, customDates),
         [dateRange, customDates, dateFilterDayBoundary]
@@ -79,10 +165,19 @@ export function AgentCommissionAdminOverview({
                     return order ? [order] : []
                 })
                 .map((order) => [order.id, order] as const)).values())
-            const totalOrderValue = agentOrders.reduce<Record<string, number>>((totals, order) => {
-                totals[order.currency] = (totals[order.currency] || 0) + Number(order.total || 0)
+            const orderValues = agentOrders.reduce((totals, order) => {
+                const currency = order.currency
+                const orderTotal = Number(order.total || 0)
+                const sourceSplit = splitOrderValueByPriceSource(order, oldestPriceBook?.id ?? null)
+                totals.totalOrderValue[currency] = (totals.totalOrderValue[currency] || 0) + orderTotal
+                totals.nativePriceSales[currency] = (totals.nativePriceSales[currency] || 0) + sourceSplit.nativePriceSales
+                totals.oldestPriceBookSales[currency] = (totals.oldestPriceBookSales[currency] || 0) + sourceSplit.oldestPriceBookSales
                 return totals
-            }, {})
+            }, {
+                totalOrderValue: {} as Record<string, number>,
+                nativePriceSales: {} as Record<string, number>,
+                oldestPriceBookSales: {} as Record<string, number>
+            })
             return {
                 entry,
                 summary: summarizeCommissionEntries(entries.filter((ledgerEntry) => ledgerEntry.agentId === entry.agent.id)),
@@ -95,12 +190,12 @@ export function AgentCommissionAdminOverview({
                 cancelledOrders: agentOrders.filter((order) => order.status === 'cancelled').length,
                 returnedOrders: agentOrders.filter((order) => order.returnStatus === 'partial' || order.returnStatus === 'full').length,
                 zeroValueOrders: agentOrders.filter((order) => order.total <= 0).length,
-                totalOrderValue
+                ...orderValues
             }
         })
         .filter((row) => (!isScoped && row.entry.membership) || row.summary.entryCount > 0 || row.trackedSummary.entryCount > 0 || row.assignedOrders > 0)
         .sort((left, right) => right.assignedOrders - left.assignedOrders || left.entry.name.localeCompare(right.entry.name)),
-    [allEntries, assignedAssignments, directory.agents, entries, isScoped, salesOrderById, statementPeriod])
+    [allEntries, assignedAssignments, directory.agents, entries, isScoped, oldestPriceBook?.id, salesOrderById, statementPeriod])
     const settlementByAgentId = useMemo(() => {
         const result = new Map<string, PaymentObligation>()
         paymentObligations
@@ -130,6 +225,7 @@ export function AgentCommissionAdminOverview({
             <CardContent className="space-y-5">
                 <DateRangeFilters showYesterday className="[&>div>div]:flex-wrap" />
                 <p className="text-xs text-muted-foreground">{t('salesAgentCommissions.periodDescription')}</p>
+                <p className="text-xs text-muted-foreground">{t('salesAgentCommissions.priceSourceSalesDescription')}</p>
                 <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-7">
                     <OverviewMetric
                         label={t('salesAgentCommissions.assignedOrders')}
@@ -184,6 +280,12 @@ export function AgentCommissionAdminOverview({
                                     <TableHead className="text-end">{t('salesAgentCommissions.returned')}</TableHead>
                                     <TableHead className="text-end">{t('salesAgentCommissions.cancelledZero')}</TableHead>
                                     <TableHead className="text-end">{t('salesAgentCommissions.totalOrderValue')}</TableHead>
+                                    <TableHead className="text-end">{t('salesAgentCommissions.nativePriceSales')}</TableHead>
+                                    {oldestPriceBook ? (
+                                        <TableHead className="text-end">
+                                            {t('salesAgentCommissions.priceBookSales', { name: oldestPriceBook.name })}
+                                        </TableHead>
+                                    ) : null}
                                     <TableHead className="text-end">{t('salesAgentCommissions.payableCommission')}</TableHead>
                                     <TableHead className="text-end">{t('salesAgentCommissions.trackedTotal')}</TableHead>
                                     <TableHead className="text-end">{t('salesAgentCommissions.netPaid')}</TableHead>
@@ -194,7 +296,7 @@ export function AgentCommissionAdminOverview({
                                 </TableRow>
                             </TableHeader>
                             <TableBody>
-                                {rows.map(({ entry, summary: agentSummary, trackedSummary: agentTrackedSummary, assignedOrders, openOrders, returnedOrders, cancelledOrders, zeroValueOrders, totalOrderValue }) => {
+                                {rows.map(({ entry, summary: agentSummary, trackedSummary: agentTrackedSummary, assignedOrders, openOrders, returnedOrders, cancelledOrders, zeroValueOrders, totalOrderValue, nativePriceSales, oldestPriceBookSales }) => {
                                     const settlement = settlementByAgentId.get(entry.agent.id)
                                     return (
                                     <TableRow key={entry.agent.id}>
@@ -214,6 +316,10 @@ export function AgentCommissionAdminOverview({
                                         <TableCell className="text-end font-semibold text-orange-600">{returnedOrders}</TableCell>
                                         <TableCell className="text-end font-semibold text-rose-600">{cancelledOrders} / {zeroValueOrders}</TableCell>
                                         <TableCell className="text-end font-semibold"><CommissionCurrencyTotalsView totals={totalOrderValue} iqdPreference={iqdPreference} /></TableCell>
+                                        <TableCell className="text-end font-semibold"><CommissionCurrencyTotalsView totals={nativePriceSales} iqdPreference={iqdPreference} /></TableCell>
+                                        {oldestPriceBook ? (
+                                            <TableCell className="text-end font-semibold"><CommissionCurrencyTotalsView totals={oldestPriceBookSales} iqdPreference={iqdPreference} /></TableCell>
+                                        ) : null}
                                         <TableCell className="text-end font-semibold"><CommissionCurrencyTotalsView totals={agentSummary.earned} iqdPreference={iqdPreference} /></TableCell>
                                         <TableCell className="text-end font-semibold text-sky-700 dark:text-sky-300"><CommissionCurrencyTotalsView totals={agentTrackedSummary.earned} iqdPreference={iqdPreference} /></TableCell>
                                         <TableCell className="text-end font-semibold text-emerald-600"><CommissionCurrencyTotalsView totals={agentSummary.netPaid} iqdPreference={iqdPreference} /></TableCell>

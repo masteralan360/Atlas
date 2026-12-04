@@ -29,6 +29,8 @@ import { isTauri } from '@/lib/platform'
 import { normalizeBarcodeScannerText } from '@/lib/barcodeScanner'
 import { platformService } from '@/services/platformService'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { ProductCategoryMultiSelect } from '@/ui/components/products/ProductCategoryMultiSelect'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 import { cn, formatCurrency, formatNumericInput, sanitizeNumericInput } from '@/lib/utils'
 import { ProductUnitIcon } from '@/ui/components/ProductUnitIcon'
 import type { WorkspaceUnitOption } from '@/ui/components/unitRegistry'
@@ -73,7 +75,7 @@ type VariantDraft = {
     price: string
     costPrice: string
     quantity: string
-    categoryId: string
+    categoryIds: string[]
     currency: CurrencyCode
     unit: string
     note: string
@@ -119,7 +121,7 @@ function createVariantDraft(parent: Product, hideCosts: boolean): VariantDraft {
         price: String(parent.price),
         costPrice: hideCosts || parent.costPrice == null ? '' : String(parent.costPrice),
         quantity: '',
-        categoryId: parent.categoryId || '',
+        categoryIds: getProductCategoryIds(parent),
         currency: parent.currency,
         unit: parent.unit || 'pcs',
         note: '',
@@ -465,7 +467,10 @@ export function ProductVariantsSection({
             return
         }
 
-        const selectedCategory = categories.find((category) => category.id === draft.categoryId)
+        const selectedCategoryNames = draft.categoryIds
+            .map((categoryId) => categories.find((category) => category.id === categoryId)?.name)
+            .filter((name): name is string => Boolean(name))
+            .join(', ')
         const selectedStorage = storages.find((storage) => storage.id === defaultStorageId)
         const costPrice = hideCosts
             ? (useParentCost ? parent.costPrice : null)
@@ -479,8 +484,8 @@ export function ProductVariantsSection({
                 sku: draft.sku.trim(),
                 name: draft.name.trim(),
                 description: draft.note.trim(),
-                categoryId: draft.categoryId || null,
-                category: selectedCategory?.name || null,
+                categoryIds: draft.categoryIds,
+                category: selectedCategoryNames || null,
                 storageId: defaultStorageId,
                 storageName: selectedStorage?.name,
                 price: Number(draft.price) || 0,
@@ -726,7 +731,7 @@ export function ProductVariantsSection({
                                     <div className="space-y-2"><Label htmlFor="variant-cost">{t('products.form.cost', { defaultValue: 'Cost Price' })}</Label><div className="relative"><Input id="variant-cost" type="text" inputMode="decimal" value={formatNumericInput(draft.costPrice)} onChange={(event) => setDraft((current) => ({ ...current, costPrice: sanitizeNumericInput(event.target.value, { maxFractionDigits: 4 }) }))} placeholder="0.000" className="h-11 rounded-xl pr-16 font-bold" /><span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold uppercase tracking-wider text-muted-foreground/60">{getCurrencySymbol(draft.currency, iqdDisplayPreference)}</span></div></div>
                                 )}
                                 <div className="space-y-2"><Label htmlFor="variant-stock">{t('products.variants.stockQuantity', { defaultValue: 'Stock Quantity' })} *</Label><Input id="variant-stock" type="text" inputMode="decimal" value={formatNumericInput(draft.quantity)} onChange={(event) => setDraft((current) => ({ ...current, quantity: sanitizeNumericInput(event.target.value, { maxFractionDigits: 4 }) }))} placeholder="0" required className="h-11 rounded-xl" /></div>
-                                <div className="space-y-2"><Label>{t('products.table.category', { defaultValue: 'Category' })}</Label><Select value={draft.categoryId || '__none__'} onValueChange={(value) => setDraft((current) => ({ ...current, categoryId: value === '__none__' ? '' : value }))}><SelectTrigger className="h-11 rounded-xl"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="__none__">{t('categories.noCategory', { defaultValue: 'No Category' })}</SelectItem>{categories.map((category) => <SelectItem key={category.id} value={category.id}>{category.name}</SelectItem>)}</SelectContent></Select></div>
+                                <div className="space-y-2"><Label>{t('products.table.category', { defaultValue: 'Category' })}</Label><ProductCategoryMultiSelect categories={categories} value={draft.categoryIds} onChange={(categoryIds) => setDraft((current) => ({ ...current, categoryIds }))} /></div>
                                 <CurrencySelector label={t('products.form.currency', { defaultValue: 'Currency' })} value={draft.currency} onChange={(currency) => setDraft((current) => ({ ...current, currency }))} iqdDisplayPreference={iqdDisplayPreference} allowedCurrencies={allowedCurrencies} />
                                 <div className="space-y-2"><Label>{t('products.form.unit', { defaultValue: 'Unit' })}</Label><Select value={normalizedDraftUnit} onValueChange={(value) => setDraft((current) => ({ ...current, unit: value }))}><SelectTrigger className="h-11 rounded-xl"><SelectValue><span className="flex items-center gap-2"><ProductUnitIcon unit={normalizedDraftUnit} iconName={selectedDraftUnitOption?.icon} />{draftUnitLabel}</span></SelectValue></SelectTrigger><SelectContent>{unitOptions.map((unit) => <SelectItem key={unit.value} value={unit.value}><span className="flex items-center gap-2"><ProductUnitIcon unit={unit.value} iconName={unit.icon} />{t(`products.units.${unit.value}`, unit.value)}</span></SelectItem>)}{normalizedDraftUnit && !unitOptions.some((unit) => unit.value === normalizedDraftUnit) ? <SelectItem value={normalizedDraftUnit}><span className="flex items-center gap-2"><ProductUnitIcon unit={normalizedDraftUnit} />{draftUnitLabel}</span></SelectItem> : null}</SelectContent></Select></div>
                                 <div className="space-y-2 sm:col-span-2"><Label htmlFor="variant-note">{t('common.note', { defaultValue: 'Note' })}</Label><Textarea id="variant-note" value={draft.note} onChange={(event) => setDraft((current) => ({ ...current, note: event.target.value }))} placeholder={t('products.variants.notePlaceholder', { defaultValue: 'Optional note for this variant' })} className="min-h-24 rounded-xl" /></div>

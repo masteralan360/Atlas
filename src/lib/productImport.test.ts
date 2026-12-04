@@ -25,8 +25,8 @@ function validProductRow(
     return headers.map((field) => ({
         sku: '',
         name: 'بوري تأسيس',
-        category_id: 'category-a',
-        category: 'مواد البناء',
+        category_ids: 'category-a',
+        categories: 'مواد البناء',
         storage_id: 'storage-a',
         price: 0,
         cost_price: 0,
@@ -88,13 +88,13 @@ describe('product import parsing and validation', () => {
     it('reports duplicate headers and mismatched category pairs', () => {
         const parsed = parseProductImportMatrix([
             [...REQUIRED_PRODUCT_IMPORT_HEADERS, 'name'],
-            validProductRow({ category: 'مواد مختلفة' })
+            validProductRow({ categories: 'مواد مختلفة' })
         ])
         const previewRows = createProductImportPreviewRows(assignGeneratedProductImportSkus(parsed.rows, []), context)
 
         expect(parsed.fileErrors.map((error) => error.message)).toContain('Duplicate header: name.')
         expect(previewRows[0].isValid).toBe(false)
-        expect(previewRows[0].errors).toContainEqual(expect.objectContaining({ field: 'category' }))
+        expect(previewRows[0].errors).toContainEqual(expect.objectContaining({ field: 'categories' }))
     })
 
     it('revalidates an editable copy without changing the original parsed row', () => {

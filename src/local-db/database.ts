@@ -12,6 +12,7 @@ import { invalidatePartnerSummaries } from './partnerSummaryState'
 import type {
   Product,
   ProductStorageAssignment,
+  ProductCategoryAssignment,
   ProductUom,
   ProductBarcode,
   PriceBook,
@@ -507,6 +508,7 @@ export class AtlasDatabase extends Dexie {
   service_access_category_services!: EntityTable<ServiceAccessCategoryService, 'id'>
   product_barcodes!: EntityTable<ProductBarcode, 'id'>
   product_storage_assignments!: EntityTable<ProductStorageAssignment, 'id'>
+  product_categories!: EntityTable<ProductCategoryAssignment, 'id'>
   product_uoms!: EntityTable<ProductUom, 'id'>
   price_books!: EntityTable<PriceBook, 'id'>
   price_book_items!: EntityTable<PriceBookItem, 'id'>
@@ -4017,6 +4019,68 @@ export class AtlasDatabase extends Dexie {
         'id, workspaceId, productId, priceBookId, isActive, effectiveFrom, effectiveTo, updatedAt, isDeleted, syncStatus, [workspaceId+productId], [workspaceId+productId+priceBookId], [workspaceId+isActive]'
     })
 
+    this.version(169).stores({
+      product_categories:
+        'id, workspaceId, productId, categoryId, updatedAt, isDeleted, syncStatus, [workspaceId+productId], [workspaceId+categoryId], &[workspaceId+productId+categoryId]'
+    }).upgrade(async (tx) => {
+      const [products, categories] = await Promise.all([
+        tx.table('products').toArray() as Promise<Product[]>,
+        tx.table('categories').toArray() as Promise<Category[]>,
+      ])
+      const categoriesByWorkspaceAndName = new Map<string, Category[]>()
+      const activeCategoryIdsByWorkspace = new Map<string, Set<string>>()
+      for (const category of categories) {
+        if (category.isDeleted) continue
+        const categoryIds = activeCategoryIdsByWorkspace.get(category.workspaceId) ?? new Set<string>()
+        categoryIds.add(category.id)
+        activeCategoryIdsByWorkspace.set(category.workspaceId, categoryIds)
+        const key = `${category.workspaceId}\u001f${category.name.trim().toLocaleLowerCase()}`
+        const matches = categoriesByWorkspaceAndName.get(key) ?? []
+        matches.push(category)
+        categoriesByWorkspaceAndName.set(key, matches)
+      }
+      const assignments = new Map<string, ProductCategoryAssignment>()
+      for (const product of products) {
+        const matchedCategoryIds = new Set<string>()
+        const activeCategoryIds = activeCategoryIdsByWorkspace.get(product.workspaceId) ?? new Set<string>()
+        if (product.categoryId && activeCategoryIds.has(product.categoryId)) matchedCategoryIds.add(product.categoryId)
+        if (!matchedCategoryIds.size && product.category?.trim()) {
+          const key = `${product.workspaceId}\u001f${product.category.trim().toLocaleLowerCase()}`
+          const matches = categoriesByWorkspaceAndName.get(key) ?? []
+          if (matches.length) matchedCategoryIds.add(matches[0].id)
+        }
+        for (const categoryId of matchedCategoryIds) {
+          const id = `${product.id}:${categoryId}`
+          const timestamp = product.updatedAt || product.createdAt || new Date().toISOString()
+          assignments.set(id, {
+            id,
+            workspaceId: product.workspaceId,
+            productId: product.id,
+            categoryId,
+            createdAt: product.createdAt || timestamp,
+            updatedAt: timestamp,
+            version: 1,
+            isDeleted: false,
+            syncStatus: product.syncStatus ?? 'synced',
+            lastSyncedAt: product.lastSyncedAt ?? timestamp,
+          })
+        }
+      }
+      if (assignments.size) await tx.table('product_categories').bulkPut([...assignments.values()])
+    })
+
+    this.version(170).stores({
+      products:
+        'id, sku, skuKey, name, storageId, workspaceId, parentProductId, currency, syncStatus, updatedAt, isDeleted, canBeReturned, [workspaceId+name], [workspaceId+name+id], [workspaceId+sku], [workspaceId+sku+id], [workspaceId+skuKey], [workspaceId+parentProductId], [workspaceId+currency], [workspaceId+updatedAt], [workspaceId+storageId]'
+    }).upgrade(async (tx) => {
+      const products = await tx.table('products').toArray() as Product[]
+      if (!products.length) return
+      await tx.table('products').bulkPut(products.map((product) => {
+        const { categoryId: _legacyCategoryId, ...manyToManyProduct } = product
+        return manyToManyProduct as Product
+      }))
+    })
+
     this.registerIndexedDbDiagnostics()
     this.registerLocalModeSqliteAuthority()
     this.registerLocalModeSyncHooks()
@@ -4268,6 +4332,7 @@ export class AtlasDatabase extends Dexie {
     const syncAwareTables = [
       'products',
       'product_storage_assignments',
+      'product_categories',
       'product_barcodes',
       'price_books',
       'price_book_items',
@@ -4518,6 +4583,7 @@ export async function clearDatabase(): Promise<void> {
     [
       db.products,
       db.product_storage_assignments,
+      db.product_categories,
       db.product_barcodes,
       db.price_books,
       db.price_book_items,
@@ -4590,6 +4656,7 @@ export async function clearDatabase(): Promise<void> {
     async () => {
       await db.products.clear()
       await db.product_storage_assignments.clear()
+      await db.product_categories.clear()
       await db.product_barcodes.clear()
       await db.price_books.clear()
       await db.price_book_items.clear()

@@ -16,6 +16,7 @@ import {
     usePriceBookCatalogState,
     useInventory,
     useInventoryProductIdsInStorages,
+    useLocalReservedProductIds,
     useProducts,
     useProductCatalogPage,
     useProductStorageAssignments,
@@ -52,6 +53,7 @@ import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { useHideCosts, useWorkspacePermissions } from '@/permissions'
 import { hasValidProductCost } from '@/lib/productCost'
 import { isService } from '@/lib/catalogItem'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 import { fetchStockAvailability, stockPositionKey, type StockAvailability, type StockPosition } from '@/local-db/stockReservationData'
 import { findProductByOrderBarcode } from '@/lib/orderBarcodeScan'
 import { UiAccessGate, useUiAccess } from '@/context/UiAccessContext'
@@ -148,6 +150,7 @@ type PreparedProductImport = {
 }
 
 export type ProductSortOption = 'name_asc' | 'name_desc' | 'sku_asc' | 'sku_desc' | 'price_asc' | 'price_desc' | 'stock_asc' | 'stock_desc' | 'date_asc' | 'date_desc'
+export type ProductReservationFilter = 'all' | 'reserved' | 'unreserved'
 
 export interface ProductFilterState {
     category: string[]
@@ -159,6 +162,7 @@ export interface ProductFilterState {
     maxPrice: string
     minStock: string
     maxStock: string
+    reservationStatus: ProductReservationFilter
     sort: ProductSortOption
 }
 
@@ -172,6 +176,7 @@ export const DEFAULT_PRODUCT_FILTERS: ProductFilterState = {
     maxPrice: '',
     minStock: '',
     maxStock: '',
+    reservationStatus: 'all',
     sort: 'name_asc'
 }
 
@@ -303,6 +308,7 @@ function countActiveProductFilters(filters: ProductFilterState) {
         !!filters.maxPrice,
         !!filters.minStock,
         !!filters.maxStock,
+        filters.reservationStatus !== 'all',
         filters.sort !== 'name_asc'
     ].filter(Boolean).length
 }
@@ -556,6 +562,7 @@ export function Products() {
         maxPrice: filters.maxPrice,
         minStock: filters.minStock,
         maxStock: filters.maxStock,
+        reservationStatus: filters.reservationStatus,
         sort: filters.sort,
         page: pagination.currentPage,
         pageSize: pagination.pageSize,
@@ -587,6 +594,12 @@ export function Products() {
         })
     }, [productCatalogPage.error, t, toast])
     const useRemoteCatalogPage = remoteCatalogPageEnabled && !productCatalogPage.error
+    const locallyReservedProductIds = useLocalReservedProductIds(
+        workspaceId,
+        !useRemoteCatalogPage && storageAccess.isReady !== false,
+        storageAccess.isAdmin,
+        storageAccess.excludedStorageIds
+    )
     const previousStorageAccess = useRef<{ workspaceId: string; signature: string } | null>(
         storageAccess.isReady && workspaceId
             ? { workspaceId, signature: storageAccess.signature }
@@ -618,6 +631,7 @@ export function Products() {
         maxPrice: draftFilters.maxPrice,
         minStock: draftFilters.minStock,
         maxStock: draftFilters.maxStock,
+        reservationStatus: draftFilters.reservationStatus,
         sort: draftFilters.sort,
         page: 1,
         pageSize: 1,
@@ -810,6 +824,7 @@ export function Products() {
         maxPrice: catalogFilters.maxPrice,
         minStock: catalogFilters.minStock,
         maxStock: catalogFilters.maxStock,
+        reservationStatus: catalogFilters.reservationStatus,
         sort: catalogFilters.sort
     })
 
@@ -1028,6 +1043,13 @@ export function Products() {
         return category?.name || t('categories.noCategory')
     }, [categoryById, t])
 
+    const getProductCategoryName = useCallback((product: Product) => {
+        const names = getProductCategoryIds(product)
+            .map((categoryId) => getCategoryName(categoryId))
+            .filter((name) => name !== t('categories.noCategory'))
+        return names.length ? names.join(', ') : t('categories.noCategory')
+    }, [getCategoryName, t])
+
     const getStorageName = useCallback((id?: string | null) => {
         if (!id) return ''
         const storage = storageById.get(id)
@@ -1218,13 +1240,13 @@ export function Products() {
             && (
                 (product.name ?? '').toLowerCase().includes(searchTerm)
                 || (product.sku ?? '').toLowerCase().includes(searchTerm)
-                || getCategoryName(product.categoryId).toLowerCase().includes(searchTerm)
+                || getProductCategoryName(product).toLowerCase().includes(searchTerm)
                 || (productStorageMap.get(product.id) ?? []).some((entry) => entry.name.toLowerCase().includes(searchTerm))
                 || productBarcodeValuesByProductId.get(product.id)?.some((barcode) => barcode.toLowerCase().includes(searchTerm))
             )
         )
         if (draftFilters.category.length > 0) {
-            result = result.filter((product) => !!product.categoryId && draftFilters.category.includes(product.categoryId))
+            result = result.filter((product) => getProductCategoryIds(product).some((categoryId) => draftFilters.category.includes(categoryId)))
         }
         if (draftFilters.storage.length > 0) {
             result = result.filter((product) => (productStorageMap.get(product.id) ?? [])
@@ -1242,17 +1264,23 @@ export function Products() {
         if (maxPrice !== null) result = result.filter((product) => product.price <= maxPrice)
         if (minStock !== null) result = result.filter((product) => product.quantity >= minStock)
         if (maxStock !== null) result = result.filter((product) => product.quantity <= maxStock)
+        if (draftFilters.reservationStatus !== 'all') {
+            result = result.filter((product) => (
+                locallyReservedProductIds.has(product.id) === (draftFilters.reservationStatus === 'reserved')
+            ))
+        }
         return result
     }, [
         catalogType,
         deferredSearch,
         draftFilters,
         draftLocalStockProductIds,
-        getCategoryName,
+        getProductCategoryName,
         getStorageName,
         hasFeature,
         isFilterDialogOpen,
         isRemoteCatalogBrowse,
+        locallyReservedProductIds,
         productBarcodeValuesByProductId,
         productStorageMap,
         products
@@ -1287,14 +1315,14 @@ export function Products() {
             && (
                 (product.name ?? '').toLowerCase().includes(searchTerm) ||
                 (product.sku ?? '').toLowerCase().includes(searchTerm) ||
-                getCategoryName(product.categoryId).toLowerCase().includes(searchTerm) ||
+                getProductCategoryName(product).toLowerCase().includes(searchTerm) ||
                 (productStorageMap.get(product.id) ?? []).some((entry) => entry.name.toLowerCase().includes(searchTerm)) ||
                 productBarcodeValuesByProductId.get(product.id)?.some((barcode) => barcode.toLowerCase().includes(searchTerm))
             )
         )
 
         if (filters.category.length > 0) {
-            result = result.filter((product) => !!product.categoryId && filters.category.includes(product.categoryId))
+            result = result.filter((product) => getProductCategoryIds(product).some((categoryId) => filters.category.includes(categoryId)))
         }
         if (filters.storage.length > 0) {
             result = result.filter((product) => (productStorageMap.get(product.id) ?? [])
@@ -1328,6 +1356,13 @@ export function Products() {
         if (maxStock !== null) {
             result = result.filter((product) => product.quantity <= maxStock)
         }
+        const reservationFilterIsLocal = !useRemoteCatalogPage
+            && (!isRemoteCatalogBrowse || catalogActionProducts === null)
+        if (reservationFilterIsLocal && filters.reservationStatus !== 'all') {
+            result = result.filter((product) => (
+                locallyReservedProductIds.has(product.id) === (filters.reservationStatus === 'reserved')
+            ))
+        }
 
         result.sort((a, b) => {
             switch (filters.sort) {
@@ -1346,7 +1381,7 @@ export function Products() {
         })
 
         return result
-    }, [catalogProducts, productBarcodeValuesByProductId, productStorageMap, deferredSearch, getCategoryName, filters, catalogType, hasFeature, isProductsExportOpen, isRemoteCatalogBrowse, catalogActionProducts, localStockProductIds, useRemoteCatalogPage])
+    }, [catalogProducts, productBarcodeValuesByProductId, productStorageMap, deferredSearch, getProductCategoryName, filters, catalogType, hasFeature, isProductsExportOpen, isRemoteCatalogBrowse, catalogActionProducts, localStockProductIds, locallyReservedProductIds, useRemoteCatalogPage])
 
     const productById = useMemo(
         () => new Map([...products, ...catalogSupportProducts, ...catalogProducts].map((product) => [product.id, product] as const)),
@@ -1463,13 +1498,19 @@ export function Products() {
         for (const product of filteredProducts) {
             const familyId = product.parentProductId || product.id
             const primary = product.parentProductId ? productById.get(familyId) : product
-            const groupPrimary = primary ?? product
+            const primaryMatchesReservationFilter = filters.reservationStatus === 'all'
+                || useRemoteCatalogPage
+                || (primary && locallyReservedProductIds.has(primary.id) === (filters.reservationStatus === 'reserved'))
+            const groupPrimary = primaryMatchesReservationFilter ? (primary ?? product) : product
             if (groups.has(familyId)) continue
 
             const variants = (variantsByParentId.get(familyId) ?? [])
                 .filter((variant) => variant.id !== groupPrimary.id
                     && !variant.isDeleted
-                    && (hasFeature('services') || !isService(variant)))
+                    && (hasFeature('services') || !isService(variant))
+                    && (filters.reservationStatus === 'all'
+                        || useRemoteCatalogPage
+                        || locallyReservedProductIds.has(variant.id) === (filters.reservationStatus === 'reserved')))
                 .sort((left, right) => {
                     let comparison = 0
                     switch (filters.sort) {
@@ -1492,7 +1533,7 @@ export function Products() {
         }
 
         return Array.from(groups.values())
-    }, [filteredProducts, filters.sort, hasFeature, productById, variantsByParentId])
+    }, [filteredProducts, filters.reservationStatus, filters.sort, hasFeature, locallyReservedProductIds, productById, useRemoteCatalogPage, variantsByParentId])
 
     const totalCount = useRemoteCatalogPage ? productCatalogPage.totalCount : filteredProducts.length
     const productPages = useMemo(
@@ -2250,16 +2291,27 @@ export function Products() {
                 })
             } else {
                 const storage = storageById.get(row.values.storage_id)
-                const category = row.values.category_id ? categoryById.get(row.values.category_id) : undefined
+                const importedCategoryIds = [...new Set([
+                    ...row.values.category_ids.split(/[,;|]/).map((value) => value.trim()).filter(Boolean),
+                    ...row.values.categories.split(/[,;|]/).map((value) => value.trim()).flatMap((name) => {
+                        const category = categories.find((candidate) => candidate.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase())
+                        return category ? [category.id] : []
+                    }),
+                ])]
+                const missingCategoryId = importedCategoryIds.find((categoryId) => !categoryById.has(categoryId))
+                const importedCategoryNames = importedCategoryIds
+                    .map((categoryId) => categoryById.get(categoryId)?.name)
+                    .filter((name): name is string => Boolean(name))
+                    .join(', ')
                 if (!storage) {
                     failures.push({
                         excelRowNumber: row.excelRowNumber,
                         message: 'The selected storage no longer exists. Revalidate the row and try again.'
                     })
-                } else if (row.values.category_id && !category) {
+                } else if (missingCategoryId) {
                     failures.push({
                         excelRowNumber: row.excelRowNumber,
-                        message: 'The selected category no longer exists. Revalidate the row and try again.'
+                        message: 'One or more selected categories no longer exist. Revalidate the row and try again.'
                     })
                 } else {
                     try {
@@ -2267,8 +2319,8 @@ export function Products() {
                             sku: row.values.sku,
                             name: row.values.name,
                             description: '',
-                            categoryId: category?.id ?? null,
-                            category: category?.name ?? null,
+                            categoryIds: importedCategoryIds,
+                            category: importedCategoryNames || null,
                             storageId: storage.id,
                             storageName: storage.name,
                             price: Number(row.values.price),
@@ -2331,7 +2383,9 @@ export function Products() {
             .map((product) => ({
                 [t('products.table.sku', { defaultValue: 'SKU' })]: product.sku,
                 [t('products.table.name', { defaultValue: 'Name' })]: product.name,
-                [t('products.table.category', { defaultValue: 'Category' })]: getCategoryName(product.categoryId),
+                [t('products.table.category', { defaultValue: 'Category' })]: getProductCategoryName(product),
+                category_ids: getProductCategoryIds(product).join(','),
+                categories: getProductCategoryName(product) === t('categories.noCategory') ? '' : getProductCategoryName(product),
                 [t('storages.title', { defaultValue: 'Storage' })]: getProductStorageSummary(product),
                 [t('products.table.price', { defaultValue: 'Price' })]: product.price,
                 ...(!hideCosts ? { [t('products.form.cost', { defaultValue: 'Cost Price' })]: product.costPrice } : {}),
@@ -2739,7 +2793,7 @@ export function Products() {
                                                                                 <div className={cn('truncate text-base font-black leading-tight text-foreground', isLinkedVariant && 'text-sm')}>{product.name}</div>
                                                                                 {isService(product) && <span className="mt-1 inline-flex w-fit rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wide text-violet-700 dark:text-violet-300">{t('services.badge')}</span>}
                                                                                 <div className={cn('mt-0.5 text-[11px] font-bold uppercase tracking-wide text-primary/80', isLinkedVariant && 'text-[10px]')}>
-                                                                                    {getCategoryName(product.categoryId)}
+                                                                                    {getProductCategoryName(product)}
                                                                                 </div>
                                                                                 <div className={cn('mt-0.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground/60', isLinkedVariant && 'text-[9px]')}>
                                                                                     {renderStorage(product.id) ?? getStorageName(product.storageId)}
@@ -2916,7 +2970,7 @@ export function Products() {
                                                                     </div>
                                                                 )}
                                                                 <div className="flex items-start gap-2"><h3 className="line-clamp-2 text-sm font-bold leading-snug text-foreground transition-colors group-hover:text-primary">{product.name}</h3>{isService(product) && <span className="shrink-0 rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wide text-violet-700 dark:text-violet-300">{t('services.badge')}</span>}{isPrimaryProduct(product) && <span className="shrink-0 rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wide text-primary">{t('products.variants.primary', { defaultValue: 'Primary' })}</span>}</div>
-                                                                <div className="text-[11px] font-bold uppercase tracking-wide text-primary/70">{getCategoryName(product.categoryId)}</div>
+                                                                <div className="text-[11px] font-bold uppercase tracking-wide text-primary/70">{getProductCategoryName(product)}</div>
                                                                 <div className="text-[10px] font-medium text-muted-foreground/80">{isService(product) ? t('services.noInventory', { defaultValue: 'No inventory' }) : (renderStorage(product.id) ?? getStorageName(product.storageId))}</div>
                                                             </div>
 
@@ -3164,7 +3218,7 @@ export function Products() {
                                                                 </TableCell>
                                                                 <TableCell className="font-mono text-sm">{product.sku}</TableCell>
                                                                 <TableCell className="font-medium"><div className="flex flex-wrap items-center gap-2">{isContinuation && <span className="inline-flex max-w-full items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[9px] font-bold text-primary"><GitBranch className="h-3 w-3 shrink-0" />{t('products.variants.continuedFrom', { parent: continuationParentName ?? '' })}</span>}<span>{product.name}</span>{isService(product) && <span className="inline-flex rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wide text-violet-700 dark:text-violet-300">{t('services.badge')}</span>}{isPrimary && <span className="inline-flex rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wide text-primary">{t('products.variants.primary', { defaultValue: 'Primary' })}</span>}{isVariant && <span className="inline-flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground"><GitBranch className="h-3 w-3" />{t('products.variants.variant', { defaultValue: 'Variant' })}</span>}</div></TableCell>
-                                                                <TableCell>{getCategoryName(product.categoryId)}</TableCell>
+                                                                <TableCell>{getProductCategoryName(product)}</TableCell>
                                                                 <TableCell>{isService(product) ? '—' : (renderStorage(product.id) ?? getStorageName(product.storageId))}</TableCell>
                                                                 {priceBooksEnabled && <TableCell>{renderPriceBooks(product.id)}</TableCell>}
                                                                 <TableCell className="text-right">
@@ -3539,6 +3593,23 @@ export function Products() {
                                             multipleLabel={t('products.filters.selectedCount', { count: draftFilters.storage.length, defaultValue: '{{count}} selected' })}
                                             onChange={(storage) => setDraftFilters((current) => ({ ...current, storage }))}
                                         />
+                                    </div>
+
+                                    <div className="space-y-2">
+                                        <Label>{t('products.filters.reservations', { defaultValue: 'Reservations' })}</Label>
+                                        <Select
+                                            value={draftFilters.reservationStatus}
+                                            onValueChange={(reservationStatus: ProductReservationFilter) => setDraftFilters((current) => ({ ...current, reservationStatus }))}
+                                        >
+                                            <SelectTrigger>
+                                                <SelectValue />
+                                            </SelectTrigger>
+                                            <SelectContent>
+                                                <SelectItem value="all">{t('products.filters.allReservationStatuses', { defaultValue: 'All reservation statuses' })}</SelectItem>
+                                                <SelectItem value="reserved">{t('products.filters.onlyReserved', { defaultValue: 'Only with reservations' })}</SelectItem>
+                                                <SelectItem value="unreserved">{t('products.filters.noReservations', { defaultValue: 'Without reservations' })}</SelectItem>
+                                            </SelectContent>
+                                        </Select>
                                     </div>
 
                                     <div className="space-y-2">

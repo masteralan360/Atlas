@@ -32,7 +32,8 @@ type StorefrontEntry = {
     default_currency: string | null
     storefrontId: string | null
 }
-type ProductSummaryRow = { id: string; workspace_id: string; category_id: string | null }
+type ProductSummaryRow = { id: string; workspace_id: string }
+type ProductCategorySummaryRow = { product_id: string; category_id: string }
 type InventoryRow = { workspace_id: string; storage_id: string; product_id: string }
 type StorageAssignmentRow = { workspace_id: string; storage_id: string; product_id: string }
 type StoreCursor = { name: string; slug: string }
@@ -256,6 +257,7 @@ Deno.serve(async (req) => {
         }
 
         const productById = new Map<string, ProductSummaryRow>()
+        const categoryIdsByProductId = new Map<string, Set<string>>()
         const productIdBatchSize = 200
         for (const [workspaceId, candidateProductIds] of candidateProductIdsByWorkspace) {
             const productIds = Array.from(candidateProductIds)
@@ -263,7 +265,7 @@ Deno.serve(async (req) => {
                 const productIdBatch = productIds.slice(offset, offset + productIdBatchSize)
                 const { data: products, error: productError } = await adminClient
                     .from('products')
-                    .select('id, workspace_id, category_id')
+                    .select('id, workspace_id')
                     .eq('workspace_id', workspaceId)
                     .eq('is_deleted', false)
                     .in('id', productIdBatch)
@@ -271,6 +273,18 @@ Deno.serve(async (req) => {
 
                 for (const product of (products ?? []) as ProductSummaryRow[]) {
                     productById.set(product.id, product)
+                }
+                const { data: assignments, error: assignmentsError } = await adminClient
+                    .from('product_categories')
+                    .select('product_id, category_id')
+                    .eq('workspace_id', workspaceId)
+                    .eq('is_deleted', false)
+                    .in('product_id', productIdBatch)
+                if (assignmentsError) return errorResponse(assignmentsError.message, 500)
+                for (const assignment of (assignments ?? []) as ProductCategorySummaryRow[]) {
+                    const categoryIds = categoryIdsByProductId.get(assignment.product_id) ?? new Set<string>()
+                    categoryIds.add(assignment.category_id)
+                    categoryIdsByProductId.set(assignment.product_id, categoryIds)
                 }
             }
         }
@@ -307,7 +321,7 @@ Deno.serve(async (req) => {
                 ? Array.from(candidateProductIds).filter((productId) => visibleProductIds.has(productId))
                 : Array.from(candidateProductIds)
             const productCount = visibleIds.length
-            const categoryCount = new Set(visibleIds.map((productId) => productById.get(productId)?.category_id).filter(Boolean)).size
+            const categoryCount = new Set(visibleIds.flatMap((productId) => Array.from(categoryIdsByProductId.get(productId) ?? []))).size
             return {
                 name: entry.name,
                 slug: entry.slug,

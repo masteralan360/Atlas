@@ -19,7 +19,8 @@ import {
 
 import type { Category, Storage } from '@/local-db/models'
 import type { WorkspaceUnitOption } from '@/ui/components/unitRegistry'
-import { createDefaultProductFormInitializationRules, readProductFormInitializationRules, type EmptyOrStaticRule, type ProductFormInitializationRules } from '@/lib/productFormInitialization'
+import { createDefaultProductFormInitializationRules, readProductFormInitializationRules, type EmptyOrStaticRule, type ProductFormInitializationRules, type ProductCategoryInitializationRule } from '@/lib/productFormInitialization'
+import { ProductCategoryMultiSelect } from '@/ui/components/products/ProductCategoryMultiSelect'
 import {
     AppDialog,
     AppDialogBody,
@@ -129,7 +130,9 @@ export function ProductFormInitializationRulesDialog({
     const isSelectedUnitDynamic = dynamicUnitCodes.includes(selectedUnit)
     const categoryRule = draft.rules.category
     const storageDraftRule = draft.rules.storage
-    const unavailableCategoryId = categoryRule.type === 'static' ? categoryRule.value : ''
+    const selectedCategoryIds = categoryRule.type === 'static'
+        ? (Array.isArray(categoryRule.value) ? categoryRule.value : [categoryRule.value])
+        : []
     const unavailableStorageId = storageDraftRule.type === 'static' ? storageDraftRule.value : ''
     const storageSelection = activeStorages.length === 1
         ? activeStorages[0].id
@@ -170,10 +173,10 @@ export function ProductFormInitializationRulesDialog({
         const validUnit = unitValues.includes(draft.rules.unit.value)
             ? draft.rules.unit.value
             : unitValues.includes('pcs') ? 'pcs' : (unitValues[0] ?? 'pcs')
-        const categoryRule = draft.rules.category
         const storageDraftRule = draft.rules.storage
-        const validCategory = categoryRule.type !== 'static'
-            || categories.some((category) => !category.isDeleted && category.id === categoryRule.value)
+        const normalizedCategoryRule: ProductCategoryInitializationRule = selectedCategoryIds.length
+            ? { type: 'static', value: [...new Set(selectedCategoryIds)] }
+            : { type: 'empty' }
         const validStorage = storageDraftRule.type === 'static'
             && activeStorages.some((storage) => storage.id === storageDraftRule.value)
         const storageRule: ProductFormInitializationRules['rules']['storage'] = activeStorages.length === 1
@@ -190,7 +193,7 @@ export function ProductFormInitializationRulesDialog({
             rules: {
                 ...draft.rules,
                 unit: { type: 'static', value: validUnit },
-                category: validCategory ? draft.rules.category : { type: 'empty' },
+                category: normalizedCategoryRule,
                 storage: storageRule,
             },
         }
@@ -356,24 +359,15 @@ export function ProductFormInitializationRulesDialog({
                             <Tag className="h-4 w-4 text-primary/70" />
                             {t('products.form.category')}
                         </Label>
-                        <Select
-                            value={draft.rules.category.type === 'static' ? draft.rules.category.value : 'none'}
-                            onValueChange={(value) => setDraft((current) => ({
+                        <ProductCategoryMultiSelect
+                            categories={categories}
+                            value={selectedCategoryIds}
+                            onChange={(categoryIds) => setDraft((current) => ({
                                 ...current,
-                                rules: { ...current.rules, category: value === 'none' ? { type: 'empty' } : { type: 'static', value } },
+                                rules: { ...current.rules, category: categoryIds.length ? { type: 'static', value: categoryIds } : { type: 'empty' } },
                             }))}
-                        >
-                            <SelectTrigger className="h-10" aria-label={t('products.form.category')}><SelectValue /></SelectTrigger>
-                            <SelectContent>
-                                <SelectItem value="none">{t('categories.noCategory')}</SelectItem>
-                                {unavailableCategoryId
-                                    && !categories.some((category) => category.id === unavailableCategoryId && !category.isDeleted)
-                                    && <SelectItem value={unavailableCategoryId}>{t('products.initializationRules.unavailableValue', { value: unavailableCategoryId })}</SelectItem>}
-                                {categories.filter((category) => !category.isDeleted).map((category) => (
-                                    <SelectItem key={category.id} value={category.id}>{category.name}</SelectItem>
-                                ))}
-                            </SelectContent>
-                        </Select>
+                            disabled={!catalogsReady}
+                        />
                     </div>
 
                     <div className="space-y-3 rounded-xl border border-border/60 p-4">

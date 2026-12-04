@@ -25,6 +25,7 @@ import {
     usePriceBookCatalogState,
     useProducts,
     useProductDiscounts,
+    getProductCategoryIds,
     type ProductDiscountPriceScope
 } from '@/local-db'
 import { buildInventoryTotalsByProduct, computeDiscountPrice, doProductDiscountPriceScopesOverlap, getDiscountStatus, type DiscountLifecycleStatus } from '@/lib/discounts'
@@ -340,13 +341,12 @@ export function Discounts() {
     const productsByCategory = useMemo(() => {
         const map = new Map<string, Product[]>()
         for (const product of products) {
-            if (!product.categoryId) {
-                continue
+            const categoryIds = [...new Set(product.categoryIds ?? [])]
+            for (const categoryId of categoryIds) {
+                const existing = map.get(categoryId) ?? []
+                existing.push(product)
+                map.set(categoryId, existing)
             }
-
-            const existing = map.get(product.categoryId) ?? []
-            existing.push(product)
-            map.set(product.categoryId, existing)
         }
         return map
     }, [products])
@@ -384,7 +384,7 @@ export function Discounts() {
                 const haystack = [
                     row.product?.name,
                     row.product?.sku,
-                    row.product?.category,
+                    ...(row.product ? getProductCategoryIds(row.product).map((categoryId) => categoriesById.get(categoryId)?.name) : []),
                     row.discount.discountType
                 ]
                     .filter((value): value is string => !!value)
@@ -394,7 +394,7 @@ export function Discounts() {
                 return haystack.includes(query)
             })
             .sort((left: ProductDiscountRow, right: ProductDiscountRow) => right.discount.updatedAt.localeCompare(left.discount.updatedAt))
-    }, [inventoryTotals, productDiscounts, productsById, search])
+    }, [categoriesById, inventoryTotals, productDiscounts, productsById, search])
 
     const categoryRows = useMemo<CategoryDiscountRow[]>(() => {
         const query = search.trim().toLowerCase()

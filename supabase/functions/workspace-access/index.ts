@@ -132,6 +132,13 @@ type SourceCategoryRow = {
     description?: string | null
 }
 
+type SourceProductCategoryRow = {
+    product_id: string
+    category_id: string
+    created_at?: string | null
+    updated_at?: string | null
+}
+
 type SourceProductRow = {
     id: string
     workspace_id?: string | null
@@ -139,7 +146,6 @@ type SourceProductRow = {
     name: string
     description?: string | null
     category?: string | null
-    category_id?: string | null
     storage_id?: string | null
     price?: number | null
     cost_price?: number | null
@@ -1832,11 +1838,24 @@ async function handleTransferInventoryBetweenWorkspaces(
 
         if (missingSourceProducts.length > 0) {
             const missingSourceProductIds = missingSourceProducts.map((product) => product.id)
+            const { data: sourceProductCategoryRows, error: sourceProductCategoriesError } = await adminClient
+                .from('product_categories')
+                .select('product_id, category_id, created_at, updated_at')
+                .eq('workspace_id', sourceWorkspaceId)
+                .eq('is_deleted', false)
+                .in('product_id', missingSourceProductIds)
+
+            if (sourceProductCategoriesError) {
+                console.error('[workspace-access] transfer source product categories lookup failed', sourceProductCategoriesError)
+                await cleanupInsertedDestinationEntities()
+                return errorResponse(sourceProductCategoriesError.message, 500)
+            }
+            const sourceProductCategories = (sourceProductCategoryRows ?? []) as SourceProductCategoryRow[]
             const sourceCategoryIds = Array.from(
                 new Set(
-                    missingSourceProducts
-                        .map((product) => product.category_id?.trim())
-                        .filter((categoryId): categoryId is string => Boolean(categoryId))
+                    sourceProductCategories
+                        .map((assignment) => assignment.category_id.trim())
+                        .filter(Boolean)
                 )
             )
 
@@ -1856,7 +1875,6 @@ async function handleTransferInventoryBetweenWorkspaces(
                 sourceCategories = (categoryRows ?? []) as SourceCategoryRow[]
             }
 
-            const sourceCategoryById = new Map(sourceCategories.map((category) => [category.id, category] as const))
             const sourceCategoryNameSet = new Set(
                 sourceCategories
                     .map((category) => category.name.trim().toLowerCase())
@@ -1942,13 +1960,6 @@ async function handleTransferInventoryBetweenWorkspaces(
 
             const productsToInsert = missingSourceProducts.map<Record<string, unknown>>((product) => {
                 const insertedProductId = crypto.randomUUID()
-                const mappedCategoryId = product.category_id
-                    ? categoryIdMap.get(product.category_id) ?? null
-                    : null
-                const resolvedCategoryName = mappedCategoryId
-                    ? sourceCategoryById.get(product.category_id ?? '')?.name ?? product.category ?? null
-                    : product.category ?? null
-
                 productIdMap.set(product.id, insertedProductId)
                 insertedDestinationProductIds.add(insertedProductId)
 
@@ -1958,8 +1969,6 @@ async function handleTransferInventoryBetweenWorkspaces(
                     sku: product.sku,
                     name: product.name,
                     description: product.description ?? '',
-                    category: resolvedCategoryName,
-                    category_id: mappedCategoryId,
                     storage_id: destinationStorageId,
                     price: Number(product.price ?? 0),
                     cost_price: Number(product.cost_price ?? 0),
@@ -1982,8 +1991,6 @@ async function handleTransferInventoryBetweenWorkspaces(
                     sku: product.sku,
                     name: product.name,
                     description: product.description ?? '',
-                    category: resolvedCategoryName,
-                    category_id: mappedCategoryId,
                     storage_id: destinationStorageId,
                     price: Number(product.price ?? 0),
                     cost_price: Number(product.cost_price ?? 0),
@@ -2015,6 +2022,32 @@ async function handleTransferInventoryBetweenWorkspaces(
                 console.error('[workspace-access] transfer destination product insert failed', insertProductsError)
                 await cleanupInsertedDestinationEntities()
                 return errorResponse(insertProductsError.message, 500)
+            }
+
+            const productCategoryAssignmentsToInsert = sourceProductCategories.flatMap<Record<string, unknown>>((assignment) => {
+                const destinationProductId = productIdMap.get(assignment.product_id)
+                const destinationCategoryId = categoryIdMap.get(assignment.category_id)
+                if (!destinationProductId || !destinationCategoryId) return []
+                return [{
+                    id: `${destinationProductId}:${destinationCategoryId}`,
+                    workspace_id: destinationWorkspaceId,
+                    product_id: destinationProductId,
+                    category_id: destinationCategoryId,
+                    created_at: assignment.created_at ?? productInsertTimestamp,
+                    updated_at: productInsertTimestamp,
+                    version: 1,
+                    is_deleted: false
+                }]
+            })
+            if (productCategoryAssignmentsToInsert.length > 0) {
+                const { error: insertProductCategoriesError } = await adminClient
+                    .from('product_categories')
+                    .insert(productCategoryAssignmentsToInsert)
+                if (insertProductCategoriesError) {
+                    console.error('[workspace-access] transfer destination product categories insert failed', insertProductCategoriesError)
+                    await cleanupInsertedDestinationEntities()
+                    return errorResponse(insertProductCategoriesError.message, 500)
+                }
             }
 
             const productBarcodesToInsert = ((sourceProductBarcodeRows ?? []) as SourceProductBarcodeRow[])
@@ -2699,11 +2732,22 @@ async function handleCloneProductsToBranch(
         inventoryQuantityByProductId.set(inventoryRow.product_id, nextQuantity)
     }
 
+    const { data: sourceProductCategoryRows, error: sourceProductCategoriesError } = await adminClient
+        .from('product_categories')
+        .select('product_id, category_id, created_at, updated_at')
+        .eq('workspace_id', sourceWorkspaceId)
+        .eq('is_deleted', false)
+        .in('product_id', sourceProductIds)
+
+    if (sourceProductCategoriesError) {
+        return errorResponse(sourceProductCategoriesError.message, 500)
+    }
+    const sourceProductCategories = (sourceProductCategoryRows ?? []) as SourceProductCategoryRow[]
     const sourceCategoryIds = Array.from(
         new Set(
-            sourceProducts
-                .map((product) => product.category_id?.trim())
-                .filter((categoryId): categoryId is string => Boolean(categoryId))
+            sourceProductCategories
+                .map((assignment) => assignment.category_id.trim())
+                .filter(Boolean)
         )
     )
 
@@ -2739,7 +2783,6 @@ async function handleCloneProductsToBranch(
     }
 
     const now = new Date().toISOString()
-    const sourceCategoryById = new Map(sourceCategories.map((category) => [category.id, category]))
     const targetCategoryByName = new Map(targetCategories.map((category) => [category.name.trim().toLowerCase(), category]))
     const categoryIdMap = new Map<string, string>()
 
@@ -2784,12 +2827,6 @@ async function handleCloneProductsToBranch(
         const clonedProductId = crypto.randomUUID()
         productIdMap.set(product.id, clonedProductId)
 
-        const mappedCategoryId = product.category_id
-            ? categoryIdMap.get(product.category_id) ?? null
-            : null
-        const resolvedCategoryName = mappedCategoryId
-            ? targetCategoryByName.get((sourceCategoryById.get(product.category_id ?? '')?.name ?? '').trim().toLowerCase())?.name
-            : null
         const clonedQuantity = inventoryQuantityByProductId.has(product.id)
             ? inventoryQuantityByProductId.get(product.id) ?? 0
             : Number(product.quantity ?? 0)
@@ -2802,8 +2839,6 @@ async function handleCloneProductsToBranch(
             sku: product.sku,
             name: product.name,
             description: product.description ?? '',
-            category: resolvedCategoryName ?? product.category ?? null,
-            category_id: mappedCategoryId,
             storage_id: targetStorageId,
             price: Number(product.price ?? 0),
             cost_price: Number(product.cost_price ?? 0),
@@ -2833,6 +2868,30 @@ async function handleCloneProductsToBranch(
 
     if (insertProductsError) {
         return errorResponse(insertProductsError.message, 500)
+    }
+
+    const productCategoryAssignmentsToInsert = sourceProductCategories.flatMap<Record<string, unknown>>((assignment) => {
+        const clonedProductId = productIdMap.get(assignment.product_id)
+        const clonedCategoryId = categoryIdMap.get(assignment.category_id)
+        if (!clonedProductId || !clonedCategoryId) return []
+        return [{
+            id: `${clonedProductId}:${clonedCategoryId}`,
+            workspace_id: targetWorkspaceId,
+            product_id: clonedProductId,
+            category_id: clonedCategoryId,
+            created_at: assignment.created_at ?? now,
+            updated_at: now,
+            version: 1,
+            is_deleted: false
+        }]
+    })
+    if (productCategoryAssignmentsToInsert.length > 0) {
+        const { error: insertProductCategoriesError } = await adminClient
+            .from('product_categories')
+            .insert(productCategoryAssignmentsToInsert)
+        if (insertProductCategoriesError) {
+            return errorResponse(insertProductCategoriesError.message, 500)
+        }
     }
 
     const sourceProductBarcodes = (productBarcodeRows ?? []) as SourceProductBarcodeRow[]

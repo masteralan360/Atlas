@@ -9,8 +9,9 @@ import { useAuth } from '@/auth'
 import { supabase } from '@/auth/supabase'
 import { addToOfflineMutations, adjustInventoryQuantity, assertStaffMinimumSellingPrices, calculateStockBatchUnitCost, commitStockBatchAllocations, generateLocalSaleSequenceId, getPrimaryStorageFromList, getStockBatchSalePlans, getStockBatchSalePlansForWorkspace, useActiveDiscountMap, useBatchAwareInventoryProducts, useCategories, useProductSelectionAccess, useProductUoms, useProducts, useStorages, useUnits } from '@/local-db'
 import { isService, SERVICES_VIRTUAL_STORAGE_ID } from '@/lib/catalogItem'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 import { db } from '@/local-db/database'
-import type { CurrencyCode, PaymentAccount, UnitRef } from '@/local-db/models'
+import type { CurrencyCode, PaymentAccount, Product, UnitRef } from '@/local-db/models'
 import { appendPaymentTransaction, cacheConfirmedPaymentTransaction } from '@/local-db/payments'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { formatCompactDateTime, formatCurrency, generateId, cn, stylizeText } from '@/lib/utils'
@@ -1025,7 +1026,7 @@ export function InstantPOS() {
     })
     const categories = useCategories(user?.workspaceId)
 
-    const getDefaultSellingUom = useCallback((product: (typeof catalogProducts)[number]) => {
+    const getDefaultSellingUom = useCallback((product: Product) => {
         const available = getActiveProductUoms(product, productUoms, uomDescriptors)
         return available.find((row) => row.isDefaultSelling) ?? available.find((row) => row.isBase) ?? available[0]
     }, [productUoms, uomDescriptors])
@@ -1331,8 +1332,8 @@ export function InstantPOS() {
                 if (productCurrency && productCurrency !== normalizedSettlement) return false
             }
             if (selectedCategory === 'all') return true
-            if (selectedCategory === 'none') return !product.categoryId
-            return product.categoryId === selectedCategory
+            if (selectedCategory === 'none') return getProductCategoryIds(product).length === 0
+            return getProductCategoryIds(product).includes(selectedCategory)
         })
     }, [search, selectableProducts, selectedCategory, selectedStorageId, settlementCurrency])
     const catalogGridColumns = viewportWidth >= 1024

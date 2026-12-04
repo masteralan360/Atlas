@@ -64,6 +64,7 @@ export const LOCAL_MODE_SQLITE_TABLES = [
   'postal_cache',
   "products",
   "product_storage_assignments",
+  "product_categories",
   "product_uoms",
   "product_barcodes",
   "price_books",

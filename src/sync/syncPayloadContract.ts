@@ -17,6 +17,10 @@ const COMMON_NON_REMOTE_FIELDS = new Set([
 const NON_REMOTE_FIELDS_BY_ENTITY: Readonly<Record<string, ReadonlySet<string>>> = {
   products: new Set([
     "sku_key",
+    // Category assignments are synchronized through product_categories.
+    "category_ids",
+    "category_id",
+    "category",
     // Product quantity is a local snapshot derived from inventory rows.
     "quantity",
     "storage_id",

@@ -3,8 +3,6 @@ import { normalizeUnitCode } from '@/local-db/models'
 
 export const REQUIRED_PRODUCT_IMPORT_HEADERS = [
     'name',
-    'category_id',
-    'category',
     'storage_id',
     'price',
     'cost_price',
@@ -17,6 +15,8 @@ export const REQUIRED_PRODUCT_IMPORT_HEADERS = [
 /** sku/SKU is optional in the workbook; blank values receive a generated numeric SKU. */
 export const PRODUCT_IMPORT_FIELDS = [
     'sku',
+    'category_ids',
+    'categories',
     ...REQUIRED_PRODUCT_IMPORT_HEADERS
 ] as const
 
@@ -107,9 +107,9 @@ function getProductImportFieldForHeader(header: string): ProductImportField | nu
 function createEmptyValues(): ProductImportValues {
     return {
         sku: '',
+        category_ids: '',
+        categories: '',
         name: '',
-        category_id: '',
-        category: '',
         storage_id: '',
         price: '',
         cost_price: '',
@@ -393,17 +393,16 @@ export function revalidateProductImportRow(
         addError(errors, 'storage_id', 'storage_id does not match an existing storage location.')
     }
 
-    const hasCategoryId = values.category_id !== ''
-    const hasCategoryName = values.category !== ''
-    if (hasCategoryId !== hasCategoryName) {
-        const missingField: ProductImportField = hasCategoryId ? 'category' : 'category_id'
-        addError(errors, missingField, 'category_id and category must be provided together when either one is used.')
-    } else if (hasCategoryId && hasCategoryName) {
-        const matchingCategory = context.categories.find((category) => category.id === values.category_id)
-        if (!matchingCategory) {
-            addError(errors, 'category_id', 'category_id does not match an existing category.')
-        } else if (matchingCategory.name.trim() !== values.category) {
-            addError(errors, 'category', `category does not match category_id ${values.category_id}. Expected "${matchingCategory.name}".`)
+    const multiCategoryIds = values.category_ids.split(/[,;|]/).map((value) => value.trim()).filter(Boolean)
+    const multiCategoryNames = values.categories.split(/[,;|]/).map((value) => value.trim()).filter(Boolean)
+    for (const categoryId of multiCategoryIds) {
+        if (!context.categories.some((category) => category.id === categoryId)) {
+            addError(errors, 'category_ids', `Category ID "${categoryId}" does not match an existing category.`)
+        }
+    }
+    for (const categoryName of multiCategoryNames) {
+        if (!context.categories.some((category) => category.name.trim().toLocaleLowerCase() === categoryName.toLocaleLowerCase())) {
+            addError(errors, 'categories', `Category "${categoryName}" does not match an existing category.`)
         }
     }
 

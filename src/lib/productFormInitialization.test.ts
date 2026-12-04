@@ -27,7 +27,7 @@ function baseValues(): ProductFormInitializationValues {
         name: '',
         sku: '',
         description: '',
-        categoryId: undefined,
+        categoryIds: [],
         price: '',
         costPrice: '',
         quantity: '',
@@ -81,7 +81,7 @@ describe('product form initialization rules', () => {
         expect(applied).toMatchObject({
             name: 'Tea',
             sku: '',
-            categoryId: 'category-a',
+            categoryIds: ['category-a'],
             unit: 'box',
             storageId: 'main',
             description: 'Loose leaf',
@@ -97,7 +97,7 @@ describe('product form initialization rules', () => {
             categories: [],
             storages: [storage('main', true), storage('other')],
         })
-        expect(fallback.categoryId).toBeUndefined()
+        expect(fallback.categoryIds).toEqual([])
         expect(fallback.unit).toBe('pcs')
         expect(fallback.storageId).toBe('main')
     })

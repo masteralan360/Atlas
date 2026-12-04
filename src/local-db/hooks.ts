@@ -19,6 +19,7 @@ import { canReconcileCloudWorkspaceData } from './cloudReconciliation'
 import { createInventoryTransferBatch, type InventoryTransferProgressStage } from './inventoryTransferBatches'
 import { addToOfflineMutations } from './offlineMutations'
 import { ensureProductStorageAssignment, getProductStorageAssignments } from './productStorageAssignments'
+import { assertProductCategoryIdsAvailable, attachProductCategoryIds, fetchProductCategoryAssignments, getProductCategoryAssignments, getProductCategoryIds, replaceProductCategoryAssignments } from './productCategories'
 import { isSyncIntegrityError } from '@/sync/syncErrors'
 import { refreshStockBatchesFromSupabase } from './stockBatches'
 import { isValidNewInventoryQuantity } from './inventoryDeficit'
@@ -182,13 +183,14 @@ function shouldUseCloudBusinessData(workspaceId?: string | null): boolean {
 }
 
 function toSupabaseProductPayload(product: Partial<Product>) {
-    const hasCategory = Object.prototype.hasOwnProperty.call(product, 'category')
-    const hasCategoryId = Object.prototype.hasOwnProperty.call(product, 'categoryId')
     const payload: Record<string, unknown> = {
         ...product,
         syncStatus: undefined,
         lastSyncedAt: undefined,
         skuKey: undefined,
+        categoryIds: undefined,
+        categoryId: undefined,
+        category: undefined,
         // Stock is derived by the database from inventory rows.  Do not let a
         // product edit or a stale local snapshot overwrite it.
         quantity: undefined,
@@ -207,10 +209,6 @@ function toSupabaseProductPayload(product: Partial<Product>) {
         payload.minStockLevel = null
         payload.storageId = null
         payload.parentProductId = null
-    }
-
-    if (hasCategoryId && product.categoryId == null && (!hasCategory || product.category === undefined)) {
-        payload.category = null
     }
 
     return toSnakeCase(payload)
@@ -463,82 +461,97 @@ async function deleteCategoryInternal(id: string, trace?: CrudTraceHandle): Prom
     const existing = await db.categories.get(id)
     if (!existing) return
     trace?.setWorkspaceMode(getWorkspaceDataMode(existing.workspaceId))
-
-    const attachedProductsById = await db.products.where('categoryId').equals(id).toArray()
-    const legacyAttachedProducts = existing.name
-        ? await db.products
-            .where('workspaceId')
-            .equals(existing.workspaceId)
-            .and((product) => !product.isDeleted && !product.categoryId && product.category?.trim() === existing.name.trim())
-            .toArray()
-        : []
-    const attachedProducts = Array.from(
-        new Map([...attachedProductsById, ...legacyAttachedProducts].map((product) => [product.id, product])).values()
-    )
-    const shouldSyncOnline = shouldUseCloudBusinessData(existing.workspaceId) && isOnline()
-    const updatedProducts = attachedProducts.map((product) => ({
-        ...product,
-        categoryId: null,
-        category: null,
+    const shouldSyncOnline = shouldUseCloudBusinessData(existing.workspaceId) && isOnline(existing.workspaceId)
+    let categoryAssignments = await db.product_categories
+        .where('[workspaceId+categoryId]')
+        .equals([existing.workspaceId, id])
+        .and((assignment) => !assignment.isDeleted)
+        .toArray()
+    const productIds = [...new Set(categoryAssignments.map((assignment) => assignment.productId))]
+    const [relatedAssignments, productsById] = await Promise.all([
+        productIds.length
+            ? db.product_categories
+                .where('[workspaceId+productId]')
+                .anyOf(productIds.map((productId) => [existing.workspaceId, productId]))
+                .toArray()
+            : Promise.resolve([]),
+        db.products.bulkGet(productIds),
+    ])
+    const productsToUpdate = productsById.filter((product): product is Product => !!product && product.workspaceId === existing.workspaceId)
+    const assignmentsByProductId = new Map<string, typeof relatedAssignments>()
+    for (const assignment of relatedAssignments) {
+        const rows = assignmentsByProductId.get(assignment.productId) ?? []
+        rows.push(assignment)
+        assignmentsByProductId.set(assignment.productId, rows)
+    }
+    const categoryNameById = new Map((await db.categories.where('workspaceId').equals(existing.workspaceId).toArray())
+        .filter((category) => !category.isDeleted && category.id !== id)
+        .map((category) => [category.id, category.name]))
+    const updatedProducts = productsToUpdate.map((product) => {
+        const activeIds = (assignmentsByProductId.get(product.id) ?? [])
+            .filter((assignment) => !assignment.isDeleted && assignment.categoryId !== id)
+            .map((assignment) => assignment.categoryId)
+        const remainingCachedIds = (product.categoryIds ?? [])
+            .filter((categoryId) => categoryId !== id && categoryNameById.has(categoryId))
+        const categoryIds = [...new Set([
+            ...remainingCachedIds,
+            ...activeIds.filter((categoryId) => categoryNameById.has(categoryId)),
+        ])]
+        const { categoryId: _legacyCategoryId, ...productWithoutLegacyCategoryId } = product
+        return {
+            ...productWithoutLegacyCategoryId,
+            categoryIds,
+            category: categoryIds.map((categoryId) => categoryNameById.get(categoryId)).filter(Boolean).join(', ') || null,
+            updatedAt: now,
+            syncStatus: shouldSyncOnline || !shouldUseCloudBusinessData(existing.workspaceId) ? 'synced' as const : product.syncStatus,
+            lastSyncedAt: shouldSyncOnline || !shouldUseCloudBusinessData(existing.workspaceId) ? now : product.lastSyncedAt,
+            version: product.version + 1,
+        } as Product
+    })
+    const updatedAssignments = categoryAssignments.map((assignment) => ({
+        ...assignment,
+        isDeleted: true,
         updatedAt: now,
-        syncStatus: shouldSyncOnline ? 'synced' : 'pending',
-        lastSyncedAt: shouldSyncOnline ? now : product.lastSyncedAt,
-        version: product.version + 1
-    }) as Product)
+        version: assignment.version + 1,
+        syncStatus: shouldSyncOnline || !shouldUseCloudBusinessData(existing.workspaceId) ? 'synced' as const : 'pending' as const,
+        lastSyncedAt: shouldSyncOnline || !shouldUseCloudBusinessData(existing.workspaceId) ? now : assignment.lastSyncedAt,
+    }))
 
     const updated = {
         ...existing,
         isDeleted: true,
         updatedAt: now,
-        syncStatus: shouldSyncOnline ? 'synced' : 'pending',
+        syncStatus: shouldSyncOnline || !shouldUseCloudBusinessData(existing.workspaceId) ? 'synced' : 'pending',
         version: existing.version + 1
     } as Category
 
     if (shouldSyncOnline) {
-        // ONLINE: Delete in Supabase (Soft Delete)
-        const { error: productsError } = await runMutation('categories.clearProducts', () =>
-            supabase
-                .from('products')
-                .update({ category_id: null, category: null, updated_at: now })
-                .eq('category_id', id)
-        )
-        if (productsError) throw normalizeSupabaseActionError(productsError)
-
-        if (existing.name.trim()) {
-            const { error: legacyProductsError } = await runMutation('categories.clearLegacyProducts', () =>
-                supabase
-                    .from('products')
-                    .update({ category: null, updated_at: now })
-                    .eq('workspace_id', existing.workspaceId)
-                    .is('category_id', null)
-                    .eq('category', existing.name)
-            )
-            if (legacyProductsError) throw normalizeSupabaseActionError(legacyProductsError)
-        }
-
-        const { error } = await runMutation('categories.delete', () => supabase.from('categories').update({ is_deleted: true, updated_at: now }).eq('id', id))
+        const { error } = await runMutation('categories.delete', () => supabase.rpc('delete_product_category', {
+            p_category_id: id,
+        }))
         if (error) throw normalizeSupabaseActionError(error)
 
-        await db.transaction('rw', [db.products, db.categories], async () => {
+        await db.transaction('rw', [db.products, db.categories, db.product_categories], async () => {
             for (const product of updatedProducts) {
                 await db.products.put(product)
             }
+            if (updatedAssignments.length) await db.product_categories.bulkPut(updatedAssignments)
             await db.categories.put(updated)
         })
     } else {
         // OFFLINE
-        await db.transaction('rw', [db.products, db.categories], async () => {
+        await db.transaction('rw', [db.products, db.categories, db.product_categories], async () => {
             for (const product of updatedProducts) {
                 await db.products.put(product)
             }
+            if (updatedAssignments.length) await db.product_categories.bulkPut(updatedAssignments)
             await db.categories.put(updated)
         })
 
         if (shouldUseCloudBusinessData(existing.workspaceId)) {
-            await Promise.all(updatedProducts.map((product) =>
-                addToOfflineMutations('products', product.id, 'update', product as unknown as Record<string, unknown>, existing.workspaceId)
+            await Promise.all(updatedAssignments.map((assignment) =>
+                addToOfflineMutations('product_categories', assignment.id, 'update', assignment as unknown as Record<string, unknown>, existing.workspaceId)
             ))
-            // For delete, we might just need the ID, but passing full updated record is safe or just payload with ID
             await addToOfflineMutations('categories', id, 'delete', { id }, existing.workspaceId)
         }
     }
@@ -871,7 +884,12 @@ export function useProducts(workspaceId: string | undefined, options: UseProduct
                 const accessFilteredRows = serviceAccess.ids === null
                     ? rows
                     : rows.filter((product) => !isService(product) || serviceAccess.ids?.has(product.id) === true)
-                if (storageAccess.isAdmin) return accessFilteredRows
+                const categoryAssignments = await getProductCategoryAssignments(
+                    workspaceId,
+                    accessFilteredRows.map((product) => product.id),
+                )
+                const categorizedRows = attachProductCategoryIds(accessFilteredRows, categoryAssignments)
+                if (storageAccess.isAdmin) return categorizedRows
 
                 const [inventoryRows, assignmentRows] = await Promise.all([
                     db.inventory
@@ -881,7 +899,7 @@ export function useProducts(workspaceId: string | undefined, options: UseProduct
                         .toArray(),
                     getProductStorageAssignments(workspaceId, accessFilteredRows.map((product) => product.id))
                 ])
-                return filterProductsByStorageAccess(accessFilteredRows, inventoryRows, storageAccess, assignmentRows)
+                return filterProductsByStorageAccess(categorizedRows, inventoryRows, storageAccess, assignmentRows)
             }
 
             if (!options.debugTraceRead || !isCrudDebuggerEnabled() || didTraceRead.current) return readLocalProducts()
@@ -902,6 +920,7 @@ export function useProducts(workspaceId: string | undefined, options: UseProduct
 
         void fetchTableFromSupabase('products', db.products, workspaceId)
             .then(() => fetchTableFromSupabase('product_storage_assignments', db.product_storage_assignments, workspaceId))
+            .then(() => fetchTableFromSupabase('product_categories', db.product_categories, workspaceId))
             .then(() => syncBarcodeCache ? syncProductBarcodeCachesForWorkspace(workspaceId) : undefined)
             .catch((error) => {
                 console.error('[Products] Failed to hydrate products:', error)
@@ -915,9 +934,17 @@ export function useProducts(workspaceId: string | undefined, options: UseProduct
 }
 
 export function useProductsByIds(workspaceId: string | undefined, productIds: string[]) {
+    const online = useNetworkStatus()
     const productIdKey = productIds.join('|')
     const storageAccess = useStorageAccess(workspaceId)
     const serviceAccess = useServiceAccessIds(workspaceId)
+
+    useEffect(() => {
+        if (!workspaceId || !online || !shouldUseCloudBusinessData(workspaceId) || !productIdKey) return
+        void fetchProductCategoryAssignments(workspaceId, productIdKey.split('|')).catch((error) => {
+            console.error('[Products] Failed to hydrate selected product categories:', error)
+        })
+    }, [online, productIdKey, workspaceId])
 
     const products = useLiveQuery(
         async () => {
@@ -931,7 +958,12 @@ export function useProductsByIds(workspaceId: string | undefined, productIds: st
             const accessFilteredRows = serviceAccess.ids === null
                 ? rows
                 : rows.filter((product) => !isService(product) || serviceAccess.ids?.has(product.id) === true)
-            if (storageAccess.isAdmin) return accessFilteredRows
+            const categoryAssignments = await getProductCategoryAssignments(
+                workspaceId,
+                accessFilteredRows.map((product) => product.id),
+            )
+            const categorizedRows = attachProductCategoryIds(accessFilteredRows, categoryAssignments)
+            if (storageAccess.isAdmin) return categorizedRows
 
             const [inventoryRows, assignmentRows] = await Promise.all([
                 accessFilteredRows.length > 0
@@ -943,7 +975,7 @@ export function useProductsByIds(workspaceId: string | undefined, productIds: st
                     : Promise.resolve([]),
                 getProductStorageAssignments(workspaceId, accessFilteredRows.map((product) => product.id))
             ])
-            return filterProductsByStorageAccess(accessFilteredRows, inventoryRows, storageAccess, assignmentRows)
+            return filterProductsByStorageAccess(categorizedRows, inventoryRows, storageAccess, assignmentRows)
         },
         [workspaceId, productIdKey, serviceAccess.ids, storageAccess.signature]
     )
@@ -952,6 +984,7 @@ export function useProductsByIds(workspaceId: string | undefined, productIds: st
 }
 
 export function useProduct(id: string | undefined) {
+    const online = useNetworkStatus()
     const storageAccess = useStorageAccess(undefined)
     const serviceAccess = useServiceAccessIds(undefined)
     const product = useLiveQuery(
@@ -969,14 +1002,21 @@ export function useProduct(id: string | undefined) {
                     .toArray(),
                 getProductStorageAssignments(row.workspaceId, [row.id])
             ])
-            return filterProductsByStorageAccess([row], inventoryRows, storageAccess, assignmentRows)[0]
+            let categoryAssignments = await getProductCategoryAssignments(row.workspaceId, [row.id])
+            if (online && shouldUseCloudBusinessData(row.workspaceId)) {
+                await fetchProductCategoryAssignments(row.workspaceId, [row.id])
+                categoryAssignments = await getProductCategoryAssignments(row.workspaceId, [row.id])
+            }
+            const [categorizedRow] = attachProductCategoryIds([row], categoryAssignments)
+            return filterProductsByStorageAccess([categorizedRow], inventoryRows, storageAccess, assignmentRows)[0]
         },
-        [id, serviceAccess.ids, storageAccess.signature]
+        [id, online, serviceAccess.ids, storageAccess.signature]
     )
     return product
 }
 
 export function useProductVariants(parentProductId: string | undefined) {
+    const online = useNetworkStatus()
     const storageAccess = useStorageAccess(undefined)
     const variants = useLiveQuery(
         async () => {
@@ -992,11 +1032,24 @@ export function useProductVariants(parentProductId: string | undefined) {
             const assignmentRows = rows.length > 0
                 ? await getProductStorageAssignments(rows[0].workspaceId, rows.map((row) => row.id))
                 : []
-            return filterProductsByStorageAccess(rows, inventoryRows, storageAccess, assignmentRows)
+            const categoryAssignments = rows.length > 0
+                ? await getProductCategoryAssignments(rows[0].workspaceId, rows.map((row) => row.id))
+                : []
+            const categorizedRows = attachProductCategoryIds(rows, categoryAssignments)
+            return filterProductsByStorageAccess(categorizedRows, inventoryRows, storageAccess, assignmentRows)
                 .sort((left, right) => left.name.localeCompare(right.name))
         },
         [parentProductId, storageAccess.signature]
     )
+
+    const variantIdsKey = (variants ?? []).map((variant) => variant.id).sort().join('|')
+    useEffect(() => {
+        const workspaceId = variants?.[0]?.workspaceId
+        if (!online || !workspaceId || !variantIdsKey || !shouldUseCloudBusinessData(workspaceId)) return
+        void fetchProductCategoryAssignments(workspaceId, variantIdsKey.split('|')).catch((error) => {
+            console.error('[Products] Failed to hydrate variant categories:', error)
+        })
+    }, [online, variantIdsKey, variants?.[0]?.workspaceId])
 
     return variants ?? []
 }
@@ -1102,6 +1155,16 @@ async function createProductInternal(
     const service = isService(data)
     const sku = trimProductSku(data.sku)
     const isSavingOnline = isOnline(workspaceId)
+    const inputCategoryIds = [...new Set((Array.isArray(data.categoryIds)
+        ? data.categoryIds
+        : []).filter(Boolean))]
+    await assertProductCategoryIdsAvailable(workspaceId, inputCategoryIds)
+    const inputCategories = inputCategoryIds.length ? await db.categories.bulkGet(inputCategoryIds) : []
+    const categorySummary = inputCategories
+        .filter((category) => category && !category.isDeleted)
+        .map((category) => category!.name)
+        .join(', ') || null
+    const { categoryId: _legacyCategoryId, category: _legacyCategory, ...productInput } = data
     const initialQuantity = service ? 0 : Number(data.quantity)
     const initialStorageId = service ? null : data.storageId ?? null
 
@@ -1134,7 +1197,9 @@ async function createProductInternal(
     else await validateAndPrepare()
 
     const product: Product = {
-        ...data,
+        ...productInput,
+        categoryIds: inputCategoryIds,
+        category: categorySummary,
         isService: service,
         serviceLegacyWorkspaceAccess: service ? false : data.serviceLegacyWorkspaceAccess,
         storageScope: service ? 'workspace' : initialStorageId ? 'storage' : data.storageScope ?? 'unresolved',
@@ -1201,6 +1266,10 @@ async function createProductInternal(
         } else await queueMutation()
     }
 
+    if (inputCategoryIds.length > 0) {
+        await replaceProductCategoryAssignments(workspaceId, id, inputCategoryIds)
+    }
+
     if (initialStorageId) {
         await ensureProductStorageAssignment(workspaceId, id, initialStorageId)
     }
@@ -1264,25 +1333,53 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
         storageName: _ignoredStorageName,
         ...productData
     } = data
-    const hasIsServiceUpdate = Object.prototype.hasOwnProperty.call(productData, 'isService')
-    const nextIsService = hasIsServiceUpdate ? productData.isService === true : isService(existing)
-    const hasSkuUpdate = Object.prototype.hasOwnProperty.call(productData, 'sku')
-    const hasParentProductIdUpdate = Object.prototype.hasOwnProperty.call(productData, 'parentProductId')
-    const hasIsDeletedUpdate = Object.prototype.hasOwnProperty.call(productData, 'isDeleted')
-    const sku = hasSkuUpdate ? trimProductSku(productData.sku ?? '') : existing.sku
+    const hasCategoryIdsUpdate = Object.prototype.hasOwnProperty.call(data, 'categoryIds')
+    const requestedCategoryIds = hasCategoryIdsUpdate
+        ? [...new Set((data.categoryIds ?? []).filter(Boolean))]
+        : undefined
+    if (requestedCategoryIds !== undefined) {
+        await assertProductCategoryIdsAvailable(existing.workspaceId, requestedCategoryIds)
+    }
+    const {
+        categoryIds: _ignoredCategoryIds,
+        categoryId: _ignoredLegacyCategoryId,
+        category: _ignoredLegacyCategory,
+        ...productFields
+    } = productData
+    let categoryMirror: Pick<Product, 'categoryIds' | 'category'> | undefined
+    if (requestedCategoryIds !== undefined) {
+        const selectedCategories = requestedCategoryIds.length ? await db.categories.bulkGet(requestedCategoryIds) : []
+        categoryMirror = {
+            categoryIds: requestedCategoryIds,
+            category: selectedCategories
+                .filter((category) => category && !category.isDeleted)
+                .map((category) => category!.name)
+                .join(', ') || null,
+        }
+    }
+    const effectiveProductData = {
+        ...productFields,
+        ...(categoryMirror ?? {}),
+    }
+    const hasIsServiceUpdate = Object.prototype.hasOwnProperty.call(effectiveProductData, 'isService')
+    const nextIsService = hasIsServiceUpdate ? effectiveProductData.isService === true : isService(existing)
+    const hasSkuUpdate = Object.prototype.hasOwnProperty.call(effectiveProductData, 'sku')
+    const hasParentProductIdUpdate = Object.prototype.hasOwnProperty.call(effectiveProductData, 'parentProductId')
+    const hasIsDeletedUpdate = Object.prototype.hasOwnProperty.call(effectiveProductData, 'isDeleted')
+    const sku = hasSkuUpdate ? trimProductSku(effectiveProductData.sku ?? '') : existing.sku
 
     if (isService(existing) && hasIsServiceUpdate && !nextIsService) {
         throw new Error('Services cannot be converted into inventory products.')
     }
 
-    if (nextIsService && (productData.parentProductId || existing.parentProductId)) {
+    if (nextIsService && (effectiveProductData.parentProductId || existing.parentProductId)) {
         throw new ProductVariantRelationshipError('Services cannot be variant parents or variants.')
     }
 
-    if (hasParentProductIdUpdate && productData.parentProductId) {
+    if (hasParentProductIdUpdate && effectiveProductData.parentProductId) {
         const validateParent = () => assertCanUseProductAsVariantParent(
             existing.workspaceId,
-            productData.parentProductId!,
+            effectiveProductData.parentProductId!,
             existing.id,
             existing.parentProductId
         )
@@ -1291,7 +1388,7 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
     }
 
     const parentProductId = hasParentProductIdUpdate
-        ? productData.parentProductId ?? null
+        ? effectiveProductData.parentProductId ?? null
         : existing.parentProductId ?? null
 
     const remainsActive = hasIsDeletedUpdate ? !productData.isDeleted : !existing.isDeleted
@@ -1304,9 +1401,10 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
         else await validateSku()
     }
 
+    const { categoryId: _existingLegacyCategoryId, ...existingProductData } = existing
     const updated = {
-        ...existing,
-        ...productData,
+        ...existingProductData,
+        ...effectiveProductData,
         ...(requestedStorageId && !nextIsService ? { storageScope: 'storage' as const } : {}),
         ...(nextIsService ? {
             isService: true,
@@ -1327,8 +1425,9 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
 
     if (isSavingOnline) {
         // ONLINE
+        const { categoryIds: _remoteCategoryIds, category: _remoteCategory, ...remoteProductFields } = effectiveProductData
         const payload = toSupabaseProductPayload({
-            ...productData,
+            ...(requestedCategoryIds !== undefined ? remoteProductFields : effectiveProductData),
             ...(requestedStorageId && !nextIsService ? { storageScope: 'storage' } : {}),
             ...(hasSkuUpdate ? { sku } : {}),
             updatedAt: now
@@ -1347,8 +1446,10 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
             throw normalizeSupabaseActionError(error)
         }
 
-        if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', () => db.products.put(updated), localPersistenceDetails)
-        else await db.products.put(updated)
+        if (requestedCategoryIds === undefined) {
+            if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', () => db.products.put(updated), localPersistenceDetails)
+            else await db.products.put(updated)
+        }
     } else {
         // OFFLINE
         const persistLocally = () => db.transaction('rw', db.products, async () => {
@@ -1356,13 +1457,21 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
         })
         if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', persistLocally, localPersistenceDetails)
         else await persistLocally()
-        const queueMutation = () => addToOfflineMutations('products', id, 'update', updated as unknown as Record<string, unknown>, existing.workspaceId)
+        const { category: _queuedLegacyCategory, ...queuedProductUpdate } = updated
+        const queueMutation = () => addToOfflineMutations('products', id, 'update', queuedProductUpdate as unknown as Record<string, unknown>, existing.workspaceId)
         if (trace) {
             await trace.measure('crudDebugger.stages.productOfflineQueue', 'data', queueMutation)
             if (!usesLocalStockExecution(existing.workspaceId)) {
                 trace.addPendingStage('crudDebugger.stages.productSyncQueued', 'network', 'crudDebugger.details.queuedForSync')
             }
         } else await queueMutation()
+    }
+    if (requestedCategoryIds !== undefined) {
+        await replaceProductCategoryAssignments(existing.workspaceId, id, requestedCategoryIds)
+        if (isSavingOnline) {
+            if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', () => db.products.put(updated), localPersistenceDetails)
+            else await db.products.put(updated)
+        }
     }
     if (requestedStorageId && !nextIsService) {
         await ensureProductStorageAssignment(existing.workspaceId, id, requestedStorageId)
@@ -2865,11 +2974,7 @@ export async function enrichSalesForUiRows(workspaceId: string, sales: Sale[]) {
     }
     const localItems = cachedItems.filter((item) => !isRestrictedServiceItem(item as unknown as Record<string, any>))
 
-    const categoryIds = Array.from(new Set(
-        availableProducts
-            .map((product) => product.categoryId)
-            .filter((categoryId): categoryId is string => typeof categoryId === 'string' && categoryId.length > 0)
-    ))
+    const categoryIds = Array.from(new Set(availableProducts.flatMap((product) => getProductCategoryIds(product))))
     const categories = categoryIds.length > 0
         ? await db.categories.bulkGet(categoryIds)
         : []
@@ -2895,9 +3000,12 @@ export async function enrichSalesForUiRows(workspaceId: string, sales: Sale[]) {
         const product = productById.get(item.productId)
         const productName = product?.name || 'Unknown Product'
         const displayName = getPosServiceDisplayName(productName, item.metadata)
-        const categoryName = product?.categoryId
-            ? (categoryById.get(product.categoryId)?.name || product.category || '')
-            : (product?.category || '')
+        const categoryName = product
+            ? getProductCategoryIds(product)
+                .map((categoryId) => categoryById.get(categoryId)?.name)
+                .filter((name): name is string => Boolean(name))
+                .join(', ')
+            : ''
 
         const enrichedItem: Record<string, unknown> = {
             id: item.id,
@@ -3221,7 +3329,7 @@ async function performSalesSync(
           supabase
             .from('sales')
             .select(`
-              *, instant_sale_tables(table_number), sale_items(*, product:product_id(name, sku, category, category_id, can_be_returned, return_rules, unit, is_deleted)),
+              *, instant_sale_tables(table_number), sale_items(*, product:product_id(name, sku, category, can_be_returned, return_rules, unit, is_deleted)),
               sale_returns(*, sale_return_items(*)),
               sale_product_exchanges(*)
             `)

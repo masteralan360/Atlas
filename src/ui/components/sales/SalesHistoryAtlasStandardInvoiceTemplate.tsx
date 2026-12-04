@@ -1419,9 +1419,7 @@ export function SalesHistoryAtlasStandardInvoiceTemplate({
                             const values: Record<string, ReactNode> = {
                                 [tableKeys.productImage]: '\u00a0',
                                 [tableKeys.number]: '\u00a0',
-                                [tableKeys.product]: `${isPostReturnAdjustment
-                                    ? t('orders.adjustments.postReturn.printRow', { defaultValue: 'Post-return adjustment' })
-                                    : t('orders.adjustments.printRow', { defaultValue: 'Order adjustment' })} — ${adjustment.name}`,
+                                [tableKeys.product]: adjustment.name,
                                 [tableKeys.sku]: '\u00a0',
                                 [tableKeys.batchNumber]: '\u00a0',
                                 [tableKeys.quantity]: '\u00a0',

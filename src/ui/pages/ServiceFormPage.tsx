@@ -56,6 +56,8 @@ import { generateRandomUpc } from '@/lib/upc'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { useHideCosts } from '@/permissions'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { ProductCategoryMultiSelect } from '@/ui/components/products/ProductCategoryMultiSelect'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 import { ProductAdditionalImagesModal } from '@/ui/components/ProductAdditionalImagesModal'
 import { BarcodeScannerToggleButton } from '@/ui/components/BarcodeScannerToggleButton'
 import { Button } from '@/ui/components/button'
@@ -74,11 +76,6 @@ import {
   DialogTitle,
     Checkbox,
   Label,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   Switch,
   Textarea,
   useToast,
@@ -117,7 +114,7 @@ type ServiceFormData = {
     sku: string
     name: string
     description: string
-    categoryId: string | undefined
+    categoryIds: string[]
     price: string
     costPrice: string
     currency: CurrencyCode
@@ -131,7 +128,7 @@ const emptyServiceFormData: ServiceFormData = {
     sku: '',
     name: '',
     description: '',
-    categoryId: undefined,
+    categoryIds: [],
     price: '',
     costPrice: '',
     currency: 'usd',
@@ -168,7 +165,7 @@ function mapServiceToFormData(product: Product, hideCosts = false, accessCategor
         sku: product.sku || '',
         name: product.name,
         description: product.description || '',
-        categoryId: product.categoryId || undefined,
+        categoryIds: getProductCategoryIds(product),
         price: String(product.price),
         // A restricted user must never receive an existing service cost in
         // form state; edit saves intentionally omit the field below.
@@ -602,9 +599,10 @@ function ServiceEditor({ mode, serviceId }: { mode: ServiceFormMode; serviceId?:
         let accessAssignmentFailed = false
 
         try {
-            const categoryName = formData.categoryId
-                ? categories.find((category) => category.id === formData.categoryId)?.name
-                : null
+            const categoryName = formData.categoryIds
+                .map((categoryId) => categories.find((category) => category.id === categoryId)?.name)
+                .filter((name): name is string => Boolean(name))
+                .join(', ') || null
             const enteredCost = formData.costPrice.trim() === ''
                 ? null
                 : Number(formData.costPrice)
@@ -614,7 +612,7 @@ function ServiceEditor({ mode, serviceId }: { mode: ServiceFormMode; serviceId?:
                 sku: formData.sku.trim(),
                 name: formData.name.trim(),
                 description: formData.description.trim(),
-                categoryId: formData.categoryId || null,
+                categoryIds: formData.categoryIds,
                 category: categoryName || null,
                 price: Number(formData.price) || 0,
                 ...(shouldPersistCost ? { costPrice: enteredCost } : {}),
@@ -719,8 +717,8 @@ function ServiceEditor({ mode, serviceId }: { mode: ServiceFormMode; serviceId?:
     const costPreview = effectiveCost == null ? null : formatCurrency(effectiveCost, formData.currency, features.iqd_display_preference)
     const marginValue = effectiveCost == null ? null : effectivePrice - effectiveCost
     const marginPreview = marginValue == null ? null : formatCurrency(marginValue, formData.currency, features.iqd_display_preference)
-    const selectedCategoryLabel = formData.categoryId
-        ? categories.find((category) => category.id === formData.categoryId)?.name || (t('categories.noCategory') || 'No category')
+    const selectedCategoryLabel = formData.categoryIds.length
+        ? formData.categoryIds.map((categoryId) => categories.find((category) => category.id === categoryId)?.name || categoryId).join(', ')
         : (t('categories.noCategory') || 'No category')
     const returnRulesPreview = formData.returnRules.trim() || (t('services.form.noReturnRules') || 'No custom return guidance yet.')
 
@@ -959,23 +957,13 @@ function ServiceEditor({ mode, serviceId }: { mode: ServiceFormMode; serviceId?:
                                     <Tag className="h-4 w-4 text-primary/60" />
                                     {t('products.table.category')}
                                 </Label>
-                                <Select
-                                    value={formData.categoryId || 'none'}
-                                    onValueChange={(value) => setFormData((current) => ({ ...current, categoryId: value === 'none' ? undefined : value }))}
+                                <ProductCategoryMultiSelect
+                                    id="service-category"
+                                    categories={categories}
+                                    value={formData.categoryIds}
+                                    onChange={(categoryIds) => setFormData((current) => ({ ...current, categoryIds }))}
                                     disabled={isReadOnly}
-                                >
-                                    <SelectTrigger id="service-category" className="h-12 rounded-xl border-border/80 bg-background/80 shadow-sm shadow-black/[0.03] transition-all hover:border-primary/45 hover:bg-background focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 dark:bg-background/50" allowViewer={true}>
-                                        <SelectValue placeholder={t('categories.noCategory')} />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                        <SelectItem value="none">{t('categories.noCategory')}</SelectItem>
-                                        {categories.map((category) => (
-                                            <SelectItem key={category.id} value={category.id}>
-                                                {category.name}
-                                            </SelectItem>
-                                        ))}
-                                    </SelectContent>
-                                </Select>
+                                />
                             </div>
                             {canManageServiceAccess && (
                                 <section className="space-y-3 rounded-xl border border-primary/20 bg-primary/[0.025] p-4 md:col-span-2 sm:p-5">

@@ -49,6 +49,7 @@ const PULL_FETCH_CONCURRENCY = 6;
 const SYNC_PULL_TABLES = [
   "products",
   "product_storage_assignments",
+  "product_categories",
   "product_uoms",
   "product_barcodes",
   "price_books",
@@ -327,6 +328,10 @@ function getMutationParentKeys(mutation: MutationSyncOrderItem) {
     case "product_storage_assignments":
       addParent("products", "productId", "product_id");
       addParent("storages", "storageId", "storage_id");
+      break;
+    case "product_categories":
+      addParent("products", "productId", "product_id");
+      addParent("categories", "categoryId", "category_id");
       break;
     case "product_uoms":
       addCustomUnitParent("unitRef", "unit_ref");

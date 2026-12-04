@@ -350,7 +350,7 @@ function analyzeSalesMonth(
                 saleRevenueInCurrency += itemRevenue
                 saleCostInCurrency += itemCost
 
-                const category = item.product_category || item.product?.category || labels.uncategorized
+                const category = item.product_category || labels.uncategorized
                 categoryRevenue[category] = (categoryRevenue[category] || 0) + itemRevenueBase
 
                 const productId = item.product_id || item.id

@@ -16,6 +16,7 @@ import { isMobile } from '@/lib/platform'
 import { getReportOriginId } from '@/lib/printIdentity'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { useOptionalWorkspacePermissions } from '@/permissions/workspacePermissionsState'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 import { useDateRange } from '@/context/DateRangeContext'
 import { DateRangeFilters } from '@/ui/components/DateRangeFilters'
 import { DateRangeBadge } from '@/ui/components/DateRangeBadge'
@@ -781,10 +782,11 @@ export function Revenue() {
         const categoryByProduct = new Map<string, string>()
 
         products.forEach((product) => {
-            const categoryName = product.categoryId
-                ? categoryNameById.get(product.categoryId)
-                : undefined
-            const resolvedCategory = (categoryName || product.category || '').trim()
+            const categoryName = getProductCategoryIds(product)
+                .map((categoryId) => categoryNameById.get(categoryId))
+                .filter((name): name is string => Boolean(name))
+                .join(', ')
+            const resolvedCategory = (categoryName || '').trim()
 
             if (resolvedCategory) {
                 categoryByProduct.set(product.id, resolvedCategory)

@@ -909,6 +909,13 @@ export function useProductSelectionAccess(
     ).catch((error) => {
       console.error('[Products] Failed to hydrate storage assignments:', error)
     })
+    void fetchTableFromSupabase(
+      'product_categories',
+      db.product_categories,
+      workspaceId,
+    ).catch((error) => {
+      console.error('[Products] Failed to hydrate product categories:', error)
+    })
   }, [online, workspaceId])
 
   const excludedCategoryIds = useMemo(

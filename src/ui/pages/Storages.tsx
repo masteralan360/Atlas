@@ -21,6 +21,7 @@ import { AppDialog, AppDialogBody, AppDialogContent, AppDialogFooter, AppDialogH
 import { formatCurrency, cn } from '@/lib/utils'
 import { getProductImageDisplayUrl } from '@/lib/productImageStorage'
 import { useProductQuantityFormatter } from '@/ui/hooks/useProductQuantityFormatter'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 
 export default function Storages() {
     const { t } = useTranslation()
@@ -183,7 +184,7 @@ const totalStorageValue = useMemo(() => {
             if (row.storageId !== selectedStorageId) return
             const product = productById.get(row.productId)
             if (!product || product.isDeleted) return
-            if (selectedCategoryId !== 'all' && product.categoryId !== selectedCategoryId) return
+            if (selectedCategoryId !== 'all' && !getProductCategoryIds(product).includes(selectedCategoryId)) return
             byCurrency[product.currency] = (byCurrency[product.currency] || 0) + (product.price * row.quantity)
         })
         return byCurrency
@@ -196,7 +197,7 @@ const totalStorageValue = useMemo(() => {
             if (row.storageId !== selectedStorageId) return
             const product = productById.get(row.productId)
             if (!product || product.isDeleted) return
-            if (selectedCategoryId !== 'all' && product.categoryId !== selectedCategoryId) return
+            if (selectedCategoryId !== 'all' && !getProductCategoryIds(product).includes(selectedCategoryId)) return
             byCurrency[product.currency] = (byCurrency[product.currency] || 0) + ((product.costPrice ?? 0) * row.quantity)
         })
         return byCurrency
@@ -208,7 +209,7 @@ const totalStorageValue = useMemo(() => {
             if (row.storageId !== selectedStorageId) return sum
             const product = productById.get(row.productId)
             if (!product || product.isDeleted) return sum
-            if (selectedCategoryId !== 'all' && product.categoryId !== selectedCategoryId) return sum
+            if (selectedCategoryId !== 'all' && !getProductCategoryIds(product).includes(selectedCategoryId)) return sum
             return sum + (convertPrice(product.price, product.currency, settlementCurrency) * row.quantity)
         }, 0)
     }, [inventory, productById, selectedStorageId, selectedCategoryId, convertPrice, settlementCurrency])
@@ -219,7 +220,7 @@ const totalStorageValue = useMemo(() => {
             if (row.storageId !== selectedStorageId) return sum
             const product = productById.get(row.productId)
             if (!product || product.isDeleted) return sum
-            if (selectedCategoryId !== 'all' && product.categoryId !== selectedCategoryId) return sum
+            if (selectedCategoryId !== 'all' && !getProductCategoryIds(product).includes(selectedCategoryId)) return sum
             return sum + (convertPrice(product.costPrice ?? 0, product.currency, settlementCurrency) * row.quantity)
         }, 0)
     }, [inventory, productById, selectedStorageId, selectedCategoryId, convertPrice, settlementCurrency])
@@ -245,7 +246,7 @@ const totalStorageValue = useMemo(() => {
                 return null
             }
 
-            const matchesCategory = selectedCategoryId === 'all' || product.categoryId === selectedCategoryId
+            const matchesCategory = selectedCategoryId === 'all' || getProductCategoryIds(product).includes(selectedCategoryId)
             const matchesSearch = product.name.toLowerCase().includes(inventorySearch.toLowerCase())
                 || product.sku.toLowerCase().includes(inventorySearch.toLowerCase())
 
@@ -817,7 +818,7 @@ const totalStorageValue = useMemo(() => {
                                                     {product.name}
                                                 </h3>
                                                 <div className="text-[11px] font-bold text-primary/70 uppercase tracking-wide">
-                                                    {categoryById.get(product.categoryId || '')?.name || t('categories.noCategory')}
+                                                    {getProductCategoryIds(product).map((categoryId) => categoryById.get(categoryId)?.name || categoryId).join(', ') || t('categories.noCategory')}
                                                 </div>
                                             </div>
 

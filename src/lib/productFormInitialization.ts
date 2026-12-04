@@ -8,6 +8,10 @@ export type EmptyOrStaticRule =
     | { type: 'empty' }
     | { type: 'static'; value: string }
 
+export type ProductCategoryInitializationRule =
+    | { type: 'empty' }
+    | { type: 'static'; value: string | string[] }
+
 export type ProductFormInitializationRules = {
     version: typeof PRODUCT_FORM_INITIALIZATION_VERSION
     workspaceId: string
@@ -15,7 +19,7 @@ export type ProductFormInitializationRules = {
         name: EmptyOrStaticRule
         sku: { type: 'system' }
         unit: { type: 'static'; value: string }
-        category: EmptyOrStaticRule
+        category: ProductCategoryInitializationRule
         storage: { type: 'system' } | { type: 'dynamic'; value: 'active' } | { type: 'static'; value: string }
         description: EmptyOrStaticRule
         price: EmptyOrStaticRule
@@ -29,7 +33,7 @@ export interface ProductFormInitializationValues {
     name: string
     sku: string
     description: string
-    categoryId: string | undefined
+    categoryIds: string[]
     price: string
     costPrice: string
     quantity: number | ''
@@ -46,6 +50,16 @@ function isEmptyOrStaticRule(value: unknown): value is EmptyOrStaticRule {
     if (!value || typeof value !== 'object') return false
     const rule = value as Record<string, unknown>
     return rule.type === 'empty' || (rule.type === 'static' && typeof rule.value === 'string')
+}
+
+function isProductCategoryInitializationRule(value: unknown): value is ProductCategoryInitializationRule {
+    if (!value || typeof value !== 'object') return false
+    const rule = value as Record<string, unknown>
+    if (rule.type === 'empty') return true
+    return rule.type === 'static'
+        && (typeof rule.value === 'string'
+            ? rule.value.trim().length > 0
+            : Array.isArray(rule.value) && rule.value.length > 0 && rule.value.every((id) => typeof id === 'string' && id.trim().length > 0))
 }
 
 function isNonNegativeNumericRule(value: unknown) {
@@ -71,8 +85,7 @@ function isProductFormInitializationRules(value: unknown, workspaceId: string): 
         && (rules.unit as Record<string, unknown>).type === 'static'
         && typeof (rules.unit as Record<string, unknown>).value === 'string'
         && (rules.unit as Record<string, string>).value.trim().length > 0
-        && isEmptyOrStaticRule(rules.category)
-        && (rules.category.type === 'empty' || rules.category.value.trim().length > 0)
+        && isProductCategoryInitializationRule(rules.category)
         && !!storage && (
             storage.type === 'system'
             || (storage.type === 'dynamic' && storage.value === 'active')
@@ -171,6 +184,9 @@ export function applyProductFormInitializationRules(
     const primaryStorage = getPrimaryStorageFromList(activeStorages)?.id ?? ''
     const storageRule = config.rules.storage
     const categoryRule = config.rules.category
+    const configuredCategoryIds = categoryRule.type === 'static'
+        ? (Array.isArray(categoryRule.value) ? categoryRule.value : [categoryRule.value])
+        : []
     const configuredStorage = storageRule.type === 'dynamic'
         ? primaryStorage
         : storageRule.type === 'static'
@@ -184,10 +200,9 @@ export function applyProductFormInitializationRules(
         name: configuredString(config.rules.name),
         // SKU remains system-managed so the existing automation stays authoritative.
         description: configuredString(config.rules.description),
-        categoryId: categoryRule.type === 'static'
-            && catalogs.categories.some((category) => category.id === categoryRule.value && !category.isDeleted)
-            ? categoryRule.value
-            : undefined,
+        categoryIds: [...new Set(configuredCategoryIds.filter((categoryId) =>
+            catalogs.categories.some((category) => category.id === categoryId && !category.isDeleted)
+        ))],
         unit: catalogs.units.includes(config.rules.unit.value) ? config.rules.unit.value : base.unit,
         storageId: configuredStorage,
         price: configuredString(config.rules.price),

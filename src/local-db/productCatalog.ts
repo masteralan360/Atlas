@@ -8,6 +8,7 @@ import { runSupabaseAction, normalizeSupabaseActionError } from '@/lib/supabaseR
 import { generateId } from '@/lib/utils'
 import { isOnline } from '@/lib/network'
 import { isService, SERVICES_VIRTUAL_STORAGE_ID } from '@/lib/catalogItem'
+import { getOrderLineInventoryQuantity } from '@/lib/orderLineItems'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { isCrudDebuggerEnabled, runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
 import { fetchAccessibleServiceIds, useServiceAccessIds } from './serviceAccess'
@@ -21,6 +22,7 @@ import {
 
 import { db } from './database'
 import { getProductStorageAssignments } from './productStorageAssignments'
+import { attachProductCategoryIds, fetchProductCategoryAssignments, getProductCategoryAssignments, getProductCategoryIds } from './productCategories'
 import type { Category, CurrencyCode, Inventory, Product, ProductStorageAssignment } from './models'
 
 export interface ServicesCatalogPageQuery {
@@ -141,6 +143,7 @@ export interface ProductCatalogPageQuery {
   maxPrice: string
   minStock: string
   maxStock: string
+  reservationStatus?: 'all' | 'reserved' | 'unreserved'
   sort: ProductCatalogSort
   page: number
   pageSize: number
@@ -235,6 +238,17 @@ async function readLocalServicesPage(
 
   const normalized = normalizeServicesPageQuery(query)
   const search = normalized.search.toLocaleLowerCase()
+  const matchingCategoryIds = search
+    ? [...categoryNameById].filter(([, name]) => name.toLocaleLowerCase().includes(search)).map(([id]) => id)
+    : []
+  const matchingCategoryAssignments = matchingCategoryIds.length
+    ? await db.product_categories
+      .where('[workspaceId+categoryId]')
+      .anyOf(matchingCategoryIds.map((categoryId) => [workspaceId, categoryId]))
+      .and((row) => !row.isDeleted)
+      .toArray()
+    : []
+  const categorySearchProductIds = new Set(matchingCategoryAssignments.map((row) => row.productId))
   const matches = (product: Product) => {
     if (product.isDeleted || !isService(product)) return false
     if (accessibleServiceIds !== null && !accessibleServiceIds.has(product.id)) return false
@@ -243,7 +257,10 @@ async function readLocalServicesPage(
     return String(product.name ?? '').toLocaleLowerCase().includes(search)
       || String(product.sku ?? '').toLocaleLowerCase().includes(search)
       || String(product.description ?? '').toLocaleLowerCase().includes(search)
-      || String(categoryNameById.get(product.categoryId || '') ?? '').toLocaleLowerCase().includes(search)
+      || categorySearchProductIds.has(product.id)
+      || getProductCategoryIds(product).some((categoryId) =>
+        String(categoryNameById.get(categoryId) ?? '').toLocaleLowerCase().includes(search)
+      )
   }
   const orderedMatches = db.products
     .where('[workspaceId+name+id]')
@@ -253,10 +270,12 @@ async function readLocalServicesPage(
     )
     .filter(matches)
   const offset = (normalized.page - 1) * normalized.pageSize
-  const [totalCount, services] = await Promise.all([
+  const [totalCount, pageServices] = await Promise.all([
     orderedMatches.count(),
     orderedMatches.offset(offset).limit(normalized.pageSize).toArray()
   ])
+  const assignments = await getProductCategoryAssignments(workspaceId, pageServices.map((service) => service.id))
+  const services = attachProductCategoryIds(pageServices, assignments)
 
   return {
     services,
@@ -293,7 +312,9 @@ async function fetchRemoteServicesPage(query: ServicesCatalogPageQuery): Promise
     }
 
     const syncedAt = new Date().toISOString()
-    const services = result.services.map((row) => normalizeRemoteProduct(row, workspaceId, syncedAt))
+    const pageServices = result.services.map((row) => normalizeRemoteProduct(row, workspaceId, syncedAt))
+    const assignments = await fetchProductCategoryAssignments(workspaceId, pageServices.map((service) => service.id))
+    const services = attachProductCategoryIds(pageServices, assignments)
     if (services.some((service) => service.workspaceId !== workspaceId || !service.id || !isService(service))) {
       throw new Error('The services catalog page returned an invalid service.')
     }
@@ -349,9 +370,18 @@ async function readLocalProductAutocompleteSuggestions(
   requirePositiveStock = false,
 ): Promise<ProductAutocompleteSuggestion[]> {
   const excludedCategories = new Set(excludedCategoryIds)
+  const excludedAssignmentRows = excludedCategories.size
+    ? await db.product_categories
+      .where('[workspaceId+categoryId]')
+      .anyOf([...excludedCategories].map((categoryId) => [workspaceId, categoryId]))
+      .and((row) => !row.isDeleted)
+      .toArray()
+    : []
+  const excludedProductIds = new Set(excludedAssignmentRows.map((row) => row.productId))
   const matchesSearch = (product: Product) => !product.isDeleted
     && (!pendingOnly || product.syncStatus === 'pending' || product.syncStatus === 'conflict')
-    && !excludedCategories.has(product.categoryId || '')
+    && !excludedProductIds.has(product.id)
+    && !getProductCategoryIds(product).some((categoryId) => excludedCategories.has(categoryId))
   const loadPage = (field: 'name' | 'sku') => (offset: number, pageSize: number) => pendingOnly
     ? db.products
       .where('syncStatus')
@@ -415,7 +445,8 @@ async function readLocalProductAutocompleteSuggestions(
         .anyOf(familyIds.map((familyId) => [workspaceId, familyId]))
         .filter((product) => product.workspaceId === workspaceId
           && !product.isDeleted
-          && !excludedCategories.has(product.categoryId || ''))
+          && !excludedProductIds.has(product.id)
+          && !getProductCategoryIds(product).some((categoryId) => excludedCategories.has(categoryId)))
         .limit(limit * 8)
         .toArray()
       : Promise.resolve([]),
@@ -433,7 +464,8 @@ async function readLocalProductAutocompleteSuggestions(
     if (!product
       || product.workspaceId !== workspaceId
       || product.isDeleted
-      || excludedCategories.has(product.categoryId || '')) continue
+      || excludedProductIds.has(product.id)
+      || getProductCategoryIds(product).some((categoryId) => excludedCategories.has(categoryId))) continue
     parentById.set(product.id, product)
   }
   const childrenByFamilyId = new Map<string, Product[]>()
@@ -517,7 +549,9 @@ export async function searchProductAutocompleteSuggestions(
     const familySupportIds = new Set(productRows.flatMap((row) => (
       row.autocomplete_is_support === true && typeof row.id === 'string' ? [row.id] : []
     )))
-    const products = productRows.map((value) => normalizeRemoteProduct(value, workspaceId, syncedAt))
+    const rawProducts = productRows.map((value) => normalizeRemoteProduct(value, workspaceId, syncedAt))
+    const categoryAssignments = await fetchProductCategoryAssignments(workspaceId, rawProducts.map((product) => product.id))
+    const products = attachProductCategoryIds(rawProducts, categoryAssignments)
     const inventoryRows = (Array.isArray(result.inventory) ? result.inventory : [])
       .map((value) => normalizeAutocompleteInventory(value, workspaceId, syncedAt))
 
@@ -639,6 +673,7 @@ async function readProductCatalogPage(query: ProductCatalogPageQuery, trace?: Cr
       p_max_price: parseOptionalNumber(query.maxPrice),
       p_min_stock: parseOptionalNumber(query.minStock),
       p_max_stock: parseOptionalNumber(query.maxStock),
+      p_reservation_status: query.reservationStatus ?? 'all',
       p_sort: query.sort,
       p_page: query.page,
       p_page_size: query.pageSize
@@ -697,9 +732,15 @@ async function readProductCatalogPage(query: ProductCatalogPageQuery, trace?: Cr
     }
     return { result, products, inventoryRows, assignmentRows }
   }
-  const { result, products, inventoryRows, assignmentRows } = trace
+  const normalizedResult = trace
     ? await trace.measure('crudDebugger.stages.productResponse', 'response', normalizeResponse)
     : normalizeResponse()
+  const categoryAssignments = await fetchProductCategoryAssignments(
+    workspaceId,
+    normalizedResult.products.map((product) => product.id),
+  )
+  const products = attachProductCategoryIds(normalizedResult.products, categoryAssignments)
+  const { result, inventoryRows, assignmentRows } = normalizedResult
 
   // Keep rows that the user has browsed available to detail forms and offline
   // reads without reconciling or deleting the rest of the local catalog.
@@ -910,6 +951,48 @@ export function useProductCatalogPage(query: ProductCatalogPageQuery) {
   }, [queryKey, request])
 
   return { ...page, isLoading, error, isReady: loadedQueryKey === queryKey }
+}
+
+const EMPTY_RESERVED_PRODUCT_IDS: ReadonlySet<string> = new Set<string>()
+
+/** Reactive local reservation filter, scoped to visible storages and pending orders. */
+export function useLocalReservedProductIds(
+  workspaceId: string | undefined,
+  enabled: boolean,
+  isAdmin: boolean,
+  excludedStorageIds: ReadonlySet<string>,
+) {
+  const excludedStorageIdsKey = useMemo(
+    () => Array.from(excludedStorageIds).sort().join('\u0000'),
+    [excludedStorageIds]
+  )
+  const excludedStorageIdSet = useMemo(
+    () => new Set(excludedStorageIdsKey ? excludedStorageIdsKey.split('\u0000') : []),
+    [excludedStorageIdsKey]
+  )
+
+  return useLiveQuery(async () => {
+    if (!enabled || !workspaceId) return EMPTY_RESERVED_PRODUCT_IDS
+
+    const candidateProductIds = new Set<string>()
+    await db.sales_orders
+      .where('[workspaceId+status]')
+      .equals([workspaceId, 'pending'])
+      .each((order) => {
+        if (order.isDeleted) return
+        for (const item of order.items ?? []) {
+          const storageId = item.storageId || order.sourceStorageId
+          if (!storageId || (!isAdmin && excludedStorageIdSet.has(storageId))) continue
+          if (item.productId && getOrderLineInventoryQuantity(item) > 0) candidateProductIds.add(item.productId)
+        }
+      })
+    if (candidateProductIds.size === 0) return EMPTY_RESERVED_PRODUCT_IDS
+
+    const products = await db.products.bulkGet(Array.from(candidateProductIds))
+    return new Set(products
+      .filter((product) => product?.workspaceId === workspaceId && !product.isDeleted && !isService(product))
+      .map((product) => product!.id))
+  }, [enabled, excludedStorageIdSet, isAdmin, workspaceId], EMPTY_RESERVED_PRODUCT_IDS)
 }
 
 export function useServicesCatalogPage(

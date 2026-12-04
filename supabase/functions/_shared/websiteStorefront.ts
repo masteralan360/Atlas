@@ -50,7 +50,6 @@ export type MarketplaceProductRow = {
     cost_price: number | null
     currency: string | null
     unit: string | null
-    category_id: string | null
     image_url: string | null
     created_at: string | null
 }
@@ -375,7 +374,7 @@ export async function loadVisibleModeProducts(
     const visibleProducts = await loadRowsInBatches<MarketplaceProductRow>(visibleProductIds, async (batchIds) => {
         const { data, error } = await adminClient
             .from('products')
-            .select('id, parent_product_id, name, sku, description, price, cost_price, currency, unit, category_id, image_url, created_at')
+            .select('id, parent_product_id, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
             .eq('workspace_id', context.workspace.id)
             .eq('is_deleted', false)
             .eq('is_service', false)
@@ -399,7 +398,7 @@ export async function loadVisibleModeProducts(
             const parentProducts = await loadRowsInBatches<MarketplaceProductRow>(missingParentIds, async (batchIds) => {
                 const { data, error } = await adminClient
                     .from('products')
-                    .select('id, parent_product_id, name, sku, description, price, cost_price, currency, unit, category_id, image_url, created_at')
+                    .select('id, parent_product_id, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
                     .eq('workspace_id', context.workspace.id)
                     .eq('is_deleted', false)
                     .eq('is_service', false)

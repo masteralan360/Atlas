@@ -41,26 +41,26 @@ describe('agent product selection', () => {
         const excludedCategoryIds = getAgentExcludedCategoryIds([baseAgent], [baseExclusion], 'user-1')
 
         expect(excludedCategoryIds).toEqual(new Set(['restricted-category']))
-        expect(canSelectProductForExcludedCategories({ categoryId: 'restricted-category' }, excludedCategoryIds)).toBe(false)
+        expect(canSelectProductForExcludedCategories({ categoryIds: ['restricted-category'] }, excludedCategoryIds)).toBe(false)
     })
 
     it('does not apply an agent exclusion to another user or to uncategorized products', () => {
         const excludedCategoryIds = getAgentExcludedCategoryIds([baseAgent], [baseExclusion], 'another-user')
 
         expect(excludedCategoryIds.size).toBe(0)
-        expect(canSelectProductForExcludedCategories({ categoryId: null }, new Set(['restricted-category']))).toBe(true)
+        expect(canSelectProductForExcludedCategories({ categoryIds: [] }, new Set(['restricted-category']))).toBe(true)
     })
 
     it('filters only products in explicitly excluded categories', () => {
         const products = [
-            { id: 'restricted', categoryId: 'restricted-category' },
-            { id: 'allowed', categoryId: 'allowed-category' },
-            { id: 'uncategorized', categoryId: null }
+            { id: 'restricted', categoryIds: ['restricted-category'] },
+            { id: 'allowed', categoryIds: ['allowed-category'] },
+            { id: 'uncategorized', categoryIds: [] }
         ]
 
         expect(filterSelectableProducts(products, new Set(['restricted-category']))).toEqual([
-            { id: 'allowed', categoryId: 'allowed-category' },
-            { id: 'uncategorized', categoryId: null }
+            { id: 'allowed', categoryIds: ['allowed-category'] },
+            { id: 'uncategorized', categoryIds: [] }
         ])
     })
 })

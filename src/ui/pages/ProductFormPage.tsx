@@ -167,6 +167,8 @@ import {
     saveProductFormInitializationRules,
 } from '@/lib/productFormInitialization'
 import { ProductFormInitializationRulesDialog } from '@/ui/components/products/ProductFormInitializationRulesDialog'
+import { ProductCategoryMultiSelect } from '@/ui/components/products/ProductCategoryMultiSelect'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 
 type ProductScannerTarget = 'none' | 'sku' | 'barcode' | 'variantSku'
 
@@ -186,7 +188,7 @@ type ProductFormData = {
     sku: string
     name: string
     description: string
-    categoryId: string | undefined
+    categoryIds: string[]
     price: string
     minimumSellingPrice: string
     costPrice: string
@@ -269,7 +271,7 @@ const emptyProductFormData: ProductFormData = {
     sku: '',
     name: '',
     description: '',
-    categoryId: undefined,
+    categoryIds: [],
     price: '',
     minimumSellingPrice: '',
     costPrice: '',
@@ -359,7 +361,7 @@ function mapProductToFormData(product: Product, hideCosts = false): ProductFormD
         sku: product.sku,
         name: product.name,
         description: product.description,
-        categoryId: product.categoryId || undefined,
+        categoryIds: getProductCategoryIds(product),
         price: String(product.price),
         minimumSellingPrice: product.minimumSellingPrice == null ? '' : String(product.minimumSellingPrice),
         // A restricted user must never receive an existing product cost in
@@ -1655,9 +1657,10 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
         setIsSaving(true)
 
         try {
-            const categoryName = formData.categoryId
-                ? categories.find((category) => category.id === formData.categoryId)?.name
-                : null
+            const categoryName = formData.categoryIds
+                .map((categoryId) => categories.find((category) => category.id === categoryId)?.name)
+                .filter((name): name is string => Boolean(name))
+                .join(', ') || null
             const storageName = formData.storageId
                 ? storages.find((storage) => storage.id === formData.storageId)?.name
                 : null
@@ -1691,7 +1694,7 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
                 unit: normalizeUnitCode(formData.unit),
                 category: categoryName || null,
                 storageName: storageName || undefined,
-                categoryId: formData.categoryId || null,
+                categoryIds: formData.categoryIds,
                 storageId: formData.storageId || null,
                 imageUrl: isProductImagePath(formData.imageUrl) ? formData.imageUrl : '',
                 price: isDynamicUnit(formData.unit)
@@ -2029,8 +2032,8 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
     const costPreview = effectiveCost == null ? null : formatCurrency(effectiveCost, formData.currency, features.iqd_display_preference)
     const marginValue = effectiveCost == null ? null : effectivePrice - effectiveCost
     const marginPreview = marginValue == null ? null : formatCurrency(marginValue, formData.currency, features.iqd_display_preference)
-    const selectedCategoryLabel = formData.categoryId
-        ? categories.find((category) => category.id === formData.categoryId)?.name || (t('categories.noCategory') || 'No category')
+    const selectedCategoryLabel = formData.categoryIds.length
+        ? formData.categoryIds.map((categoryId) => categories.find((category) => category.id === categoryId)?.name || categoryId).join(', ')
         : (t('categories.noCategory') || 'No category')
     const labelMixed = t('products.form.mixedStorages') || 'Mixed'
     const selectedStorageLabel = isEditing
@@ -2485,23 +2488,13 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
                                             <Tag className="h-4 w-4 text-primary/60" />
                                             {t('products.table.category')}
                                         </Label>
-                                        <Select
-                                            value={formData.categoryId || 'none'}
-                                            onValueChange={(value) => setFormData((current) => ({ ...current, categoryId: value === 'none' ? undefined : value }))}
+                                        <ProductCategoryMultiSelect
+                                            id="product-category"
+                                            categories={categories}
+                                            value={formData.categoryIds}
+                                            onChange={(categoryIds) => setFormData((current) => ({ ...current, categoryIds }))}
                                             disabled={isReadOnly}
-                                        >
-                                            <SelectTrigger id="product-category" className="h-12 rounded-xl border-border/80 bg-background/80 shadow-sm shadow-black/[0.03] transition-all hover:border-primary/45 hover:bg-background focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 dark:bg-background/50" allowViewer={true}>
-                                                <SelectValue placeholder={t('categories.noCategory')} />
-                                            </SelectTrigger>
-                                            <SelectContent>
-                                                <SelectItem value="none">{t('categories.noCategory')}</SelectItem>
-                                                {categories.map((category) => (
-                                                    <SelectItem key={category.id} value={category.id}>
-                                                        {category.name}
-                                                    </SelectItem>
-                                                ))}
-                                            </SelectContent>
-                                        </Select>
+                                        />
                                     </div>
                                     <div className="order-3 space-y-2 md:order-none md:col-start-1 md:row-start-2">
                                         <Label htmlFor="product-unit" className="flex items-center gap-2 font-bold">

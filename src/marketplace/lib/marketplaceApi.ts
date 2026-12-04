@@ -33,8 +33,8 @@ export interface MarketplaceProduct {
     price: number
     currency: string
     unit: string
-    category_id: string | null
-    category_name: string | null
+    category_ids: string[]
+    category_names: string[]
     image_url: string | null
     discount_price: number | null
     discount_type: string | null

@@ -47,7 +47,7 @@ import { AdditionalStorefrontsManager } from '@/ui/components/marketplace/Additi
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { Coins } from 'lucide-react'
 import type { IQDDisplayPreference, CurrencyCode, UserSelectableClinicalRegistryType } from '@/local-db/models'
-import { Settings as SettingsIcon, Database, Cloud, Trash2, RefreshCw, User, Copy, Check, CreditCard, Globe, Download, Upload, AlertCircle, Printer, Contact, Fingerprint, Store, ExternalLink, Usb, Bluetooth, CalendarClock, Menu, Table2, Crown, Loader2, PanelLeftOpen, PanelRightOpen, PanelLeftClose, CircleOff } from 'lucide-react'
+import { Settings as SettingsIcon, Database, Cloud, Trash2, RefreshCw, User, Copy, Check, CreditCard, Globe, Download, Upload, AlertCircle, Printer, Contact, Fingerprint, Store, ExternalLink, Usb, Bluetooth, Camera, CalendarClock, Menu, Table2, Crown, Loader2, PanelLeftOpen, PanelRightOpen, PanelLeftClose, CircleOff } from 'lucide-react'
 import { formatDate, formatDateTime, formatTime, cn, generateId, getHourDisplayPreference, setHourDisplayPreference, type HourDisplayPreference } from '@/lib/utils'
 import { useTheme } from '@/ui/components/theme-provider'
 import { Moon, Sun, Monitor, Unlock, Server, MessageSquare, Bell, MonitorPlay, Wifi } from 'lucide-react'
@@ -359,6 +359,7 @@ export function Settings() {
     const [databaseInjectionError, setDatabaseInjectionError] = useState<string | null>(null)
     const [isInjectingDatabase, setIsInjectingDatabase] = useState(false)
     const databaseInjectionInputRef = useRef<HTMLInputElement>(null)
+    const profilePictureCameraInputRef = useRef<HTMLInputElement>(null)
     const [thermalPrinterMessage, setThermalPrinterMessage] = useState<string | null>(null)
     const [showAllDetectedPrinters, setShowAllDetectedPrinters] = useState(false)
     const [marketplaceVisibility, setMarketplaceVisibility] = useState<'private' | 'public' | 'link_only'>(features.visibility || 'private')
@@ -1708,11 +1709,13 @@ export function Settings() {
         }
     }
 
-    const handleProfilePictureUpload = async () => {
+    const handleProfilePictureUpload = async (imageFile?: File) => {
         if (!user?.id || !user?.workspaceId) return
 
         try {
-            const targetPath = await platformService.pickAndSaveImage(user.workspaceId, 'profile-images', 'profile-image')
+            const targetPath = imageFile
+                ? await platformService.saveImageFile(imageFile, user.workspaceId, 'profile-images', 'profile-image')
+                : await platformService.pickAndSaveImage(user.workspaceId, 'profile-images', 'profile-image')
             if (!targetPath) return
 
             // 4. Update Supabase profile
@@ -1770,6 +1773,12 @@ export function Settings() {
                 showActionError(error, t('mediaUpload.errors.upload_failed'))
             }
         }
+    }
+
+    const handleProfilePictureCameraCapture = (event: ChangeEvent<HTMLInputElement>) => {
+        const imageFile = event.currentTarget.files?.[0]
+        event.currentTarget.value = ''
+        if (imageFile) void handleProfilePictureUpload(imageFile)
     }
 
     const handleRemoveProfilePicture = async () => {
@@ -2644,11 +2653,29 @@ export function Settings() {
                                         )}
                                     </div>
                                     <div className="flex flex-col gap-2">
-                                        <div className="flex gap-2">
-                                            <Button variant="outline" size="sm" onClick={handleProfilePictureUpload} className="gap-2">
+                                        <div className="flex flex-wrap gap-2">
+                                            <Button variant="outline" size="sm" onClick={() => void handleProfilePictureUpload()} className="gap-2">
                                                 <ImageIcon className="w-4 h-4" />
                                                 {t('settings.profile.change_picture') || 'Change Picture'}
                                             </Button>
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => profilePictureCameraInputRef.current?.click()}
+                                                className="gap-2"
+                                            >
+                                                <Camera className="w-4 h-4" />
+                                                {t('settings.profile.take_photo') || 'Take Photo'}
+                                            </Button>
+                                            <input
+                                                ref={profilePictureCameraInputRef}
+                                                type="file"
+                                                accept="image/*"
+                                                capture="user"
+                                                className="hidden"
+                                                onChange={handleProfilePictureCameraCapture}
+                                            />
                                             {user?.profileUrl && (
                                                 <Button
                                                     variant="ghost"

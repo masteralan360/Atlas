@@ -46,6 +46,7 @@ import {
     type StockBatchSourcePositionAvailability
 } from '@/local-db'
 import { ACTIVITIES_VIRTUAL_STORAGE_ID, isService, SERVICES_VIRTUAL_STORAGE_ID } from '@/lib/catalogItem'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 import { getPersistedSalesOrderItemStorageId } from '@/lib/salesOrderLineStorage'
 import { isBelowMinimumSellingPrice } from '@/lib/minimumSellingPrice'
 import { isPosPaymentTypeAllowed, getPosCheckoutRoute, shouldShowPosLoanPaymentOption, type PosPaymentType } from '@/lib/posPaymentPolicy'
@@ -1544,9 +1545,9 @@ export function POS() {
 
             if (selectedCategory !== 'all') {
                 if (selectedCategory === 'none') {
-                    return matchesSearch && !p.categoryId
+                    return matchesSearch && getProductCategoryIds(p).length === 0
                 }
-                return matchesSearch && p.categoryId === selectedCategory
+                return matchesSearch && getProductCategoryIds(p).includes(selectedCategory)
             }
             return matchesSearch
         }).sort((left, right) => (left.name || '').localeCompare(right.name || ''))

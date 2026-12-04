@@ -68,6 +68,7 @@ const CUSTOM_RECOVERY_TYPES = new Set<OfflineMutation['entityType']>([
 const SINGLE_ROW_RECOVERY_TYPES = new Set<OfflineMutation['entityType']>([
     'products',
     'product_barcodes',
+    'product_categories',
     'categories',
     'units',
     'product_discounts',

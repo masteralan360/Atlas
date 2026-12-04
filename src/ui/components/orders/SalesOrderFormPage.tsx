@@ -66,6 +66,7 @@ import {
     useStorages,
     type BusinessPartner,
     type CurrencyCode,
+    type Product,
     type InstallmentFrequency,
     type OrderAdjustment,
     type SalesOrder,
@@ -1306,7 +1307,7 @@ export function SalesOrderFormPage({
             }))
     }
 
-    const selectProductForItem = (clientId: string, product: typeof products[number]) => {
+    const selectProductForItem = (clientId: string, product: Product) => {
         updateItem(clientId, {
             productId: product.id,
             productSearch: product.name,

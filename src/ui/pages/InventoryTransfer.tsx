@@ -1004,9 +1004,9 @@ export default function InventoryTransfer() {
           return { row, product };
         })
         .filter(
-          (
-            entry,
-          ): entry is { row: (typeof inventory)[number]; product: Product } =>
+            (
+              entry,
+            ): entry is { row: (typeof inventory)[number]; product: (typeof products)[number] } =>
             !!entry,
         )
         .sort((left, right) =>

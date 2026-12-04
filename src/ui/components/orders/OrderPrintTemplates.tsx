@@ -242,14 +242,11 @@ function buildOrderItemRows(items: Array<{ id: string; productId: string; produc
 }
 
 function getOrderAdjustmentRowLabel(t: TFunction<'translation', undefined>, adjustment: OrderAdjustment) {
-    const rowLabel = isPostReturnOrderAdjustment(adjustment)
-        ? t('orders.adjustments.postReturn.printRow', { defaultValue: 'Post-return adjustment' })
-        : t('orders.adjustments.printRow', { defaultValue: 'Order adjustment' })
     const typeLabel = adjustment.type === 'addition'
         ? t('orders.adjustments.addition', { defaultValue: 'Addition (+)' })
         : t('orders.adjustments.deduction', { defaultValue: 'Deduction (−)' })
 
-    return `${rowLabel} — ${adjustment.name} (${typeLabel})`
+    return `${adjustment.name} (${typeLabel})`
 }
 
 function formatSignedOrderAdjustment(adjustment: OrderAdjustment, currency: string, iqdPreference: IQDDisplayPreference) {

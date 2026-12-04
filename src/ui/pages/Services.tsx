@@ -14,6 +14,7 @@ import { getProductImageDisplayUrl } from '@/lib/productImageStorage'
 import { formatCurrency } from '@/lib/utils'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { usePaginationBounds, usePaginationState } from '@/hooks/usePaginationState'
+import { getProductCategoryIds } from '@/local-db/productCategories'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { DeleteConfirmationModal } from '@/ui/components/DeleteConfirmationModal'
@@ -151,7 +152,7 @@ export function Services() {
                                     <div className="min-w-0 flex-1">
                                         <div className="flex items-center gap-2"><span className="truncate font-semibold">{service.name}</span><span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-primary">{t('services.badge')}</span></div>
                                         <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
-                                            <span className="truncate">{categories.find((category) => category.id === service.categoryId)?.name || t('categories.noCategory')}</span>
+                                            <span className="truncate">{getProductCategoryIds(service).map((categoryId) => categories.find((category) => category.id === categoryId)?.name || categoryId).join(', ') || t('categories.noCategory')}</span>
                                             {service.sku && <span className="font-mono text-xs">{t('products.table.sku')}: {service.sku}</span>}
                                         </div>
                                     </div>

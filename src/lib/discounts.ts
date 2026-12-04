@@ -207,14 +207,15 @@ export function resolveActiveDiscountForPriceContext(input: {
         return toResolvedActiveDiscount(input.product.id, productDiscount, 'product', input.context)
     }
 
-    if (!input.product.categoryId) {
+    const productCategoryIds = [...new Set(input.product.categoryIds ?? [])]
+    if (productCategoryIds.length === 0) {
         return null
     }
 
     const categoryDiscount = pickNewestDiscount(
         input.categoryDiscounts.filter((discount) => (
             !discount.isDeleted
-            && discount.categoryId === input.product.categoryId
+            && productCategoryIds.includes(discount.categoryId)
             // Category fixed amounts predate Price Books and are denominated in
             // the native product currency. Do not reinterpret them in another
             // currency; percentage category rules remain currency-agnostic.

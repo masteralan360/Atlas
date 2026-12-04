@@ -24,6 +24,7 @@ const SALES_AGENT_COMMISSIONS_FRESHNESS_TABLES = [
     'agent_commission_plans',
     'sales_order_agent_assignments',
     'sales_orders',
+    'price_books',
     'agents',
     'business_partners'
 ] as const

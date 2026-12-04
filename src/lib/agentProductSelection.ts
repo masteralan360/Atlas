@@ -1,6 +1,6 @@
 import type { Agent, AgentExcludedCategory, Product } from '@/local-db/models'
 
-type CategorizedProduct = Pick<Product, 'categoryId'>
+type CategorizedProduct = Pick<Product, 'categoryIds'>
 
 /**
  * Returns the effective exclusions for a user linked to an agent. Agent status
@@ -36,7 +36,7 @@ export function canSelectProductForExcludedCategories(
     product: CategorizedProduct,
     excludedCategoryIds: ReadonlySet<string>
 ): boolean {
-    return !product.categoryId || !excludedCategoryIds.has(product.categoryId)
+    return !(product.categoryIds ?? []).some((categoryId) => excludedCategoryIds.has(categoryId))
 }
 
 export function filterSelectableProducts<T extends CategorizedProduct>(
