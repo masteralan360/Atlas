@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useState } from 'react'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
-import { ArrowDownLeft, ArrowUpRight, Ban, HandCoins, Printer, RotateCcw, Search, ShieldCheck } from 'lucide-react'
+import { ArrowDownLeft, ArrowUpRight, Ban, ChevronDown, ChevronRight, CornerDownRight, HandCoins, Printer, RotateCcw, Search, ShieldCheck } from 'lucide-react'
 import { useLocation } from 'wouter'
 import { useTranslation } from 'react-i18next'
 
@@ -24,6 +24,7 @@ import {
     useLockedPaymentSourceKeys,
     useFinancialTransactionVoids,
     usePaymentObligations,
+    usePartnerSettlementOperations,
     usePaymentTransactions,
     useWorkspaceContacts,
     voidFinancialTransaction,
@@ -32,6 +33,7 @@ import {
     type PaymentObligation,
     type PaymentTransaction,
     type PaymentTransactionDirection,
+    type PartnerSettlementOperation,
     type PartnerSettlementProgress
 } from '@/local-db'
 import { isDateInDateRange } from '@/lib/dateRangeFilters'
@@ -65,6 +67,7 @@ import { DateRangeFilters } from '@/ui/components/DateRangeFilters'
 import { DateRangeBadge } from '@/ui/components/DateRangeBadge'
 import { SettlementDialog } from '@/ui/components/payments/SettlementDialog'
 import { PartnerSettlementDialog } from '@/ui/components/payments/PartnerSettlementDialog'
+import { SettlementOperationPrintTemplate, type SettlementOperationPrintData } from '@/ui/components/payments/SettlementOperationPrintTemplate'
 import { PaymentReversalDialog, type PaymentReversalDialogInput } from '@/ui/components/payments/PaymentReversalDialog'
 import {
     FinancialTransactionVoidDialog,
@@ -253,6 +256,51 @@ function collapseTransactionsBySource(
     return collapsed
 }
 
+type PaymentTransactionTableRow =
+    | { kind: 'transaction'; transaction: PaymentTransaction }
+    | { kind: 'settlement'; operation: PartnerSettlementOperation; transactions: PaymentTransaction[] }
+
+function groupTransactionsBySettlementOperation(
+    transactions: PaymentTransaction[],
+    operations: PartnerSettlementOperation[]
+): PaymentTransactionTableRow[] {
+    const operationsById = new Map(operations.map((operation) => [operation.id, operation]))
+    const childrenByOperationId = new Map<string, PaymentTransaction[]>()
+    const standaloneTransactions: PaymentTransaction[] = []
+
+    transactions.forEach((transaction) => {
+        const operationId = transaction.settlementOperationId
+        if (!operationId || !operationsById.has(operationId)) {
+            standaloneTransactions.push(transaction)
+            return
+        }
+
+        const children = childrenByOperationId.get(operationId) || []
+        children.push(transaction)
+        childrenByOperationId.set(operationId, children)
+    })
+
+    const rows: PaymentTransactionTableRow[] = [
+        ...standaloneTransactions.map((transaction) => ({ kind: 'transaction' as const, transaction })),
+        ...Array.from(childrenByOperationId.entries()).flatMap(([operationId, children]) => {
+            const operation = operationsById.get(operationId)
+            return operation
+                ? [{ kind: 'settlement' as const, operation, transactions: children }]
+                : []
+        })
+    ]
+
+    return rows.sort((left, right) => {
+        const leftDate = left.kind === 'settlement' ? left.operation.paidAt : left.transaction.paidAt
+        const rightDate = right.kind === 'settlement' ? right.operation.paidAt : right.transaction.paidAt
+        const dateCompare = rightDate.localeCompare(leftDate)
+        if (dateCompare !== 0) return dateCompare
+        const leftId = left.kind === 'settlement' ? left.operation.id : left.transaction.id
+        const rightId = right.kind === 'settlement' ? right.operation.id : right.transaction.id
+        return rightId.localeCompare(leftId)
+    })
+}
+
 function formatAmountSummary(
     rows: Array<{ amount: number; currency: string }>,
     iqdPreference: 'IQD' | 'د.ع'
@@ -305,9 +353,11 @@ export function Payments() {
     const [transactionToReverse, setTransactionToReverse] = useState<PaymentTransaction | null>(null)
     const [transactionToVoid, setTransactionToVoid] = useState<PaymentTransaction | null>(null)
     const [paymentTransactionPrintData, setPaymentTransactionPrintData] = useState<PaymentTransactionPrintData | null>(null)
+    const [settlementOperationPrintData, setSettlementOperationPrintData] = useState<SettlementOperationPrintData | null>(null)
     const [voidingTransactionId, setVoidingTransactionId] = useState<string | null>(null)
     const [isVoidAuditOpen, setIsVoidAuditOpen] = useState(false)
     const [isPartnerSettlementOpen, setIsPartnerSettlementOpen] = useState(false)
+    const [collapsedSettlementOperationIds, setCollapsedSettlementOperationIds] = useState<Set<string>>(() => new Set())
 
     useEffect(() => {
         localStorage.setItem(PAYMENT_PAGE_SIZE_STORAGE_KEY, String(pagination.pageSize))
@@ -322,6 +372,7 @@ export function Payments() {
         .filter(Boolean)
         .join(' · '), [workspaceContacts])
     const paymentTransactionPrintTitle = printT('payments.transactionPrint.title', { defaultValue: 'Payment Transaction' })
+    const settlementOperationPrintTitle = printT('payments.settlementPrint.title', { defaultValue: 'Settlement Operation' })
 
     const settlementAction = useMemo(() => {
         if (activeTab === 'payable') {
@@ -357,6 +408,7 @@ export function Payments() {
     const lockedSourceKeys = useLockedPaymentSourceKeys(workspaceId, sourceFilter)
 
     const allTransactions = usePaymentTransactions(workspaceId, { includeReversals: true })
+    const settlementOperations = usePartnerSettlementOperations(workspaceId)
     const financialVoidAudits = useFinancialTransactionVoids(user?.role === 'admin' ? workspaceId : undefined)
 
     const reversalAmountsByTransactionId = useMemo(
@@ -408,9 +460,13 @@ export function Payments() {
         ),
         [customDates, dateFilterDayBoundary, dateRange, filteredTransactions, latestUnreversedBySource]
     )
-    const transactionsPageCount = Math.max(1, Math.ceil(visibleTransactions.length / pagination.pageSize))
+    const transactionTableRows = useMemo(
+        () => groupTransactionsBySettlementOperation(visibleTransactions, settlementOperations),
+        [settlementOperations, visibleTransactions]
+    )
+    const transactionsPageCount = Math.max(1, Math.ceil(transactionTableRows.length / pagination.pageSize))
     const transactionsCurrentPage = clampPaginationPage(pagination.pages.transactions, transactionsPageCount)
-    const paginatedTransactions = visibleTransactions.slice(
+    const paginatedTransactionRows = transactionTableRows.slice(
         (transactionsCurrentPage - 1) * pagination.pageSize,
         transactionsCurrentPage * pagination.pageSize
     )
@@ -449,6 +505,32 @@ export function Payments() {
         }
     }, [features.iqd_display_preference, features.logo_url, i18n, paymentTransactionPrintData, printContactLine, printLang, workspaceId, workspaceName])
 
+    const settlementOperationPrintPreview = useMemo<TemplatePreview | undefined>(() => {
+        if (!settlementOperationPrintData) return undefined
+        return {
+            fields: [],
+            page: { widthMm: 210, heightMm: 297 },
+            createElement: (_fields, _effectiveId, printLangOverride) => {
+                const effectivePrintLang = printLangOverride || printLang
+                const tPrint = i18n.getFixedT(effectivePrintLang)
+                return <SettlementOperationPrintTemplate
+                    data={settlementOperationPrintData}
+                    workspaceName={workspaceName || workspaceId || 'Atlas'}
+                    logoUrl={features.logo_url}
+                    contactLine={printContactLine}
+                    printLang={effectivePrintLang}
+                    iqdPreference={features.iqd_display_preference}
+                    operationMethodLabel={paymentMethodLabel(settlementOperationPrintData.operation.paymentMethod, tPrint)}
+                    sourceLabelFor={(transaction) => sourceTypeLabel(transaction.sourceType, tPrint, transaction.metadata)}
+                    methodLabelFor={(transaction) => paymentMethodLabel(transaction.paymentMethod, tPrint)}
+                />
+            },
+            buildPdf: (element, printLangOverride) => generateTemplatePdf({
+                element, format: 'a4', printLang: printLangOverride || printLang
+            })
+        }
+    }, [features.iqd_display_preference, features.logo_url, i18n, printContactLine, printLang, settlementOperationPrintData, workspaceId, workspaceName])
+
     const handlePrintPaymentTransaction = (
         transaction: PaymentTransaction,
         displayAmount: number,
@@ -469,6 +551,20 @@ export function Payments() {
                 reversedAmount: reversalState.reversedAmount,
                 remainingAmount: reversalState.remainingAmount
             } : null,
+            asOf: new Date().toISOString()
+        })
+    }
+
+    const handlePrintSettlementOperation = (operation: PartnerSettlementOperation) => {
+        const transactions = allTransactions
+            .filter((transaction) => transaction.settlementOperationId === operation.id && !transaction.isDeleted)
+            .sort((left, right) => left.paidAt.localeCompare(right.paidAt)
+                || left.createdAt.localeCompare(right.createdAt)
+                || left.id.localeCompare(right.id))
+
+        setSettlementOperationPrintData({
+            operation,
+            transactions,
             asOf: new Date().toISOString()
         })
     }
@@ -635,6 +731,128 @@ export function Payments() {
         } finally {
             setVoidingTransactionId(null)
         }
+    }
+
+    const renderTransactionRow = (item: PaymentTransaction, nested = false) => {
+        const isReversal = !!item.reversalOfTransactionId
+        const reversedAmount = reversalAmountsByTransactionId.get(item.id) || 0
+        const hasPartialReversal = !isReversal && reversedAmount > 0.000001 && !fullyReversedIds.has(item.id)
+        const isReversed = fullyReversedIds.has(item.id)
+        const isLockedSource = lockedSourceKeys.has(getPaymentSourceKey(item))
+        const isLatestUnreversed = latestUnreversedBySource.get(getPaymentSourceKey(item))?.id === item.id
+        const canReverse = !isReversal && !isReversed && !isLockedSource && isLatestUnreversed && isReversiblePaymentSourceType(item.sourceType)
+        const canVoid = user?.role === 'admin'
+            && !isLockedSource
+            && isFinancialVoidSourceSupported(item)
+        const displayAmount = isReversal
+            ? (item.direction === 'incoming' ? item.amount : -item.amount)
+            : item.amount
+        const printStatus: PaymentTransactionPrintStatus = isReversal
+            ? 'reversal'
+            : hasPartialReversal
+                ? 'partialReversal'
+                : isLockedSource
+                    ? 'locked'
+                    : isReversed
+                        ? 'reversed'
+                        : 'posted'
+
+        return (
+            <TableRow key={item.id} className={nested ? 'bg-muted/10 hover:bg-muted/20' : undefined}>
+                <TableCell>
+                    <span className="inline-flex items-center gap-1.5">
+                        {nested ? <CornerDownRight className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" /> : null}
+                        {formatDateTime(item.paidAt)}
+                    </span>
+                </TableCell>
+                <TableCell className={nested ? 'ps-8' : undefined}>{sourceTypeLabel(item.sourceType, t, item.metadata)}</TableCell>
+                <TableCell className="font-medium">{item.referenceLabel || item.sourceRecordId}</TableCell>
+                <TableCell>{item.counterpartyName || '—'}</TableCell>
+                <TableCell>
+                    <span className={cn(
+                        'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide',
+                        isReversal
+                            ? 'border-violet-200 bg-violet-50 text-violet-700'
+                            : item.direction === 'incoming'
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                : 'border-amber-200 bg-amber-50 text-amber-700'
+                    )}>
+                        {isReversal ? <RotateCcw className="h-3 w-3" /> : item.direction === 'incoming' ? <ArrowDownLeft className="h-3 w-3" /> : <ArrowUpRight className="h-3 w-3" />}
+                        {isReversal
+                            ? item.direction === 'incoming'
+                                ? t('paymentReversal.cashReturned', { defaultValue: 'Cash returned' })
+                                : t('paymentReversal.cashRestored', { defaultValue: 'Cash restored' })
+                            : item.direction === 'incoming'
+                                ? t('payments.filters.incoming', { defaultValue: 'Incoming' })
+                                : t('payments.filters.outgoing', { defaultValue: 'Outgoing' })}
+                    </span>
+                </TableCell>
+                <TableCell>
+                    {displayAmount < 0 ? '-' : ''}
+                    {formatCurrency(Math.abs(displayAmount), item.currency, features.iqd_display_preference)}
+                </TableCell>
+                <TableCell>{paymentMethodLabel(item.paymentMethod, t)}</TableCell>
+                <TableCell className="max-w-[240px] truncate">{item.note || '—'}</TableCell>
+                <TableCell>
+                    <span className={cn(
+                        'inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide',
+                        isReversal || hasPartialReversal
+                            ? 'border-amber-200 bg-amber-50 text-amber-700'
+                            : isLockedSource
+                                ? 'border-slate-300 bg-slate-100 text-slate-700'
+                                : isReversed
+                                    ? 'border-slate-200 bg-slate-50 text-slate-700'
+                                    : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    )}>
+                        {isReversal
+                            ? t('payments.status.reversal', { defaultValue: 'Reversal' })
+                            : hasPartialReversal
+                                ? t('payments.status.partialReversal', { defaultValue: 'Partially reversed' })
+                                : isLockedSource
+                                    ? t('payments.status.locked', { defaultValue: 'Locked' })
+                                    : isReversed
+                                        ? t('payments.status.reversed', { defaultValue: 'Reversed' })
+                                        : t('payments.status.posted', { defaultValue: 'Posted' })}
+                    </span>
+                </TableCell>
+                <TableCell className="text-end">
+                    <div className="flex justify-end gap-2">
+                        <Button variant="outline" size="sm" onClick={() => handlePrintPaymentTransaction(item, displayAmount, printStatus)}>
+                            <Printer className="me-1 h-3.5 w-3.5" />
+                            {t('common.print', { defaultValue: 'Print' })}
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={() => setLocation(getPaymentTransactionRoutePath(item))}>
+                            {t('common.view', { defaultValue: 'View' })}
+                        </Button>
+                        {canReverse ? (
+                            <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => setTransactionToReverse(item)}
+                                disabled={reversingTransactionId === item.id}
+                            >
+                                <RotateCcw className="ms-1 h-3.5 w-3.5" />
+                                {t('payments.actions.reverse')}
+                            </Button>
+                        ) : null}
+                        {canVoid ? (
+                            <UiAccessGate>
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => setTransactionToVoid(item)}
+                                    disabled={voidingTransactionId === item.id}
+                                    className="border-destructive/30 text-destructive hover:bg-destructive/5 hover:text-destructive"
+                                >
+                                    <Ban className="me-1.5 h-3.5 w-3.5" />
+                                    {t('financialVoid.action')}
+                                </Button>
+                            </UiAccessGate>
+                        ) : null}
+                    </div>
+                </TableCell>
+            </TableRow>
+        )
     }
 
     if (!hasPaymentsSurface) {
@@ -911,7 +1129,7 @@ export function Payments() {
                             <div className="ms-auto flex flex-wrap items-center justify-end gap-3">
                                 <AppPagination
                                     currentPage={transactionsCurrentPage}
-                                    totalCount={visibleTransactions.length}
+                                    totalCount={transactionTableRows.length}
                                     pageCount={transactionsPageCount}
                                     pageSize={pagination.pageSize}
                                     onPageChange={(page) => pagination.setPage('transactions', page)}
@@ -955,129 +1173,115 @@ export function Payments() {
                                     </TableRow>
                                 </TableHeader>
                                 <TableBody>
-                                    {visibleTransactions.length === 0 ? (
+                                    {transactionTableRows.length === 0 ? (
                                         <TableRow>
                                             <TableCell colSpan={10} className="py-12 text-center text-muted-foreground">
                                                 {t('payments.noTransactions', { defaultValue: 'No transactions match the current filters.' })}
                                             </TableCell>
                                         </TableRow>
-                                    ) : paginatedTransactions.map((item) => {
-                                        const isReversal = !!item.reversalOfTransactionId
-                                        const reversedAmount = reversalAmountsByTransactionId.get(item.id) || 0
-                                        const hasPartialReversal = !isReversal && reversedAmount > 0.000001 && !fullyReversedIds.has(item.id)
-                                        const isReversed = fullyReversedIds.has(item.id)
-                                        const isLockedSource = lockedSourceKeys.has(getPaymentSourceKey(item))
-                                        const isLatestUnreversed = latestUnreversedBySource.get(getPaymentSourceKey(item))?.id === item.id
-                                        const canReverse = !isReversal && !isReversed && !isLockedSource && isLatestUnreversed && isReversiblePaymentSourceType(item.sourceType)
-                                        const canVoid = user?.role === 'admin'
-                                            && !isLockedSource
-                                            && isFinancialVoidSourceSupported(item)
-                                        const displayAmount = isReversal
-                                            ? (item.direction === 'incoming' ? item.amount : -item.amount)
-                                            : item.amount
-                                        const printStatus: PaymentTransactionPrintStatus = isReversal
-                                            ? 'reversal'
-                                            : hasPartialReversal
-                                                ? 'partialReversal'
-                                                : isLockedSource
-                                                    ? 'locked'
-                                                    : isReversed
-                                                        ? 'reversed'
-                                                        : 'posted'
+                                    ) : paginatedTransactionRows.flatMap((row) => {
+                                        if (row.kind === 'transaction') {
+                                            return [renderTransactionRow(row.transaction)]
+                                        }
 
-                                        return (
-                                            <TableRow key={item.id}>
-                                                <TableCell>{formatDateTime(item.paidAt)}</TableCell>
-                                                <TableCell>{sourceTypeLabel(item.sourceType, t, item.metadata)}</TableCell>
-                                                <TableCell className="font-medium">{item.referenceLabel || item.sourceRecordId}</TableCell>
-                                                <TableCell>{item.counterpartyName || '—'}</TableCell>
+                                        const { operation, transactions } = row
+                                        const isExpanded = !collapsedSettlementOperationIds.has(operation.id)
+                                        const totalsByCurrency = new Map<string, number>()
+                                        transactions.forEach((transaction) => {
+                                            totalsByCurrency.set(
+                                                transaction.currency,
+                                                (totalsByCurrency.get(transaction.currency) || 0) + Math.abs(Number(transaction.amount || 0))
+                                            )
+                                        })
+                                        const totalText = Array.from(totalsByCurrency.entries())
+                                            .sort(([left], [right]) => left.localeCompare(right))
+                                            .map(([currency, amount]) => formatCurrency(amount, currency, features.iqd_display_preference))
+                                            .join(' • ')
+                                        const statusTone = operation.status === 'completed'
+                                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                            : operation.status === 'partial' || operation.status === 'failed'
+                                                ? 'border-amber-200 bg-amber-50 text-amber-700'
+                                                : 'border-blue-200 bg-blue-50 text-blue-700'
+
+                                        return [
+                                            <TableRow key={`settlement-${operation.id}`} className="bg-muted/40 hover:bg-muted/50">
+                                                <TableCell>{formatDateTime(operation.paidAt)}</TableCell>
+                                                <TableCell>
+                                                    <Button
+                                                        type="button"
+                                                        variant="ghost"
+                                                        size="sm"
+                                                        className="h-auto justify-start gap-2 px-1 py-1 text-start font-semibold"
+                                                        aria-expanded={isExpanded}
+                                                        aria-label={t(isExpanded ? 'payments.collapseSettlement' : 'payments.expandSettlement', {
+                                                            partner: operation.partnerNameSnapshot,
+                                                            defaultValue: isExpanded
+                                                                ? 'Collapse settlement payments for {{partner}}'
+                                                                : 'Expand settlement payments for {{partner}}'
+                                                        })}
+                                                        onClick={() => setCollapsedSettlementOperationIds((current) => {
+                                                            const next = new Set(current)
+                                                            if (next.has(operation.id)) next.delete(operation.id)
+                                                            else next.add(operation.id)
+                                                            return next
+                                                        })}
+                                                    >
+                                                        {isExpanded
+                                                            ? <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" />
+                                                            : <ChevronRight className="h-4 w-4 shrink-0" aria-hidden="true" />}
+                                                        <HandCoins className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+                                                        <span>{t('partnerSettlement.settleBalance', { defaultValue: 'Settle Balance' })}</span>
+                                                    </Button>
+                                                </TableCell>
+                                                <TableCell className="font-medium">
+                                                    {t('payments.settlementChildCount', {
+                                                        count: transactions.length,
+                                                        defaultValue: '{{count}} linked payments'
+                                                    })}
+                                                </TableCell>
+                                                <TableCell>{operation.partnerNameSnapshot}</TableCell>
                                                 <TableCell>
                                                     <span className={cn(
                                                         'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide',
-                                                        isReversal
-                                                            ? 'border-violet-200 bg-violet-50 text-violet-700'
-                                                            : item.direction === 'incoming'
-                                                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                                                : 'border-amber-200 bg-amber-50 text-amber-700'
+                                                        operation.direction === 'incoming'
+                                                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                                            : 'border-amber-200 bg-amber-50 text-amber-700'
                                                     )}>
-                                                        {isReversal ? <RotateCcw className="h-3 w-3" /> : item.direction === 'incoming' ? <ArrowDownLeft className="h-3 w-3" /> : <ArrowUpRight className="h-3 w-3" />}
-                                                        {isReversal
-                                                            ? item.direction === 'incoming'
-                                                                ? t('paymentReversal.cashReturned', { defaultValue: 'Cash returned' })
-                                                                : t('paymentReversal.cashRestored', { defaultValue: 'Cash restored' })
-                                                            : item.direction === 'incoming'
-                                                                ? t('payments.filters.incoming', { defaultValue: 'Incoming' })
-                                                                : t('payments.filters.outgoing', { defaultValue: 'Outgoing' })}
+                                                        {operation.direction === 'incoming'
+                                                            ? <ArrowDownLeft className="h-3 w-3" aria-hidden="true" />
+                                                            : <ArrowUpRight className="h-3 w-3" aria-hidden="true" />}
+                                                        {operation.direction === 'incoming'
+                                                            ? t('payments.collect', { defaultValue: 'Collect' })
+                                                            : t('payments.pay', { defaultValue: 'Pay' })}
                                                     </span>
                                                 </TableCell>
-                                                <TableCell>
-                                                    {displayAmount < 0 ? '-' : ''}
-                                                    {formatCurrency(Math.abs(displayAmount), item.currency, features.iqd_display_preference)}
-                                                </TableCell>
-                                                <TableCell>{paymentMethodLabel(item.paymentMethod, t)}</TableCell>
-                                                <TableCell className="max-w-[240px] truncate">{item.note || '—'}</TableCell>
+                                                <TableCell>{totalText || '—'}</TableCell>
+                                                <TableCell>{paymentMethodLabel(operation.paymentMethod, t)}</TableCell>
+                                                <TableCell className="max-w-[240px] truncate">{operation.note || '—'}</TableCell>
                                                 <TableCell>
                                                     <span className={cn(
                                                         'inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide',
-                                                        isReversal
-                                                            ? 'border-amber-200 bg-amber-50 text-amber-700'
-                                                            : hasPartialReversal
-                                                                ? 'border-amber-200 bg-amber-50 text-amber-700'
-                                                            : isLockedSource
-                                                                ? 'border-slate-300 bg-slate-100 text-slate-700'
-                                                            : isReversed
-                                                                ? 'border-slate-200 bg-slate-50 text-slate-700'
-                                                                : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                                        statusTone
                                                     )}>
-                                                        {isReversal 
-                                                            ? t('payments.status.reversal', { defaultValue: 'Reversal' }) 
-                                                            : hasPartialReversal
-                                                                ? t('payments.status.partialReversal', { defaultValue: 'Partially reversed' })
-                                                            : isLockedSource 
-                                                                ? t('payments.status.locked', { defaultValue: 'Locked' }) 
-                                                                : isReversed 
-                                                                    ? t('payments.status.reversed', { defaultValue: 'Reversed' }) 
-                                                                    : t('payments.status.posted', { defaultValue: 'Posted' })}
+                                                        {t(`payments.settlementStatus.${operation.status}`, { defaultValue: operation.status })}
                                                     </span>
                                                 </TableCell>
                                                 <TableCell className="text-end">
-                                                    <div className="flex justify-end gap-2">
-                                                        <Button variant="outline" size="sm" onClick={() => handlePrintPaymentTransaction(item, displayAmount, printStatus)}>
+                                                    <div className="flex justify-end">
+                                                        <Button
+                                                            type="button"
+                                                            variant="outline"
+                                                            size="sm"
+                                                            onClick={() => handlePrintSettlementOperation(operation)}
+                                                        >
                                                             <Printer className="me-1 h-3.5 w-3.5" />
                                                             {t('common.print', { defaultValue: 'Print' })}
                                                         </Button>
-                                                        <Button variant="outline" size="sm" onClick={() => setLocation(getPaymentTransactionRoutePath(item))}>
-                                                            {t('common.view', { defaultValue: 'View' })}
-                                                        </Button>
-                                                        {canReverse ? (
-                                                            <Button
-                                                                variant="outline"
-                                                                size="sm"
-                                                                onClick={() => setTransactionToReverse(item)}
-                                                                disabled={reversingTransactionId === item.id}
-                                                            >
-                                                                <RotateCcw className="ms-1 h-3.5 w-3.5" />
-                                                                {t('payments.actions.reverse')}
-                                                            </Button>
-                                                        ) : null}
-                                                        {canVoid ? (
-                                                            <UiAccessGate>
-                                                                <Button
-                                                                    variant="outline"
-                                                                    size="sm"
-                                                                    onClick={() => setTransactionToVoid(item)}
-                                                                    disabled={voidingTransactionId === item.id}
-                                                                    className="border-destructive/30 text-destructive hover:bg-destructive/5 hover:text-destructive"
-                                                                >
-                                                                    <Ban className="me-1.5 h-3.5 w-3.5" />
-                                                                    {t('financialVoid.action')}
-                                                                </Button>
-                                                            </UiAccessGate>
-                                                        ) : null}
                                                     </div>
                                                 </TableCell>
-                                            </TableRow>
-                                        )
+                                            </TableRow>,
+                                            ...(isExpanded ? transactions.map((transaction) => renderTransactionRow(transaction, true)) : [])
+                                        ]
                                     })}
                                 </TableBody>
                                 </Table>
@@ -1156,6 +1360,25 @@ export function Payments() {
                     paymentTransactionPrintPreview.createElement({}, effectiveId, printLangOverride), printLangOverride
                 )}
                 onPreviewPrint={blob => printPdfBlob(blob, { title: paymentTransactionPrintTitle })}
+            /> : null}
+
+            {settlementOperationPrintData && settlementOperationPrintPreview ? <PrintFlow
+                module="payment"
+                isOpen
+                onClose={() => setSettlementOperationPrintData(null)}
+                onConfirm={() => setSettlementOperationPrintData(null)}
+                title={settlementOperationPrintTitle}
+                features={features}
+                workspaceName={workspaceName}
+                originId={settlementOperationPrintData.operation.id}
+                showSaveButton={false}
+                allowA4Document
+                templatePrimaryActionLabel={t('common.print', { defaultValue: 'Print' })}
+                templatePreview={settlementOperationPrintPreview}
+                pdfBuilder={async ({ effectiveId, printLangOverride }) => settlementOperationPrintPreview.buildPdf(
+                    settlementOperationPrintPreview.createElement({}, effectiveId, printLangOverride), printLangOverride
+                )}
+                onPreviewPrint={blob => printPdfBlob(blob, { title: settlementOperationPrintTitle })}
             /> : null}
 
             {workspaceId ? (

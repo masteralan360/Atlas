@@ -1677,6 +1677,39 @@ export function usePaymentTransactions(
   return useLiveCollection(visibleTransactions, Boolean(workspaceId) && transactions === undefined)
 }
 
+export function usePartnerSettlementOperations(workspaceId: string | undefined) {
+  const online = useNetworkStatus()
+  const operations = useLiveQuery(
+    () => (workspaceId
+      ? db.partner_settlement_operations
+        .where('workspaceId')
+        .equals(workspaceId)
+        .and((operation) => !operation.isDeleted)
+        .toArray()
+      : []),
+    [workspaceId]
+  )
+
+  useEffect(() => {
+    if (!online || !workspaceId || !shouldUseCloudBusinessData(workspaceId)) {
+      return
+    }
+
+    const hydration = acquireTableHydrationFromSupabase(
+      'partner_settlement_operations',
+      db.partner_settlement_operations,
+      workspaceId,
+      { includeDeleted: true }
+    )
+    void hydration.promise.catch((error) => {
+      console.error('[Payments] Failed to hydrate settlement operations', error)
+    })
+    return hydration.release
+  }, [online, workspaceId])
+
+  return useLiveCollection(operations, Boolean(workspaceId) && operations === undefined)
+}
+
 export function usePaymentObligations(workspaceId: string | undefined, filters: PaymentObligationFilterOptions = {}) {
   const online = useNetworkStatus()
   const filterKey = useMemo(

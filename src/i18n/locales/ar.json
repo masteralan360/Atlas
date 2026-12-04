@@ -7915,6 +7915,9 @@
     "pay": "دفع",
     "settlementRecorded": "تم تسجيل التسوية",
     "settlementFailed": "فشل تسجيل التسوية.",
+    "settlementChildCount": "{{count}} دفعة مرتبطة",
+    "expandSettlement": "توسيع دفعات تسوية {{partner}}",
+    "collapseSettlement": "طي دفعات تسوية {{partner}}",
     "reversed": "تم إلغاء المعاملة",
     "reverseFailed": "فشل إلغاء المعاملة.",
     "noOpenItems": "لا توجد بنود مفتوحة تطابق الفلاتر الحالية.",
@@ -7991,6 +7994,18 @@
       "reversed": "ملغاة",
       "posted": "منشورة",
       "locked": "مقفلة"
+    },
+    "settlementStatus": {
+      "in_progress": "قيد التنفيذ",
+      "completed": "مكتملة",
+      "partial": "جزئية",
+      "failed": "فشلت"
+    },
+    "settlementPrint": {
+      "title": "عملية التسوية",
+      "operationId": "معرّف التسوية",
+      "transactions": "معاملات التسوية",
+      "noTransactions": "لم تُسجّل معاملات ضمن هذه التسوية."
     },
     "transactionPrint": {
       "title": "معاملة دفع",

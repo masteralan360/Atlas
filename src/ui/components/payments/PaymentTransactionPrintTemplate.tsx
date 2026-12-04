@@ -36,6 +36,7 @@ export function PaymentTransactionPrintTemplate({ data, workspaceName, contactLi
   const lang = printLang.split('-')[0]
   const rtl = lang === 'ar' || lang === 'ku'
   const { transaction, displayAmount, status, reversalSummary, asOf } = data
+  const displayTransactionId = transaction.id.split('-')[0]
   const noteChunks = transaction.note?.trim() ? chunkText(transaction.note.trim(), 320, 900) : []
   const pages: Array<{ kind: 'first' | 'note'; note?: string }> = [
     { kind: 'first', note: noteChunks[0] },
@@ -67,7 +68,6 @@ export function PaymentTransactionPrintTemplate({ data, workspaceName, contactLi
     [t('payments.transactionPrint.paymentDate'), dateTime(transaction.paidAt)],
     [t('payments.table.source'), sourceLabel],
     [t('payments.table.reference'), transaction.referenceLabel?.trim() || null],
-    [t('payments.transactionPrint.sourceRecordId'), transaction.sourceRecordId],
     [t('payments.transactionPrint.sourceSubrecordId'), transaction.sourceSubrecordId?.trim() || null],
     [t('payments.table.direction'), directionLabel],
     [t('payments.table.method'), methodLabel],
@@ -84,7 +84,7 @@ export function PaymentTransactionPrintTemplate({ data, workspaceName, contactLi
             {resolvedLogo ? <img src={resolvedLogo} alt="" className="h-12 w-12 object-contain" /> : null}
             <div><div className="text-[17px] font-bold">{workspaceName}</div>{contactLine ? <div className="max-w-[100mm] break-words text-[9px] text-slate-500">{contactLine}</div> : null}<div className="text-[11px] text-slate-500">{t('payments.transactionPrint.title')}</div></div>
           </div>
-          <div className="text-end"><div className="text-[9px] uppercase text-slate-500">{t('directTransactions.voucher.transactionId')}</div><div className="max-w-[72mm] break-all text-[15px] font-bold">{transaction.id}</div></div>
+          <div className="text-end"><div className="text-[9px] uppercase text-slate-500">{t('directTransactions.voucher.transactionId')}</div><div className="max-w-[72mm] break-all text-[15px] font-bold">{displayTransactionId}</div></div>
         </header>
 
         {page.kind === 'first' ? <>
@@ -110,7 +110,7 @@ export function PaymentTransactionPrintTemplate({ data, workspaceName, contactLi
           </div>
         </div> : null}
         <div className="mt-7 flex justify-between border-t border-slate-200 pt-2 text-[8px] text-slate-500">
-          <span>{t('directTransactions.voucher.transactionId')}: {transaction.id}</span>
+          <span>{t('directTransactions.voucher.transactionId')}: {displayTransactionId}</span>
           <span>{t('directTransactions.voucher.asOf')}: {dateTime(asOf)} · {t('directTransactions.voucher.page', { page: index + 1, total: pages.length })}</span>
         </div>
       </footer>

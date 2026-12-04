@@ -4008,6 +4008,9 @@
     "pay": "Pay",
     "settlementRecorded": "Settlement recorded",
     "settlementFailed": "Failed to record settlement.",
+    "settlementChildCount": "{{count}} linked payments",
+    "expandSettlement": "Expand settlement payments for {{partner}}",
+    "collapseSettlement": "Collapse settlement payments for {{partner}}",
     "reversed": "Transaction reversed",
     "reverseFailed": "Failed to reverse transaction.",
     "noOpenItems": "No open items match the current filters.",
@@ -4084,6 +4087,18 @@
       "reversed": "Reversed",
       "posted": "Posted",
       "locked": "Locked"
+    },
+    "settlementStatus": {
+      "in_progress": "In progress",
+      "completed": "Completed",
+      "partial": "Partial",
+      "failed": "Failed"
+    },
+    "settlementPrint": {
+      "title": "Settlement Operation",
+      "operationId": "Settlement ID",
+      "transactions": "Settlement transactions",
+      "noTransactions": "No transactions were recorded under this settlement."
     },
     "transactionPrint": {
       "title": "Payment Transaction",

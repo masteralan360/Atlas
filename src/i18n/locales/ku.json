@@ -7907,6 +7907,9 @@
     "pay": "پارەدان",
     "settlementRecorded": "ڕێکخستنەکە تۆمار کرا",
     "settlementFailed": "تۆمارکردنی ڕێکخستنەکە سەرکەوتوو نەبوو.",
+    "settlementChildCount": "{{count}} پارەدانی پەیوەست",
+    "expandSettlement": "پارەدانەکانی ڕێکخستنی {{partner}} پیشان بدە",
+    "collapseSettlement": "پارەدانەکانی ڕێکخستنی {{partner}} بشارەوە",
     "reversed": "مامەڵەکە هەڵوەشێنرایەوە",
     "reverseFailed": "هەڵوەشاندنەوەی مامەڵەکە سەرکەوتوو نەبوو.",
     "noOpenItems": "هیچ بڕگەیەکی کراوە لەگەڵ فلتەرەکانی ئێستا نابگونجێت.",
@@ -7983,6 +7986,18 @@
       "reversed": "هەڵوەشێنراوە",
       "posted": "بڵاوکراوە",
       "locked": "قفڵکراوە"
+    },
+    "settlementStatus": {
+      "in_progress": "لە جێبەجێکردندایە",
+      "completed": "تەواو بوو",
+      "partial": "بەشێک تۆمار کرا",
+      "failed": "سەرکەوتوو نەبوو"
+    },
+    "settlementPrint": {
+      "title": "کرداری ڕێکخستن",
+      "operationId": "ناسنامەی ڕێکخستن",
+      "transactions": "مامەڵە ڕێکخراوەکان",
+      "noTransactions": "هیچ مامەڵەیەک لەم ڕێکخستنەدا تۆمار نەکراوە."
     },
     "transactionPrint": {
       "title": "مامەڵەی پارەدان",
