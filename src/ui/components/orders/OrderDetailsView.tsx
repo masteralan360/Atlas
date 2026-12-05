@@ -278,6 +278,8 @@ function ReturnedOrderValue({
 export function OrderDetailsView({ workspaceId, orderId }: { workspaceId: string; orderId: string }) {
     const { t, i18n } = useTranslation()
     const { user } = useAuth()
+    const currentOrderIdRef = useRef(orderId)
+    currentOrderIdRef.current = orderId
     const salesOrderHidePermissions = useSalesOrderHidePermissions()
     const hideCosts = useHideCosts()
     const invoiceViewOwnScope = useViewOwnRecordScope('invoice_history.view_own')
@@ -359,6 +361,13 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
     const [showAdvanceHoldTip, setShowAdvanceHoldTip] = useState(false)
     const advanceHoldTipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const [showPrintPreview, setShowPrintPreview] = useState(false)
+    const [isRefreshingOrderForPrint, setIsRefreshingOrderForPrint] = useState(false)
+    const [pendingPrintRefresh, setPendingPrintRefresh] = useState<{
+        orderId: string
+        kind: 'sales' | 'purchase'
+        version: number
+        updatedAt: string
+    } | null>(null)
     const [lockConfirm, setLockConfirm] = useState<{ isOpen: boolean }>({ isOpen: false })
     const [isLocking, setIsLocking] = useState(false)
     const [cancelConfirm, setCancelConfirm] = useState<{ isOpen: boolean }>({ isOpen: false })
@@ -693,6 +702,60 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
         printedBy: creatorName,
         t
     })
+
+    const openPrintPreview = useCallback(async () => {
+        if (!resolved || isRefreshingOrderForPrint) return
+        if (isLocalMode || !isOnline) {
+            customOrderPrint.resetSelection()
+            setShowPrintPreview(true)
+            return
+        }
+
+        setIsRefreshingOrderForPrint(true)
+        try {
+            const freshOrder = await refreshOrderDetails(workspaceId, resolved.order.id, resolved.kind)
+            if (!freshOrder) throw new Error('Order is no longer available')
+            if (currentOrderIdRef.current !== freshOrder.id) return
+
+            setPendingPrintRefresh({
+                orderId: freshOrder.id,
+                kind: resolved.kind,
+                version: freshOrder.version,
+                updatedAt: freshOrder.updatedAt
+            })
+            setLookupRetryVersion((version) => version + 1)
+        } catch (error) {
+            console.error('[Orders] Failed to refresh order before printing:', error)
+            setIsRefreshingOrderForPrint(false)
+            toast({
+                title: t('orders.details.loadError'),
+                description: t('orders.details.loadErrorDescription'),
+                variant: 'destructive'
+            })
+        }
+    }, [customOrderPrint.resetSelection, isLocalMode, isOnline, isRefreshingOrderForPrint, resolved, t, toast, workspaceId])
+
+    useEffect(() => {
+        if (!pendingPrintRefresh || pendingPrintRefresh.orderId !== orderId) return
+        const currentOrder = pendingPrintRefresh.kind === 'sales' ? salesOrder : purchaseOrder
+        if (!currentOrder) return
+
+        const hasRefreshedSnapshot = currentOrder.version > pendingPrintRefresh.version
+            || (currentOrder.version === pendingPrintRefresh.version
+                && Date.parse(currentOrder.updatedAt) >= Date.parse(pendingPrintRefresh.updatedAt))
+        const hasPendingLocalChanges = Boolean(currentOrder.syncStatus && currentOrder.syncStatus !== 'synced')
+        if (!hasRefreshedSnapshot && !hasPendingLocalChanges) return
+
+        customOrderPrint.resetSelection()
+        setShowPrintPreview(true)
+        setPendingPrintRefresh(null)
+        setIsRefreshingOrderForPrint(false)
+    }, [customOrderPrint.resetSelection, orderId, pendingPrintRefresh, purchaseOrder, salesOrder])
+
+    useEffect(() => {
+        setPendingPrintRefresh(null)
+        setIsRefreshingOrderForPrint(false)
+    }, [orderId])
 
     const getReturnableQuantity = useCallback((item: SalesOrderItem) => Math.max(
         0,
@@ -1795,14 +1858,16 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                     )}
                     <Button
                         variant="outline"
-                        onClick={() => {
-                            customOrderPrint.resetSelection()
-                            setShowPrintPreview(true)
-                        }}
+                        onClick={() => { void openPrintPreview() }}
+                        disabled={isRefreshingOrderForPrint}
                         className="gap-2 print:hidden bg-background"
                     >
-                        <Printer className="h-4 w-4" />
-                        {t('common.print') || 'Print'}
+                        {isRefreshingOrderForPrint
+                            ? <Loader2 className="h-4 w-4 animate-spin" />
+                            : <Printer className="h-4 w-4" />}
+                        {isRefreshingOrderForPrint
+                            ? (t('common.loading') || 'Loading...')
+                            : (t('common.print') || 'Print')}
                     </Button>
                     </>}
                 </div>
