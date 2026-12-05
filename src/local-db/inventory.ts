@@ -1882,7 +1882,7 @@ export function useInventoryProducts(workspaceId: string | undefined, options: U
             workspaceId,
             productRows.map((product) => product.id),
         )
-        const categorizedProductRows = attachProductCategoryIds(productRows, categoryAssignments)
+        const categorizedProductRows: Product[] = attachProductCategoryIds(productRows, categoryAssignments)
         const productMap = new Map(categorizedProductRows.map((product) => [product.id, product]))
 
         return inventoryRows
