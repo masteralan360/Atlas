@@ -219,7 +219,7 @@ Deno.serve(async (req) => {
 
         const [
             { data: inventoryRows, error: inventoryError },
-            { data: assignmentRows, error: assignmentError },
+            { data: storageAssignmentRows, error: storageAssignmentError },
             discountResults
         ] = await Promise.all([
             adminClient.from('inventory').select('product_id, storage_id, quantity, created_at').eq('workspace_id', resolved.workspace.id).in('storage_id', storefrontStorageIds).eq('is_deleted', false),
@@ -230,7 +230,7 @@ Deno.serve(async (req) => {
             })))
         ])
         if (inventoryError) return errorResponse(inventoryError.message, 500)
-        if (assignmentError) return errorResponse(assignmentError.message, 500)
+        if (storageAssignmentError) return errorResponse(storageAssignmentError.message, 500)
         for (const result of discountResults) {
             if (result.error) return errorResponse(result.error.message, 500)
         }
@@ -238,7 +238,7 @@ Deno.serve(async (req) => {
         const inventorySources = selectStorefrontInventorySources(
             storefrontStorageIds,
             await withSellableStock(adminClient, resolved.workspace.id, (inventoryRows ?? []) as InventoryRow[]),
-            (assignmentRows ?? []) as StorageAssignmentRow[]
+            (storageAssignmentRows ?? []) as StorageAssignmentRow[]
         )
         let visibleProductIds = Array.from(inventorySources.sourceStorageIdByProductId.keys())
         const storefrontVisibility = await resolveStorefrontVisibleProductIds(adminClient, resolved.workspace.id, visibleProductIds, {

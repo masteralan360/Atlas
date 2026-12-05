@@ -22,6 +22,7 @@ import type { CrudTraceHandle } from '@/dev/crud-debugger/trace'
 
 import { db } from './database'
 import { ensureProductStorageAssignment, removeProductStorageAssignment } from './productStorageAssignments'
+import { attachProductCategoryIds, getProductCategoryAssignments } from './productCategories'
 import { canReconcileCloudWorkspaceData } from './cloudReconciliation'
 import { isAllowedInventoryQuantityTransition, isValidNewInventoryQuantity } from './inventoryDeficit'
 import type {
@@ -1875,7 +1876,14 @@ export function useInventoryProducts(workspaceId: string | undefined, options: U
             )
             : await db.products.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray()
 
-        const productMap = new Map(productRows.map((product) => [product.id, product]))
+        // POS category filtering runs on inventory-backed products, so attach
+        // the separate product_categories relation before exposing these rows.
+        const categoryAssignments = await getProductCategoryAssignments(
+            workspaceId,
+            productRows.map((product) => product.id),
+        )
+        const categorizedProductRows = attachProductCategoryIds(productRows, categoryAssignments)
+        const productMap = new Map(categorizedProductRows.map((product) => [product.id, product]))
 
         return inventoryRows
             .map((row) => {
