@@ -168,7 +168,7 @@ export default function PostalShipmentPage({
   if (detail.isPending) return <PostalLoading />
   if (detail.error || !detail.data)
     return <PostalError retry={() => void detail.refetch()} />
-  const { shipment, transfer, summary, organizationName, organizationPhoneNumber, attachmentCount } = detail.data
+  const { shipment, transfer, arrivedBranchName, summary, organizationName, organizationPhoneNumber, attachmentCount } = detail.data
   const cod = codHistory.data?.pages.flat() ?? []
   const deliveryFeeRecords = deliveryFeeHistory.data?.pages.flat() ?? []
   const operations = availableOperations(shipment, transfer, scope.role)
@@ -271,7 +271,9 @@ export default function PostalShipmentPage({
       </header>
       <div className="flex flex-wrap gap-2">
         <span className="inline-flex items-center rounded-full bg-primary/10 px-3 text-sm font-semibold">
-          {t(`postal.states.${shipment.state}`)}
+          {shipment.state === 'arrived' && arrivedBranchName
+            ? t('postal.states.arrivedWithBranch', { branch: arrivedBranchName })
+            : t(`postal.states.${shipment.state}`)}
         </span>
         {scope.role === 'admin' && (shipment.state === 'cancelled' || shipment.is_archive) && (
           <Button

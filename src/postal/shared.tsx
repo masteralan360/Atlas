@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Loader2, AlertCircle, MapPin, Check, Star } from 'lucide-react'
 import { Button, Input } from '@/ui/components'
@@ -15,8 +15,11 @@ import type { PostalBranch } from './domain'
 import { AppPagination } from '@/ui/components/AppPagination'
 import {
   usePaginationState,
+  usePaginationPageMap,
   usePaginationBounds,
 } from '@/hooks/usePaginationState'
+
+const initialBranchGroupPages = { tracked: 1, other: 1 } as const
 
 export function PostalLoading() {
   const { t } = useTranslation()
@@ -296,6 +299,8 @@ export function BranchPicker({
   label,
   disabled,
   excludedBranchIds,
+  fixedBranchId,
+  groupInternalExpenseBranches,
   internalExpenseBranchesOnly,
   allowInactive = false,
   required = true,
@@ -306,6 +311,8 @@ export function BranchPicker({
   label: string
   disabled?: boolean
   excludedBranchIds?: readonly string[]
+  fixedBranchId?: string
+  groupInternalExpenseBranches?: boolean
   internalExpenseBranchesOnly?: boolean
   allowInactive?: boolean
   required?: boolean
@@ -318,16 +325,52 @@ export function BranchPicker({
     initialPageSize: 20,
     resetOn: [search],
   })
+  const groupPagination = usePaginationPageMap({
+    initialPages: initialBranchGroupPages,
+    initialPageSize: 20,
+    resetOn: [search],
+  })
+  const setTrackedPage = useCallback(
+    (page: number | ((page: number) => number)) => groupPagination.setPage('tracked', page),
+    [groupPagination.setPage],
+  )
+  const setOtherPage = useCallback(
+    (page: number | ((page: number) => number)) => groupPagination.setPage('other', page),
+    [groupPagination.setPage],
+  )
+  const trackedBranchesQuery = usePostalPage<PostalBranch>(
+    {
+      ...scope,
+      kind: 'branches',
+      internalExpenseBranchFilter: 'all',
+      search,
+      page: groupPagination.pages.tracked,
+      pageSize: groupPagination.pageSize,
+    },
+    open && !!groupInternalExpenseBranches,
+  )
+  const otherBranchesQuery = usePostalPage<PostalBranch>(
+    {
+      ...scope,
+      kind: 'branches',
+      internalExpenseBranchFilter: 'not-tracked',
+      search,
+      page: groupPagination.pages.other,
+      pageSize: groupPagination.pageSize,
+    },
+    open && !!groupInternalExpenseBranches,
+  )
   const query = usePostalPage<PostalBranch>(
     {
       ...scope,
       kind: 'branches',
+      branchId: fixedBranchId,
       internalExpenseBranchFilter: internalExpenseBranchesOnly ? (allowInactive ? 'all' : 'active') : undefined,
-      search,
-      page: pagination.currentPage,
-      pageSize: pagination.pageSize,
+      search: fixedBranchId ? '' : search,
+      page: fixedBranchId ? 1 : pagination.currentPage,
+      pageSize: fixedBranchId ? 1 : pagination.pageSize,
     },
-    open,
+    open && !groupInternalExpenseBranches,
   )
   const bounds = usePaginationBounds({
     ...pagination,
@@ -336,6 +379,54 @@ export function BranchPicker({
     error: query.error,
   })
   const excludedIds = new Set(excludedBranchIds ?? [])
+  const trackedBounds = usePaginationBounds({
+    currentPage: groupPagination.pages.tracked,
+    setCurrentPage: setTrackedPage,
+    totalCount: trackedBranchesQuery.data?.total,
+    pageSize: groupPagination.pageSize,
+    isLoading: trackedBranchesQuery.isFetching,
+    error: trackedBranchesQuery.error,
+  })
+  const otherBounds = usePaginationBounds({
+    currentPage: groupPagination.pages.other,
+    setCurrentPage: setOtherPage,
+    totalCount: otherBranchesQuery.data?.total,
+    pageSize: groupPagination.pageSize,
+    isLoading: otherBranchesQuery.isFetching,
+    error: otherBranchesQuery.error,
+  })
+  const renderBranchOption = (branch: PostalBranch) => {
+    const selected = value?.id === branch.id
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        key={branch.id}
+        aria-pressed={selected}
+        disabled={(!allowInactive && !branch.active) || excludedIds.has(branch.id)}
+        onClick={() => {
+          onChange(branch)
+          setOpen(false)
+        }}
+      >
+        <span className="flex items-center gap-2">
+          <span>{branch.name}</span>
+          {branch.is_primary && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">
+              <Star className="h-3 w-3" />
+              {t('postal.primary')}
+            </span>
+          )}
+        </span>
+        {!branch.active
+          ? ` (${t('postal.inactive')})`
+          : excludedIds.has(branch.id)
+            ? ` (${t('postal.bulk.unavailableBranch')})`
+            : null}
+        {selected && <Check className="h-4 w-4" aria-hidden="true" />}
+      </Button>
+    )
+  }
   return (
     <div className="space-y-2">
       <label className="text-sm font-medium">{label}{required && ' *'}</label>
@@ -362,54 +453,96 @@ export function BranchPicker({
         <SmallDialogContent layout="structured">
           <SmallDialogHeader layout="structured" className="shrink-0">
             <SmallDialogTitle>{label}</SmallDialogTitle>
-            <Input
-              aria-label={t('common.search')}
-              placeholder={t('common.search')}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <AppPagination
-              currentPage={bounds.currentPage}
-              pageCount={bounds.pageCount}
-              pageSize={pagination.pageSize}
-              totalCount={query.data?.total ?? 0}
-              onPageChange={pagination.setCurrentPage}
-            />
+            {!fixedBranchId && (
+              <>
+                <Input
+                  aria-label={t('common.search')}
+                  placeholder={t('common.search')}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+                {!groupInternalExpenseBranches && (
+                  <AppPagination
+                    currentPage={bounds.currentPage}
+                    pageCount={bounds.pageCount}
+                    pageSize={pagination.pageSize}
+                    totalCount={query.data?.total ?? 0}
+                    onPageChange={pagination.setCurrentPage}
+                  />
+                )}
+              </>
+            )}
           </SmallDialogHeader>
           <SmallDialogBody>
-            {query.isFetching ? (
+            {groupInternalExpenseBranches ? (
+              <div className="space-y-5">
+                <section className="space-y-2" aria-labelledby="postal-tracked-expense-branches">
+                  <div className="space-y-2">
+                    <h3 id="postal-tracked-expense-branches" className="text-sm font-semibold">
+                      {t('postal.internalExpense.track')}
+                    </h3>
+                    <AppPagination
+                      currentPage={trackedBounds.currentPage}
+                      pageCount={trackedBounds.pageCount}
+                      pageSize={groupPagination.pageSize}
+                      totalCount={trackedBranchesQuery.data?.total ?? 0}
+                      onPageChange={setTrackedPage}
+                    />
+                  </div>
+                  {trackedBranchesQuery.isFetching ? (
+                    <PostalLoading />
+                  ) : trackedBranchesQuery.error ? (
+                    <PostalError retry={() => void trackedBranchesQuery.refetch()} />
+                  ) : trackedBranchesQuery.data?.rows.length ? (
+                    <div className="grid gap-1">
+                      {trackedBranchesQuery.data.rows.map(renderBranchOption)}
+                    </div>
+                  ) : (
+                    <p className="py-2 text-center text-sm text-muted-foreground" role="status">
+                      {t('common.noData')}
+                    </p>
+                  )}
+                </section>
+                <section className="space-y-2" aria-labelledby="postal-other-branches">
+                  <div className="space-y-2">
+                    <h3 id="postal-other-branches" className="text-sm font-semibold">
+                      {t('postal.otherBranches')}
+                    </h3>
+                    <AppPagination
+                      currentPage={otherBounds.currentPage}
+                      pageCount={otherBounds.pageCount}
+                      pageSize={groupPagination.pageSize}
+                      totalCount={otherBranchesQuery.data?.total ?? 0}
+                      onPageChange={setOtherPage}
+                    />
+                  </div>
+                  {otherBranchesQuery.isFetching ? (
+                    <PostalLoading />
+                  ) : otherBranchesQuery.error ? (
+                    <PostalError retry={() => void otherBranchesQuery.refetch()} />
+                  ) : otherBranchesQuery.data?.rows.length ? (
+                    <div className="grid gap-1">
+                      {otherBranchesQuery.data.rows.map(renderBranchOption)}
+                    </div>
+                  ) : (
+                    <p className="py-2 text-center text-sm text-muted-foreground" role="status">
+                      {t('common.noData')}
+                    </p>
+                  )}
+                </section>
+              </div>
+            ) : query.isFetching ? (
               <PostalLoading />
             ) : query.error ? (
               <PostalError retry={() => void query.refetch()} />
             ) : (
               <div className="grid gap-1">
-                {query.data?.rows.map((branch) => (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    key={branch.id}
-                    disabled={(!allowInactive && !branch.active) || excludedIds.has(branch.id)}
-                    onClick={() => {
-                      onChange(branch)
-                      setOpen(false)
-                    }}
-                  >
-                    <span className="flex items-center gap-2">
-                      <span>{branch.name}</span>
-                      {branch.is_primary && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">
-                          <Star className="h-3 w-3" />
-                          {t('postal.primary')}
-                        </span>
-                      )}
-                    </span>
-                    {!branch.active
-                      ? ` (${t('postal.inactive')})`
-                      : excludedIds.has(branch.id)
-                        ? ` (${t('postal.bulk.unavailableBranch')})`
-                        : null}
-                  </Button>
-                ))}
+                {query.data?.rows.map(renderBranchOption)}
+                {fixedBranchId && !query.data?.rows.length && (
+                  <p className="py-2 text-center text-sm text-muted-foreground" role="status">
+                    {t('common.noData')}
+                  </p>
+                )}
               </div>
             )}
           </SmallDialogBody>

@@ -1275,12 +1275,12 @@ async function createProductInternal(
         } else await queueMutation()
     }
 
-    if (inputCategoryIds.length > 0) {
-        await replaceProductCategoryAssignments(workspaceId, id, inputCategoryIds)
-    }
-
     if (initialStorageId) {
         await ensureProductStorageAssignment(workspaceId, id, initialStorageId)
+    }
+
+    if (inputCategoryIds.length > 0) {
+        await replaceProductCategoryAssignments(workspaceId, id, inputCategoryIds)
     }
 
     const setupInventory = () => service

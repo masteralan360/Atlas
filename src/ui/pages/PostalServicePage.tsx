@@ -153,6 +153,7 @@ import { useWorkspacePermissions } from '@/permissions'
 
 type PostalShipmentPageRow = PostalShipment & {
   organization_name?: string | null
+  arrived_branch_name?: string | null
   attachmentMosaic?: PostalShipmentAttachment[]
 }
 type Row = PostalShipmentPageRow | PostalBranch | PostalOrganization | PostalCodRecord
@@ -1354,10 +1355,13 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
           id: 'status',
           header: t('postal.status'),
           cell: ({ row }) => {
-            const state = (row.original as PostalShipment).state
+            const shipment = row.original as PostalShipmentPageRow
+            const state = shipment.state
             return (
               <span className={`whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold ${postalStatusClasses[state]}`}>
-                {t(`postal.states.${state}`)}
+                {state === 'arrived' && shipment.arrived_branch_name
+                  ? t('postal.states.arrivedWithBranch', { branch: shipment.arrived_branch_name })
+                  : t(`postal.states.${state}`)}
               </span>
             )
           },

@@ -130,7 +130,7 @@ describe('branch delivery expense statement templates', () => {
             branch_id: branch.id, branch_name: branch.name, organization_name: `Merchant ${index + 1}`,
             payee: 'Local Courier', governorate: 'basra', area: 'zubair', amount: 5000, paid: 2000,
             shipment_number: index + 1, shipment_created_at: date, created_at: date, updated_at: date,
-            qr_id: '00000000-0000-4000-8000-000000000007',
+            qr_id: '00000000-0000-4000-8000-000000000007', delivery_fee: 5000,
         }))
         const options = {
             printLang: 'en',

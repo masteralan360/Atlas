@@ -38,7 +38,7 @@ export type PostalBranchExpensePrintInput = Omit<PostalInternalExpenseStatementI
 
 export interface PostalBranchExpensePrintData {
   branch: Pick<PostalBranch, 'id' | 'name' | 'governorate' | 'address'>
-  entries: Array<PostalInternalExpense & { qr_id: string }>
+  entries: Array<PostalInternalExpense & { qr_id: string; delivery_fee: number | null }>
   amount: bigint
   paid: bigint
   start?: string
@@ -144,22 +144,26 @@ export async function fetchPostalBranchExpensePrint(input: PostalBranchExpensePr
     if (entries.length !== first.total || shipmentIds.length !== first.total
       || totals.amount !== first.amount || totals.paid !== first.paid) throw new Error('postal_statement_changed')
 
-    const shipmentQrs = new Map<string, string>()
+    const shipmentDetails = new Map<string, { qr_id: string; delivery_fee: number | null }>()
     for (let offset = 0; offset < shipmentIds.length; offset += batchSize) {
       const batch = shipmentIds.slice(offset, offset + batchSize)
-      const { data, error } = await supabase.from('postal_shipments').select('id,qr_id')
+      const { data, error } = await supabase.from('postal_shipments').select('id,qr_id,delivery_fee')
         .eq('workspace_id', input.workspaceId).is('deleted_at', null)
         .in('id', batch).abortSignal(signal)
       if (error) throw error
       for (const row of data ?? []) {
-        if (!batch.includes(row.id) || typeof row.qr_id !== 'string' || !row.qr_id) throw new Error('postal_invalid_result')
-        shipmentQrs.set(row.id, row.qr_id)
+        const deliveryFee = row.delivery_fee === null ? null : Number(row.delivery_fee)
+        if (!batch.includes(row.id) || typeof row.qr_id !== 'string' || !row.qr_id
+          || (deliveryFee !== null && (!Number.isSafeInteger(deliveryFee) || deliveryFee <= 0 || deliveryFee > 999999999999))) {
+          throw new Error('postal_invalid_result')
+        }
+        shipmentDetails.set(row.id, { qr_id: row.qr_id, delivery_fee: deliveryFee })
       }
     }
     const printEntries = entries.map((entry) => {
-      const qr_id = shipmentQrs.get(entry.shipment_id)
-      if (!qr_id) throw new Error('postal_statement_changed')
-      return { ...entry, qr_id }
+      const shipment = shipmentDetails.get(entry.shipment_id)
+      if (!shipment) throw new Error('postal_statement_changed')
+      return { ...entry, ...shipment }
     })
     return {
       data: { branch, entries: printEntries, ...totals, start: input.start, end: input.end, generatedAt: new Date().toISOString() },

@@ -9,13 +9,14 @@ import {
 } from './PostalStatementPrintLayout'
 
 const printColumns = [
-  { key: 'row_number', label: '#', width: 4 },
-  { key: 'receipt_number', label: 'postal.statement.receiptNumber', width: 13 },
-  { key: 'organization', label: 'postal.organizationName', width: 14 },
-  { key: 'payee', label: 'postal.internalExpense.payee', width: 16 },
-  { key: 'destination', label: 'postal.destination', width: 16 },
-  { key: 'expense_date', label: 'postal.internalExpense.expenseDate', width: 10 },
+  { key: 'row_number', label: '#', width: 3 },
+  { key: 'receipt_number', label: 'postal.statement.receiptNumber', width: 12 },
+  { key: 'organization', label: 'postal.organizationName', width: 12 },
+  { key: 'payee', label: 'postal.internalExpense.payee', width: 14 },
+  { key: 'destination', label: 'postal.destination', width: 14 },
+  { key: 'expense_date', label: 'postal.internalExpense.expenseDate', width: 9 },
   { key: 'amount', label: 'postal.internalExpense.amount', width: 9 },
+  { key: 'delivery_fee', label: 'postal.deliveryFee', width: 9 },
   { key: 'paid', label: 'postal.internalExpense.paid', width: 9 },
   { key: 'outstanding', label: 'postal.internalExpense.outstanding', width: 9 },
 ] as const
@@ -79,6 +80,10 @@ function BranchExpenseStatementPrintPage({
         </bdi></div></td>
       case 'expense_date':
         return <td key={key} className={cell}><bdi dir="ltr">{date(entry.created_at)}</bdi></td>
+      case 'delivery_fee':
+        return <td key={key} className={numericCell}>
+          {entry.delivery_fee === null ? '—' : number.format(entry.delivery_fee)}
+        </td>
       case 'amount':
       case 'paid':
       case 'outstanding':

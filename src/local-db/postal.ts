@@ -54,7 +54,8 @@ export interface PostalScope {
 export interface PostalPageInput extends PostalScope {
   kind: keyof typeof postalTables
   includeArchived?: boolean
-  internalExpenseBranchFilter?: 'active' | 'all'
+  internalExpenseBranchFilter?: 'active' | 'all' | 'not-tracked'
+  branchId?: string
   page: number
   pageSize: number
   search: string
@@ -470,6 +471,45 @@ export function usePostalPage<T>(input: PostalPageInput, enabled = true) {
             if (error) return { data: null, error }
             const page = normalizePostalShipmentPage(data) as PostalPage<T>
             const shipmentRows = page.rows as Array<T & PostalShipment>
+            const arrivedShipments = input.includeArchived
+              ? []
+              : shipmentRows.filter(
+                  (shipment) => shipment.state === 'arrived' && shipment.current_branch_id,
+                )
+            const arrivedBranchNames = new Map<string, string>()
+            if (arrivedShipments.length) {
+              const arrivedTransfers = await tracked<Array<
+                Pick<PostalTransfer, 'destination_id' | 'destination_name'> & {
+                  id: string
+                  shipment_id: string
+                  authorized_at: string
+                }
+              >>(
+                input,
+                'postal_transfers',
+                signal,
+                () => supabase
+                  .from('postal_transfers')
+                  .select('id,shipment_id,destination_id,destination_name,authorized_at')
+                  .eq('workspace_id', input.workspaceId)
+                  .eq('status', 'arrived')
+                  .in('shipment_id', arrivedShipments.map((shipment) => shipment.id))
+                  .order('authorized_at', { ascending: false })
+                  .order('id', { ascending: false })
+                  .abortSignal(signal),
+                (rows) => rows.length,
+              )
+              for (const shipment of arrivedShipments) {
+                const transfer = arrivedTransfers.find(
+                  (candidate) =>
+                    candidate.shipment_id === shipment.id &&
+                    candidate.destination_id === shipment.current_branch_id,
+                )
+                if (transfer?.destination_name) {
+                  arrivedBranchNames.set(shipment.id, transfer.destination_name)
+                }
+              }
+            }
             let attachmentMosaics: Record<string, import('./postalAttachments').PostalShipmentAttachment[]> = {}
             try {
               attachmentMosaics = await fetchPostalShipmentAttachmentMosaics(
@@ -485,6 +525,7 @@ export function usePostalPage<T>(input: PostalPageInput, enabled = true) {
                 ...page,
                 rows: shipmentRows.map((shipment) => ({
                   ...shipment,
+                  arrived_branch_name: arrivedBranchNames.get(shipment.id) ?? null,
                   attachmentMosaic: attachmentMosaics[shipment.id] ?? [],
                 })),
               },
@@ -508,11 +549,20 @@ export function usePostalPage<T>(input: PostalPageInput, enabled = true) {
             .from(table)
             .select('*', { count: 'exact' })
             .eq('workspace_id', input.workspaceId)
+          if (input.kind === 'branches' && input.branchId) {
+            query = query.eq('id', input.branchId)
+          }
           const search = sanitizePostalSearch(input.search)
           if (search) query = query.ilike('name', `%${search}%`)
           if (input.kind === 'branches' && input.internalExpenseBranchFilter) {
-            query = query.eq('track_internal_delivery_expenses', true)
-            if (input.internalExpenseBranchFilter === 'active') query = query.eq('active', true)
+            if (input.internalExpenseBranchFilter === 'not-tracked') {
+              query = query.eq('track_internal_delivery_expenses', false)
+            } else {
+              query = query.eq('track_internal_delivery_expenses', true)
+              if (input.internalExpenseBranchFilter === 'active') {
+                query = query.eq('active', true)
+              }
+            }
           }
           if (input.start) query = query.gte('created_at', input.start)
           if (input.end) query = query.lt('created_at', input.end)
@@ -708,7 +758,10 @@ export function usePostalDetail(scope: PostalScope, shipmentId: string) {
               .select('*')
               .eq('workspace_id', scope.workspaceId)
               .eq('shipment_id', shipment.id)
-              .in('status', ['authorized', 'dispatched'])
+              .in('status', ['authorized', 'dispatched', 'arrived'])
+              .order('authorized_at', { ascending: false })
+              .order('id', { ascending: false })
+              .limit(2)
               .abortSignal(signal),
           (x) => x.length,
         ),
@@ -748,7 +801,16 @@ export function usePostalDetail(scope: PostalScope, shipmentId: string) {
         shipment: normalizeShipment(shipment as PostalShipment),
         organizationName: organization.name,
         organizationPhoneNumber: organization.phone ?? '',
-        transfer: transfers[0],
+        transfer: transfers.find(
+          (candidate) => candidate.status === 'authorized' || candidate.status === 'dispatched',
+        ),
+        arrivedBranchName: shipment.state === 'arrived'
+          ? transfers.find(
+              (candidate) =>
+                candidate.status === 'arrived' &&
+                candidate.destination_id === shipment.current_branch_id,
+            )?.destination_name ?? null
+          : null,
         summary: {
           collected: Number(summary.collected),
           settled: Number(summary.settled),

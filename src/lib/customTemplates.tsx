@@ -2454,7 +2454,7 @@ const SAMPLE_POSTAL_BRANCH_EXPENSE_DATA: PostalBranchExpensePrintData = {
         payee: 'Sample Distributor', governorate: 'basra', area: 'al-zubair', amount: 5000, paid: 2000,
         shipment_number: SAMPLE_POSTAL_SHIPMENT.shipment_number, shipment_created_at: SAMPLE_POSTAL_SHIPMENT.created_at,
         created_at: SAMPLE_POSTAL_SHIPMENT.created_at, updated_at: SAMPLE_POSTAL_SHIPMENT.updated_at,
-        qr_id: SAMPLE_POSTAL_SHIPMENT.qr_id,
+        qr_id: SAMPLE_POSTAL_SHIPMENT.qr_id, delivery_fee: SAMPLE_POSTAL_SHIPMENT.delivery_fee ?? null,
     }],
     amount: 5000n,
     paid: 2000n,

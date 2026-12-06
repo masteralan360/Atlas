@@ -10,12 +10,14 @@ import {
   AppDialogHeader,
   AppDialogTitle,
   Button,
+  Input,
   Label,
   Textarea,
 } from '@/ui/components'
 import {
   postalCommand,
   usePrimaryPostalBranch,
+  usePostalPage,
   usePostalLocationCatalog,
   type PostalScope,
 } from '@/local-db/postal'
@@ -77,10 +79,24 @@ export function OperationDialog({
     operation === 'authorize_transfer' ||
     operation === 'arrive'
   const destinationId = transfer?.destination_id
-  const destinationName = transfer?.destination_name
   const [branch, setBranch] = useState<PostalBranch | null>(null)
   const branchWasManuallySelected = useRef(false)
-  const primaryBranch = usePrimaryPostalBranch(scope, needsBranch)
+  const [internalExpenseDigits, setInternalExpenseDigits] = useState('')
+  const arrivalDestinationQuery = usePostalPage<PostalBranch>(
+    {
+      ...scope,
+      kind: 'branches',
+      branchId: destinationId,
+      search: '',
+      page: 1,
+      pageSize: 1,
+    },
+    operation === 'arrive' && !!destinationId,
+  )
+  const primaryBranch = usePrimaryPostalBranch(
+    scope,
+    needsBranch && operation !== 'arrive',
+  )
   const [selectedTariff, setSelectedTariff] = useState<PostalTariffOption | null>(null)
   const [bulkTariffs, setBulkTariffs] = useState<Record<string, PostalTariffOption | null>>({})
   const isBulkReceive = operation === 'receive' && !!bulkShipments?.length && !!onBulkConfirm
@@ -119,35 +135,30 @@ export function OperationDialog({
     })
   }, [isBulkReceive, receiveShipments, locationCatalogQuery.data])
   useEffect(() => {
+    branchWasManuallySelected.current = false
+    setBranch(null)
+  }, [operation, destinationId])
+  useEffect(() => {
     if (
       !needsBranch ||
-      !primaryBranch.isFetched ||
       branchWasManuallySelected.current
     )
       return
-    if (primaryBranch.data) {
-      setBranch(primaryBranch.data)
+    if (operation === 'arrive') {
+      const destination = arrivalDestinationQuery.data?.rows[0]
+      if (destination) setBranch(destination)
       return
     }
-    if (operation === 'arrive' && destinationId) {
-      setBranch({
-        id: destinationId,
-        name: destinationName ?? destinationId,
-        workspace_id: scope.workspaceId,
-        governorate: '',
-        address: null,
-        active: true,
-        is_primary: false,
-      })
+    if (!primaryBranch.isFetched) return
+    if (primaryBranch.data) {
+      setBranch(primaryBranch.data)
     }
   }, [
     needsBranch,
     operation,
     primaryBranch.data,
     primaryBranch.isFetched,
-    scope.workspaceId,
-    destinationId,
-    destinationName,
+    arrivalDestinationQuery.data,
   ])
   const [notes, setNotes] = useState('')
   /* Restore with the driver selector when driver assignment is enabled again.
@@ -192,11 +203,23 @@ export function OperationDialog({
       : null
   )
   const validBranch =
-    !!branch?.active &&
+    !!branch &&
+    (operation === 'arrive' || branch.active) &&
     !(operation === 'receive' && isBulkReceive && bulkDestinationBranchId === branch.id) &&
     (operation !== 'authorize_transfer' ||
       branch.id !== shipment.current_branch_id) &&
     (operation !== 'arrive' || branch.id === transfer?.destination_id)
+  const requiresInternalExpense =
+    operation === 'authorize_transfer' &&
+    branch?.track_internal_delivery_expenses === true
+  const internalExpenseAmount =
+    internalExpenseDigits === '' ? null : Number(internalExpenseDigits)
+  const validInternalExpenseAmount =
+    !requiresInternalExpense ||
+    (internalExpenseAmount !== null &&
+      Number.isSafeInteger(internalExpenseAmount) &&
+      internalExpenseAmount > 0 &&
+      internalExpenseAmount <= 999999999999)
   const validReceiveFee =
     !!tariff || (shipment.delivery_fee_addon ?? 0) > 0
   const receiveTariffFor = (currentShipment: PostalShipment) => {
@@ -233,6 +256,7 @@ export function OperationDialog({
     // Driver selection is disabled and must not block confirmation.
     // (!driverText || !!driver) &&
     (!needsBranch || validBranch) &&
+    validInternalExpenseAmount &&
     (operation !== 'receive' || (isBulkReceive ? validBulkReceiveFees : validReceiveFee)) &&
     (operation !== 'cancel' || notes.trim().length > 0)
   const payload = {
@@ -244,6 +268,9 @@ export function OperationDialog({
     delivery_fee: tariff?.fee,
     delivery_fee_addon: shipment.delivery_fee_addon ?? 0,
     notes: notes.trim(),
+    ...(requiresInternalExpense && internalExpenseAmount !== null
+      ? { internal_delivery_expense: { amount: internalExpenseAmount } }
+      : {}),
     // driver_id: driver?.agentFacetId,
   }
   return (
@@ -305,14 +332,57 @@ export function OperationDialog({
               value={branch}
               label={t('postal.branch')}
               disabled={action.busy}
+              fixedBranchId={operation === 'arrive' ? destinationId : undefined}
+              groupInternalExpenseBranches={operation === 'authorize_transfer'}
+              allowInactive={operation === 'arrive'}
               excludedBranchIds={[
                 ...(operation === 'receive' && bulkDestinationBranchId ? [bulkDestinationBranchId] : []),
               ]}
               onChange={(value) => {
                 branchWasManuallySelected.current = true
+                if (branch?.id !== value.id) setInternalExpenseDigits('')
                 setBranch(value)
               }}
             />
+          )}
+          {requiresInternalExpense && (
+            <div className="space-y-2">
+              <Label htmlFor="postal-transfer-internal-expense">
+                {t('postal.internalExpense.amount')} ({t('postal.iqd')}) *
+              </Label>
+              <Input
+                id="postal-transfer-internal-expense"
+                required
+                inputMode="numeric"
+                dir="ltr"
+                placeholder="0"
+                value={
+                  internalExpenseDigits
+                    ? Number(internalExpenseDigits).toLocaleString('en-US')
+                    : ''
+                }
+                disabled={action.busy}
+                aria-invalid={!validInternalExpenseAmount}
+                aria-describedby={
+                  !validInternalExpenseAmount
+                    ? 'postal-transfer-internal-expense-error'
+                    : undefined
+                }
+                onChange={(event) => {
+                  const digits = event.target.value.replace(/,/g, '')
+                  if (/^\d{0,12}$/.test(digits)) setInternalExpenseDigits(digits)
+                }}
+              />
+              {!validInternalExpenseAmount && (
+                <p
+                  id="postal-transfer-internal-expense-error"
+                  className="text-sm text-destructive"
+                  role="alert"
+                >
+                  {t('postal.errors.internalExpenseRequired')}
+                </p>
+              )}
+            </div>
           )}
           {operation === 'receive' && isBulkReceive && !action.busy && bulkDestinationBranchId === branch?.id && (
             <p className="text-sm text-destructive" role="alert">
