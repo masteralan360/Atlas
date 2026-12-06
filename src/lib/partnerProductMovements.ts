@@ -67,6 +67,19 @@ function positive(value: unknown) {
   const number = Number(value)
   return Number.isFinite(number) ? roundQuantity(Math.max(0, number)) : 0
 }
+/** Return quantities are stored in canonical inventory units, while movement rows use the order line's selected unit. */
+function getOrderReturnSelectedUnitQuantity(returned: OrderReturnItem, item: SalesOrder['items'][number]) {
+  const selectedQuantity = Number(returned.selectedUnitQuantity)
+  if (returned.selectedUnitQuantity != null && Number.isFinite(selectedQuantity) && selectedQuantity >= 0) {
+    return roundQuantity(selectedQuantity)
+  }
+
+  const recordedUnitFactor = Number(returned.unitFactor)
+  const unitFactor = returned.unitFactor != null && Number.isFinite(recordedUnitFactor) && recordedUnitFactor > 0
+    ? recordedUnitFactor
+    : getOrderLineUnitFactor(item)
+  return roundQuantity(positive(returned.inventoryQuantity ?? returned.quantity) / unitFactor)
+}
 function timestamp(value: unknown): string | null {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null
 }
@@ -173,7 +186,7 @@ export function buildPartnerProductMovements(data: PartnerProductMovementsData, 
       if (!item || !getOrderLineFulfilledQuantity(item, order.status === 'completed')) continue
       const base: PartnerProductMovement = {
         id: `so-return:${returned.id}`, date: timestamp(orderReturn.returnedAt), productId: item.productId,
-        item: item.productName, unit: item.unit || null, quantity: -positive(returned.quantity), direction: 'sold', kind: 'return', note: orderReturn.reason || null,
+        item: item.productName, unit: item.unit || null, quantity: -getOrderReturnSelectedUnitQuantity(returned, item), direction: 'sold', kind: 'return', note: orderReturn.reason || null,
         currency: order.currency.toLowerCase(), commissionPerProduct: null, totalProductCommission: null,
         references: [{ label: `${order.orderNumber} · ${orderReturn.id}`, path: `/orders/${order.id}` }]
       }
