@@ -424,17 +424,19 @@ export function ManualEntry() {
     }
 
     // Generate PDF blob and attach it to the invoice
+    let invoiceVersionPendingSync = false
     try {
       const tableElement = renderTableElement(selectedTemplate, data, detailValues)
       const pdfBlob = await generateTemplatePdf({ element: tableElement })
 
       const invoice = await db.invoices.get(invoiceId)
       if (!invoice) throw new Error('Invoice record was not created')
-      await persistInvoiceVersion({
+      const persistedVersion = await persistInvoiceVersion({
         invoice,
         blob: pdfBlob,
         format: 'a4',
         author: { id: user?.id, name: user?.name },
+        deferRemoteSync: true,
         metadata: {
           module: 'manual_entry',
           manualEntryId: entryId,
@@ -442,13 +444,16 @@ export function ManualEntry() {
           templateName: selectedTemplate.name,
         },
       })
+      invoiceVersionPendingSync = persistedVersion.syncStatus === 'pending'
     } catch (err) {
       console.error('Failed to generate or save PDF:', err)
     }
 
     toast({
-      title: (t('print.saveSuccess') as string) || 'Saved',
-      description: (t('print.saveSuccessDesc') as string) || 'Manual entry saved successfully.',
+      title: invoiceVersionPendingSync ? t('print.savePending') : (t('print.saveSuccess') as string) || 'Saved',
+      description: invoiceVersionPendingSync
+        ? t('print.savePendingDesc')
+        : (t('print.saveSuccessDesc') as string) || 'Manual entry saved successfully.',
     })
 
     return invoiceId

@@ -1,10 +1,10 @@
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
-import { Archive, BadgeCheck, BadgeDollarSign, CalendarDays, ChevronDown, CircleCheck, CircleDashed, CircleDollarSign, ClipboardCheck, Clock3, CreditCard, EllipsisVertical, Eye, LayoutGrid, List, ListFilter, Loader2, Lock, Package, PackageCheck, PackagePlus, Pencil, Plus, Printer, RefreshCw, RotateCcw, Search, ShoppingCart, Trash2, Truck, UsersRound, Wallet, Warehouse, XCircle, type LucideIcon } from 'lucide-react'
+import { Archive, ArrowDown, ArrowUp, ArrowUpDown, BadgeCheck, BadgeDollarSign, CalendarDays, ChevronDown, CircleCheck, CircleDashed, CircleDollarSign, ClipboardCheck, Clock3, CreditCard, EllipsisVertical, Eye, LayoutGrid, List, ListFilter, Loader2, Lock, Package, PackageCheck, PackagePlus, Pencil, Plus, Printer, RefreshCw, RotateCcw, Search, ShoppingCart, SlidersHorizontal, Trash2, Truck, Unlink, UsersRound, Wallet, Warehouse, XCircle, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { getLocalizedOrderError } from '@/lib/orderErrors'
 import { isEditableUnpaidReservedSalesOrder } from '@/lib/orderEditability'
-import { getPaymentMethodLabel as getSalesOrderPaymentMethodLabel, type PaymentMethodOption } from '@/lib/paymentMethods'
+import { getPaymentMethodLabel as getSalesOrderPaymentMethodLabel, ORDER_FINANCING_PAYMENT_METHODS, STANDARD_PAYMENT_METHODS, type PaymentMethodOption } from '@/lib/paymentMethods'
 import { useLocation, useRoute } from 'wouter'
 
 import { SalesOrderFormPage } from '@/ui/components/orders/SalesOrderFormPage'
@@ -84,6 +84,7 @@ import {
     useSalesOrderAgentAssignmentsForOrders,
     useWorkspaceUsers,
     useStorages,
+    useStorageAccess,
     useSuppliers,
     type CurrencyCode,
     type PaymentAccount,
@@ -97,6 +98,7 @@ import {
     type SalesOrderStatus,
     type WorkspacePaymentMethod
 } from '@/local-db'
+import type { OrdersListAdvancedFilters, OrdersListInstallmentFilter, OrdersListSort } from '@/local-db/ordersList'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { hasEffectiveSalesAgentCommissionPermission, useSalesOrderHidePermissions, useWorkspacePermissions } from '@/permissions'
 import { isMobile } from '@/lib/platform'
@@ -154,6 +156,7 @@ import {
   TooltipTrigger,
   useToast,
   AppPagination,
+  CurrencySelector,
 } from '@/ui/components'
 import { DeleteConfirmationModal } from '@/ui/components/DeleteConfirmationModal'
 import { FilterDropdown } from '@/ui/components/FilterDropdown'
@@ -164,6 +167,9 @@ import { ModuleWideIntegrityAuditDialog } from '@/ui/components/integrity-audit/
 import { ProductMosaic } from '@/ui/components/ProductAvatars'
 import { OrderListPrintTemplate } from '@/ui/components/orders/OrderPrintTemplates'
 import { OrderStatusBadge } from '@/ui/components/orders/OrderStatusBadge'
+import { ProductAutocompleteInput } from '@/ui/components/orders/ProductAutocompleteInput'
+import { PartnerAutocompleteInput } from '@/ui/components/crm/PartnerAutocompleteInput'
+import { ProductsViewModal, ProductsViewModalTrigger } from '@/ui/components/ProductsViewModal'
 import { useUnitRegistry } from '@/ui/components/unitRegistry'
 import {
     CommissionFeatureBoundary,
@@ -177,6 +183,99 @@ type StatusFilter = 'all' | 'draft' | 'pending' | 'ordered' | 'received' | 'comp
 type PaymentFilter = 'all' | 'unpaid' | 'partial' | 'paid' | 'returned'
 type EcommerceFilter = 'all' | 'ecommerce' | 'nonEcommerce'
 type CommissionModeFilter = 'all' | 'payable' | 'tracked'
+type SalesOrderApprovalFilter = 'all' | 'none' | 'requested' | 'approved' | 'rejected'
+type SalesOrderReturnFilter = 'all' | 'none' | 'partial' | 'full'
+
+type SalesOrderFilterDraft = Omit<OrdersListAdvancedFilters, 'minTotal' | 'maxTotal' | 'minBalance' | 'maxBalance'> & {
+    minTotal: string
+    maxTotal: string
+    minBalance: string
+    maxBalance: string
+    customerName: string
+    productName: string
+}
+
+const DEFAULT_SALES_ORDER_FILTERS: OrdersListAdvancedFilters = {
+    currencies: [],
+    installmentFilter: 'all',
+    sort: 'created_desc',
+}
+
+const DEFAULT_SALES_ORDER_FILTER_DRAFT: SalesOrderFilterDraft = {
+    ...DEFAULT_SALES_ORDER_FILTERS,
+    minTotal: '',
+    maxTotal: '',
+    minBalance: '',
+    maxBalance: '',
+    customerName: '',
+    productName: '',
+}
+
+const ORDER_FILTER_CURRENCIES: CurrencyCode[] = ['usd', 'eur', 'iqd', 'try']
+
+function formatOrderFilterAmount(value: string) {
+    const cleaned = value.replace(/[^\d.]/g, '')
+    const [integerPart = '', ...fractionParts] = cleaned.split('.')
+    const fractionalPart = fractionParts.join('').slice(0, 3)
+    const groupedInteger = integerPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+    return fractionParts.length > 0 ? `${groupedInteger}.${fractionalPart}` : groupedInteger
+}
+
+function parseOrderFilterAmount(value: string) {
+    if (!value.trim()) return undefined
+    const parsed = Number(value.replace(/,/g, ''))
+    return Number.isFinite(parsed) ? parsed : Number.NaN
+}
+
+function isSalesOrderFilterDraftValid(filters: SalesOrderFilterDraft) {
+    const minTotal = parseOrderFilterAmount(filters.minTotal)
+    const maxTotal = parseOrderFilterAmount(filters.maxTotal)
+    const minBalance = parseOrderFilterAmount(filters.minBalance)
+    const maxBalance = parseOrderFilterAmount(filters.maxBalance)
+    return [minTotal, maxTotal, minBalance, maxBalance].every((value) => value === undefined || Number.isFinite(value))
+        && !(minTotal !== undefined && maxTotal !== undefined && minTotal > maxTotal)
+        && !(minBalance !== undefined && maxBalance !== undefined && minBalance > maxBalance)
+}
+
+function toAppliedSalesOrderFilters(filters: SalesOrderFilterDraft): OrdersListAdvancedFilters {
+    const minTotal = parseOrderFilterAmount(filters.minTotal)
+    const maxTotal = parseOrderFilterAmount(filters.maxTotal)
+    const minBalance = parseOrderFilterAmount(filters.minBalance)
+    const maxBalance = parseOrderFilterAmount(filters.maxBalance)
+    return {
+        customerId: filters.customerId || undefined,
+        productId: filters.productId || undefined,
+        sourceStorageId: filters.sourceStorageId || undefined,
+        approvalStatus: filters.approvalStatus || undefined,
+        returnStatus: filters.returnStatus || undefined,
+        paymentMethod: filters.paymentMethod || undefined,
+        currencies: filters.currencies?.length ? [...filters.currencies] : [],
+        minTotal,
+        maxTotal,
+        minBalance,
+        maxBalance,
+        installmentFilter: filters.installmentFilter || 'all',
+        sort: filters.sort || 'created_desc',
+    }
+}
+
+function advancedSalesOrderFilterCount(filters: OrdersListAdvancedFilters) {
+    return [
+        filters.customerId,
+        filters.productId,
+        filters.sourceStorageId,
+        filters.approvalStatus,
+        filters.returnStatus,
+        filters.paymentMethod,
+        filters.currencies?.length ? 'currency' : undefined,
+        filters.minTotal !== undefined ? 'minTotal' : undefined,
+        filters.maxTotal !== undefined ? 'maxTotal' : undefined,
+        filters.minBalance !== undefined ? 'minBalance' : undefined,
+        filters.maxBalance !== undefined ? 'maxBalance' : undefined,
+        filters.installmentFilter && filters.installmentFilter !== 'all' ? 'installmentFilter' : undefined,
+        filters.sort && filters.sort !== 'created_desc' ? 'sort' : undefined,
+    ].filter(Boolean).length
+}
 
 const statusFilterIcons = {
     all: ListFilter,
@@ -450,6 +549,12 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
     const [paymentFilter, setPaymentFilter] = useState<PaymentFilter>('all')
     const [ecommerceFilter, setEcommerceFilter] = useState<EcommerceFilter>('all')
     const [commissionModeFilter, setCommissionModeFilter] = useState<CommissionModeFilter>('all')
+    const [advancedSalesOrderFilters, setAdvancedSalesOrderFilters] = useState<OrdersListAdvancedFilters>(DEFAULT_SALES_ORDER_FILTERS)
+    const [salesOrderFilterDraft, setSalesOrderFilterDraft] = useState<SalesOrderFilterDraft>(DEFAULT_SALES_ORDER_FILTER_DRAFT)
+    const [customerFilterLabel, setCustomerFilterLabel] = useState('')
+    const [productFilterLabel, setProductFilterLabel] = useState('')
+    const [salesOrderFiltersOpen, setSalesOrderFiltersOpen] = useState(false)
+    const [productFilterBrowseOpen, setProductFilterBrowseOpen] = useState(false)
     const [fulfillmentDateRange, setFulfillmentDateRange] = useState<DateRangeType>('allTime')
     const [fulfillmentCustomDates, setFulfillmentCustomDates] = useState({ start: '', end: '' })
     const [isFulfilledDateFilterExpanded, setIsFulfilledDateFilterExpanded] = useState(false)
@@ -473,6 +578,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
             paymentFilter,
             search,
             statusFilter,
+            advancedSalesOrderFilters,
         ],
         initialPageSize: createOrdersPaginationState(localStorage.getItem(ORDERS_PAGE_SIZE_STORAGE_KEY)).pageSize,
     })
@@ -495,13 +601,26 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
         paymentStatus: paymentFilter,
         ecommerceFilter: activeTab === 'sales' ? ecommerceFilter : 'all',
         commissionMode: activeTab === 'sales' ? commissionModeFilter : 'all',
+        customerId: activeTab === 'sales' ? advancedSalesOrderFilters.customerId : undefined,
+        productId: activeTab === 'sales' ? advancedSalesOrderFilters.productId : undefined,
+        sourceStorageId: activeTab === 'sales' ? advancedSalesOrderFilters.sourceStorageId : undefined,
+        approvalStatus: activeTab === 'sales' ? advancedSalesOrderFilters.approvalStatus : undefined,
+        returnStatus: activeTab === 'sales' ? advancedSalesOrderFilters.returnStatus : undefined,
+        paymentMethod: activeTab === 'sales' ? advancedSalesOrderFilters.paymentMethod : undefined,
+        currencies: activeTab === 'sales' ? advancedSalesOrderFilters.currencies : [],
+        minTotal: activeTab === 'sales' ? advancedSalesOrderFilters.minTotal : undefined,
+        maxTotal: activeTab === 'sales' ? advancedSalesOrderFilters.maxTotal : undefined,
+        minBalance: activeTab === 'sales' ? advancedSalesOrderFilters.minBalance : undefined,
+        maxBalance: activeTab === 'sales' ? advancedSalesOrderFilters.maxBalance : undefined,
+        installmentFilter: activeTab === 'sales' ? advancedSalesOrderFilters.installmentFilter : 'all',
+        sort: activeTab === 'sales' ? advancedSalesOrderFilters.sort : 'created_desc',
         includeCommerceAttribution: activeTab === 'sales' && Boolean(features.commerce_operations),
         search: deferredSearch,
         page: pagination.currentPage,
         pageSize: pagination.pageSize,
         refreshToken: ordersRefreshToken,
         enabled: true
-    }), [activeTab, commissionModeFilter, deferredSearch, ecommerceFilter, features.commerce_operations, fulfillmentBounds.endDate, fulfillmentBounds.startDate, orderDateBounds.endDate, orderDateBounds.startDate, ordersRefreshToken, pagination.currentPage, pagination.pageSize, paymentFilter, statusFilter, workspaceId])
+    }), [activeTab, advancedSalesOrderFilters, commissionModeFilter, deferredSearch, ecommerceFilter, features.commerce_operations, fulfillmentBounds.endDate, fulfillmentBounds.startDate, orderDateBounds.endDate, orderDateBounds.startDate, ordersRefreshToken, pagination.currentPage, pagination.pageSize, paymentFilter, statusFilter, workspaceId])
     const commissionData = useOptionalCommissionFeatureData()
     const salesAgentCommissionsEnabled = Boolean(commissionData)
     const canAssignSalesAgentCommissions = hasEffectiveSalesAgentCommissionPermission(
@@ -524,6 +643,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
     const [selectedProductsReportTemplate, setSelectedProductsReportTemplate] = useState<StoredCustomTemplateRow | null>(null)
     const [selectedOrderPrintMode, setSelectedOrderPrintMode] = useState<'orders' | 'productsReport' | null>(null)
     const ordersPage = useOrdersListPage(ordersPageQuery, undefined, { debugTraceRead: activeTab === 'sales' })
+    const storageAccess = useStorageAccess(workspaceId, user?.id)
     const productsReportProductIds = useMemo(
         () => [...new Set(ordersForProductsReport?.flatMap((order) => order.items
             .map((item) => item.productId)
@@ -673,7 +793,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
             return false
         }
     }, [currentProductsReportTemplateLanguage, ordersPage.fetchAllMatches, t, toast])
-    const products = useProducts(workspaceId, { enabled: dialogOpen })
+    const products = useProducts(workspaceId, { enabled: dialogOpen || productFilterBrowseOpen })
     const visibleProductIds = useMemo(() => [...new Set(ordersPage.rows.flatMap((order) => order.items
         .map((item) => item.productId)
         .filter((productId): productId is string => Boolean(productId))))], [ordersPage.rows])
@@ -684,7 +804,11 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
         return imageUrls
     }, {}), [pageProducts])
     const inventory = useInventory(workspaceId, { enabled: dialogOpen })
-    const storages = useStorages(dialogOpen ? workspaceId : undefined)
+    const storages = useStorages(dialogOpen || salesOrderFiltersOpen ? workspaceId : undefined)
+    const accessibleStorages = useMemo(
+        () => storages.filter((storage) => storageAccess.canAccessStorage(storage.id)),
+        [storages, storageAccess]
+    )
     const customers = useCustomers(dialogOpen ? workspaceId : undefined)
     const suppliers = useSuppliers(dialogOpen ? workspaceId : undefined)
     const areCustomersLoading = useBusinessPartnersLoading(dialogOpen ? workspaceId : undefined, { roles: ['customer'] })
@@ -693,6 +817,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
     const unitRegistry = useUnitRegistry(dialogOpen ? workspaceId : undefined)
     const previousOrdersPage = useOrdersListPage({
         ...ordersPageQuery,
+        ...DEFAULT_SALES_ORDER_FILTERS,
         createdFrom: previousOrderDateBounds.startDate,
         createdTo: previousOrderDateBounds.endDate,
         fulfilledFrom: undefined,
@@ -927,6 +1052,7 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
         || (activeTab === 'sales' && commissionModeFilter !== 'all')
         || Boolean(search.trim())
         || fulfillmentDateRange !== 'allTime'
+        || (activeTab === 'sales' && advancedSalesOrderFilterCount(advancedSalesOrderFilters) > 0)
     const totalOrdersTrend = !hasAdditionalTableFilters && previousOrderCount && previousOrderCount > 0
         ? ((summaryTotalCount - previousOrderCount) / previousOrderCount) * 100
         : null
@@ -938,6 +1064,42 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
     }, [ordersPage.error])
 
     const hasOrderListError = Boolean(ordersPage.error)
+    const activeAdvancedSalesOrderFilterCount = advancedSalesOrderFilterCount(advancedSalesOrderFilters)
+    const salesOrderFilterDraftValid = isSalesOrderFilterDraftValid(salesOrderFilterDraft)
+
+    const openSalesOrderFilters = () => {
+        setSalesOrderFilterDraft({
+            ...advancedSalesOrderFilters,
+            minTotal: advancedSalesOrderFilters.minTotal === undefined ? '' : formatOrderFilterAmount(String(advancedSalesOrderFilters.minTotal)),
+            maxTotal: advancedSalesOrderFilters.maxTotal === undefined ? '' : formatOrderFilterAmount(String(advancedSalesOrderFilters.maxTotal)),
+            minBalance: advancedSalesOrderFilters.minBalance === undefined ? '' : formatOrderFilterAmount(String(advancedSalesOrderFilters.minBalance)),
+            maxBalance: advancedSalesOrderFilters.maxBalance === undefined ? '' : formatOrderFilterAmount(String(advancedSalesOrderFilters.maxBalance)),
+            customerName: customerFilterLabel,
+            productName: productFilterLabel,
+        })
+        setSalesOrderFiltersOpen(true)
+    }
+
+    const resetSalesOrderFilterDraft = () => setSalesOrderFilterDraft({
+        ...DEFAULT_SALES_ORDER_FILTER_DRAFT,
+        currencies: [],
+    })
+
+    const applySalesOrderFilters = () => {
+        if (!salesOrderFilterDraftValid) return
+        const appliedFilters = toAppliedSalesOrderFilters(salesOrderFilterDraft)
+        setAdvancedSalesOrderFilters(appliedFilters)
+        setCustomerFilterLabel(appliedFilters.customerId ? salesOrderFilterDraft.customerName : '')
+        setProductFilterLabel(appliedFilters.productId ? salesOrderFilterDraft.productName : '')
+        setSalesOrderFiltersOpen(false)
+    }
+
+    const clearSalesOrderFilters = () => {
+        setAdvancedSalesOrderFilters({ ...DEFAULT_SALES_ORDER_FILTERS, currencies: [] })
+        setCustomerFilterLabel('')
+        setProductFilterLabel('')
+        resetSalesOrderFilterDraft()
+    }
 
     const refreshOrdersList = () => setOrdersRefreshToken((current) => current + 1)
 
@@ -1818,6 +1980,39 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
         }
     }
 
+    function toggleSalesOrderSort(ascendingSort: OrdersListSort, descendingSort: OrdersListSort) {
+        if (activeTab !== 'sales') return
+        setAdvancedSalesOrderFilters((current) => ({
+            ...current,
+            sort: current.sort === ascendingSort ? descendingSort : ascendingSort,
+        }))
+    }
+
+    function renderSalesOrderSortHeader(label: string, ascendingSort: OrdersListSort, descendingSort: OrdersListSort) {
+        const currentSort = advancedSalesOrderFilters.sort || 'created_desc'
+        const isAscending = currentSort === ascendingSort
+        const isDescending = currentSort === descendingSort
+
+        return (
+            <TableHead
+                className="cursor-pointer select-none group/sort"
+                aria-sort={isAscending ? 'ascending' : isDescending ? 'descending' : 'none'}
+                onClick={() => toggleSalesOrderSort(ascendingSort, descendingSort)}
+            >
+                <span className="inline-flex items-center gap-1.5">
+                    {label}
+                    {isAscending ? (
+                        <ArrowUp className="w-3.5 h-3.5 text-primary" />
+                    ) : isDescending ? (
+                        <ArrowDown className="w-3.5 h-3.5 text-primary" />
+                    ) : (
+                        <ArrowUpDown className="w-3.5 h-3.5 text-muted-foreground/40 opacity-0 group-hover/sort:opacity-100 transition-opacity" />
+                    )}
+                </span>
+            </TableHead>
+        )
+    }
+
     function renderOrderTable() {
         const rows = paginatedOrders.rows
         const columnCount = 9
@@ -1836,9 +2031,16 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                             {activeTab === 'sales' ? <TableHead>{t('orders.table.createdBy')}</TableHead> : null}
                             <TableHead>{t('orders.table.items') || 'Items'}</TableHead>
                             <TableHead>{t('common.status') || 'Status'}</TableHead>
-                            {!hideSalesOrderTotal ? <TableHead>{t('common.total') || 'Total'}</TableHead> : null}
-                            <TableHead>{t('orders.form.date') || 'Date'}</TableHead>
-                            <TableHead>{t('orders.table.fulfilledDate', { defaultValue: 'Fulfilled date' })}</TableHead>
+                            {!hideSalesOrderTotal ? activeTab === 'sales'
+                                ? renderSalesOrderSortHeader(t('common.total') || 'Total', 'total_asc', 'total_desc')
+                                : <TableHead>{t('common.total') || 'Total'}</TableHead>
+                                : null}
+                            {activeTab === 'sales'
+                                ? renderSalesOrderSortHeader(t('orders.form.date') || 'Date', 'created_asc', 'created_desc')
+                                : <TableHead>{t('orders.form.date') || 'Date'}</TableHead>}
+                            {activeTab === 'sales'
+                                ? renderSalesOrderSortHeader(t('orders.table.fulfilledDate', { defaultValue: 'Fulfilled date' }), 'fulfilled_asc', 'fulfilled_desc')
+                                : <TableHead>{t('orders.table.fulfilledDate', { defaultValue: 'Fulfilled date' })}</TableHead>}
                             <TableHead>{t('orders.paymentStatus', { defaultValue: 'Payment status' })}</TableHead>
                             <TableHead className="text-end">{t('common.actions') || 'Actions'}</TableHead>
                         </TableRow>
@@ -2604,6 +2806,30 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                                         }))}
                                         onValueChange={setPaymentFilter}
                                     />
+                                    {activeTab === 'sales' ? (
+                                        <>
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                className="h-10 rounded-xl border-border/70 px-3"
+                                                onClick={openSalesOrderFilters}
+                                            >
+                                                <SlidersHorizontal className="me-2 h-4 w-4" />
+                                                {t('orders.advancedFilters.title')}
+                                                {activeAdvancedSalesOrderFilterCount > 0 ? (
+                                                    <span className="ms-2 inline-flex min-w-6 items-center justify-center rounded-full bg-primary px-2 py-0.5 text-[10px] font-bold text-primary-foreground">
+                                                        {activeAdvancedSalesOrderFilterCount}
+                                                    </span>
+                                                ) : null}
+                                            </Button>
+                                            {activeAdvancedSalesOrderFilterCount > 0 ? (
+                                                <Button type="button" variant="ghost" className="h-10 rounded-xl px-3 text-muted-foreground" onClick={clearSalesOrderFilters}>
+                                                    <RotateCcw className="me-2 h-4 w-4" />
+                                                    {t('orders.advancedFilters.clear')}
+                                                </Button>
+                                            ) : null}
+                                        </>
+                                    ) : null}
                                 </div>
                             </div>
                         </div>
@@ -3382,6 +3608,230 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                     </AppDialogFooter>
                 </AppDialogContent>
             </AppDialog>
+
+            <AppDialog open={salesOrderFiltersOpen} onOpenChange={setSalesOrderFiltersOpen}>
+                <AppDialogContent className="max-w-5xl">
+                    <AppDialogHeader>
+                        <AppDialogTitle className="flex items-center gap-3 text-xl font-black tracking-tight">
+                            <span className="rounded-2xl bg-primary/10 p-2.5 text-primary"><SlidersHorizontal className="h-5 w-5" /></span>
+                            {t('orders.advancedFilters.dialogTitle')}
+                        </AppDialogTitle>
+                    </AppDialogHeader>
+                    <AppDialogBody className="space-y-5">
+                        <p className="text-sm text-muted-foreground">{t('orders.advancedFilters.dialogDescription')}</p>
+                        <div className="grid gap-4 lg:grid-cols-2">
+                            <section className="space-y-4 rounded-3xl border border-border/60 bg-background/80 p-4 sm:p-5">
+                                <h3 className="flex items-center gap-2 text-base font-black tracking-tight"><UsersRound className="h-4 w-4 text-primary" />{t('orders.advancedFilters.customerAndOrder')}</h3>
+                                <div className="space-y-2">
+                                    <Label htmlFor="sales-orders-filter-customer">{t('orders.advancedFilters.customer')}</Label>
+                                    <div className="flex min-w-0 items-center gap-2">
+                                        <PartnerAutocompleteInput
+                                            id="sales-orders-filter-customer"
+                                            value={salesOrderFilterDraft.customerName}
+                                            onChange={(value) => setSalesOrderFilterDraft((current) => ({ ...current, customerId: undefined, customerName: value }))}
+                                            onSelectPartner={(partner) => setSalesOrderFilterDraft((current) => ({ ...current, customerId: partner.id, customerName: partner.partnerName }))}
+                                            workspaceId={workspaceId}
+                                            roles={['customer']}
+                                            placeholder={t('orders.advancedFilters.searchCustomer')}
+                                            className="min-w-0 flex-1"
+                                        />
+                                        {salesOrderFilterDraft.customerId ? (
+                                            <>
+                                                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"><BadgeCheck className="h-3 w-3" />{t('orders.advancedFilters.linked')}</span>
+                                                <Button type="button" variant="outline" size="icon" className="h-9 w-9 shrink-0" onClick={() => setSalesOrderFilterDraft((current) => ({ ...current, customerId: undefined, customerName: '' }))} aria-label={t('orders.advancedFilters.unlinkCustomer')} title={t('orders.advancedFilters.unlinkCustomer')}>
+                                                    <Unlink className="h-4 w-4" />
+                                                </Button>
+                                            </>
+                                        ) : null}
+                                    </div>
+                                </div>
+                                <div className="space-y-2">
+                                    <Label htmlFor="sales-orders-filter-source-storage">{t('orders.advancedFilters.sourceStorage')}</Label>
+                                    <Select
+                                        value={salesOrderFilterDraft.sourceStorageId || 'all'}
+                                        onValueChange={(value) => setSalesOrderFilterDraft((current) => ({ ...current, sourceStorageId: value === 'all' ? undefined : value }))}
+                                    >
+                                        <SelectTrigger id="sales-orders-filter-source-storage"><SelectValue /></SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="all">{t('orders.advancedFilters.allStorages')}</SelectItem>
+                                            {salesOrderFilterDraft.sourceStorageId && !accessibleStorages.some((storage) => storage.id === salesOrderFilterDraft.sourceStorageId) ? (
+                                                <SelectItem value={salesOrderFilterDraft.sourceStorageId}>{t('orders.advancedFilters.unavailableOption', { value: salesOrderFilterDraft.sourceStorageId })}</SelectItem>
+                                            ) : null}
+                                            {accessibleStorages.map((storage) => <SelectItem key={storage.id} value={storage.id}>{storage.name}</SelectItem>)}
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                                <div className="grid gap-4 sm:grid-cols-2">
+                                    <div className="space-y-2">
+                                        <Label htmlFor="sales-orders-filter-approval">{t('orders.advancedFilters.approvalStatus')}</Label>
+                                        <Select value={salesOrderFilterDraft.approvalStatus || 'all'} onValueChange={(value: SalesOrderApprovalFilter) => setSalesOrderFilterDraft((current) => ({ ...current, approvalStatus: value === 'all' ? undefined : value }))}>
+                                            <SelectTrigger id="sales-orders-filter-approval"><SelectValue /></SelectTrigger>
+                                            <SelectContent>
+                                                <SelectItem value="all">{t('common.all')}</SelectItem>
+                                                <SelectItem value="none">{t('orders.advancedFilters.noApproval')}</SelectItem>
+                                                <SelectItem value="requested">{t('orders.advancedFilters.approvalRequested')}</SelectItem>
+                                                <SelectItem value="approved">{t('orders.advancedFilters.approvalApproved')}</SelectItem>
+                                                <SelectItem value="rejected">{t('orders.advancedFilters.approvalRejected')}</SelectItem>
+                                            </SelectContent>
+                                        </Select>
+                                    </div>
+                                    <div className="space-y-2">
+                                        <Label htmlFor="sales-orders-filter-return">{t('orders.advancedFilters.returnStatus')}</Label>
+                                        <Select value={salesOrderFilterDraft.returnStatus || 'all'} onValueChange={(value: SalesOrderReturnFilter) => setSalesOrderFilterDraft((current) => ({ ...current, returnStatus: value === 'all' ? undefined : value }))}>
+                                            <SelectTrigger id="sales-orders-filter-return"><SelectValue /></SelectTrigger>
+                                            <SelectContent>
+                                                <SelectItem value="all">{t('common.all')}</SelectItem>
+                                                <SelectItem value="none">{t('orders.advancedFilters.noReturn')}</SelectItem>
+                                                <SelectItem value="partial">{t('orders.advancedFilters.partialReturn')}</SelectItem>
+                                                <SelectItem value="full">{t('sales.return.returnedStatus')}</SelectItem>
+                                            </SelectContent>
+                                        </Select>
+                                    </div>
+                                </div>
+                            </section>
+
+                            <section className="space-y-4 rounded-3xl border border-border/60 bg-background/80 p-4 sm:p-5">
+                                <h3 className="flex items-center gap-2 text-base font-black tracking-tight"><Package className="h-4 w-4 text-primary" />{t('orders.advancedFilters.itemsAndPayment')}</h3>
+                                <div className="space-y-2">
+                                    <Label htmlFor="sales-orders-filter-product">{t('orders.advancedFilters.product')}</Label>
+                                    <div className="flex min-w-0 items-center gap-2">
+                                        <div className="flex min-w-0 flex-1">
+                                            <ProductsViewModalTrigger
+                                                onClick={() => setProductFilterBrowseOpen(true)}
+                                                label={t('orders.advancedFilters.browseProducts')}
+                                                className="h-10 w-10 rounded-s-lg"
+                                            />
+                                            <ProductAutocompleteInput
+                                                id="sales-orders-filter-product"
+                                                value={salesOrderFilterDraft.productName}
+                                                onChange={(value) => setSalesOrderFilterDraft((current) => ({ ...current, productId: undefined, productName: value }))}
+                                                onSelectProduct={(product) => setSalesOrderFilterDraft((current) => ({ ...current, productId: product.id, productName: product.name }))}
+                                                hasSelection={Boolean(salesOrderFilterDraft.productId)}
+                                                linkedLabel={t('orders.advancedFilters.linked')}
+                                                placeholder={t('orders.advancedFilters.searchProduct')}
+                                                className="min-w-0 flex-1"
+                                                inputClassName="rounded-s-none rounded-e-none border-s-0"
+                                            />
+                                        </div>
+                                        {salesOrderFilterDraft.productId ? (
+                                            <Button type="button" variant="outline" size="icon" className="h-9 w-9 shrink-0" onClick={() => setSalesOrderFilterDraft((current) => ({ ...current, productId: undefined, productName: '' }))} aria-label={t('orders.advancedFilters.unlinkProduct')} title={t('orders.advancedFilters.unlinkProduct')}>
+                                                <Unlink className="h-4 w-4" />
+                                            </Button>
+                                        ) : null}
+                                    </div>
+                                </div>
+                                <div className="space-y-2">
+                                    <Label htmlFor="sales-orders-filter-payment-method">{t('orders.advancedFilters.paymentMethod')}</Label>
+                                    <PaymentMethodSelect
+                                        id="sales-orders-filter-payment-method"
+                                        allowNone
+                                        noneLabel={t('orders.advancedFilters.allPaymentMethods')}
+                                        value={(salesOrderFilterDraft.paymentMethod || null) as PaymentMethodOption | null}
+                                        onValueChange={(value) => setSalesOrderFilterDraft((current) => ({ ...current, paymentMethod: value || undefined }))}
+                                        methods={[...STANDARD_PAYMENT_METHODS, ...ORDER_FINANCING_PAYMENT_METHODS]}
+                                        workspaceId={workspaceId}
+                                    />
+                                </div>
+                                <CurrencySelector
+                                    multiple
+                                    label={t('orders.advancedFilters.currency')}
+                                    value={salesOrderFilterDraft.currencies || []}
+                                    allowedCurrencies={[...new Set([...ORDER_FILTER_CURRENCIES, ...(salesOrderFilterDraft.currencies || [])])]}
+                                    allLabel={t('orders.advancedFilters.allCurrencies')}
+                                    multipleLabel={t('orders.advancedFilters.selectedCurrencyCount', { count: salesOrderFilterDraft.currencies?.length || 0 })}
+                                    onChange={(currencies) => setSalesOrderFilterDraft((current) => ({ ...current, currencies }))}
+                                />
+                                <p className="text-xs text-muted-foreground">{t('orders.advancedFilters.amountCurrencyHint')}</p>
+                            </section>
+
+                            <section className="space-y-4 rounded-3xl border border-border/60 bg-background/80 p-4 sm:p-5">
+                                <h3 className="flex items-center gap-2 text-base font-black tracking-tight"><Wallet className="h-4 w-4 text-primary" />{t('orders.advancedFilters.amountsAndFinancing')}</h3>
+                                <div className="space-y-2">
+                                    <Label>{t('orders.advancedFilters.orderTotalRange')}</Label>
+                                    <div className="grid gap-3 sm:grid-cols-2">
+                                        <Input inputMode="decimal" aria-label={t('orders.advancedFilters.minTotal')} value={salesOrderFilterDraft.minTotal} onChange={(event) => setSalesOrderFilterDraft((current) => ({ ...current, minTotal: formatOrderFilterAmount(event.target.value) }))} placeholder="0" />
+                                        <Input inputMode="decimal" aria-label={t('orders.advancedFilters.maxTotal')} value={salesOrderFilterDraft.maxTotal} onChange={(event) => setSalesOrderFilterDraft((current) => ({ ...current, maxTotal: formatOrderFilterAmount(event.target.value) }))} placeholder="0" />
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-3 text-xs text-muted-foreground"><span>{t('orders.advancedFilters.minTotal')}</span><span>{t('orders.advancedFilters.maxTotal')}</span></div>
+                                </div>
+                                <div className="space-y-2">
+                                    <Label>{t('orders.advancedFilters.remainingBalanceRange')}</Label>
+                                    <div className="grid gap-3 sm:grid-cols-2">
+                                        <Input inputMode="decimal" aria-label={t('orders.advancedFilters.minBalance')} value={salesOrderFilterDraft.minBalance} onChange={(event) => setSalesOrderFilterDraft((current) => ({ ...current, minBalance: formatOrderFilterAmount(event.target.value) }))} placeholder="0" />
+                                        <Input inputMode="decimal" aria-label={t('orders.advancedFilters.maxBalance')} value={salesOrderFilterDraft.maxBalance} onChange={(event) => setSalesOrderFilterDraft((current) => ({ ...current, maxBalance: formatOrderFilterAmount(event.target.value) }))} placeholder="0" />
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-3 text-xs text-muted-foreground"><span>{t('orders.advancedFilters.minBalance')}</span><span>{t('orders.advancedFilters.maxBalance')}</span></div>
+                                </div>
+                                <div className="space-y-2">
+                                    <Label htmlFor="sales-orders-filter-installments">{t('orders.advancedFilters.installmentOrders')}</Label>
+                                    <Select value={salesOrderFilterDraft.installmentFilter || 'all'} onValueChange={(value: OrdersListInstallmentFilter) => setSalesOrderFilterDraft((current) => ({ ...current, installmentFilter: value }))}>
+                                        <SelectTrigger id="sales-orders-filter-installments"><SelectValue /></SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="all">{t('common.all')}</SelectItem>
+                                            <SelectItem value="installments">{t('orders.advancedFilters.installmentsOnly')}</SelectItem>
+                                            <SelectItem value="nonInstallments">{t('orders.advancedFilters.nonInstallments')}</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                            </section>
+
+                            <section className="space-y-4 rounded-3xl border border-border/60 bg-background/80 p-4 sm:p-5">
+                                <h3 className="flex items-center gap-2 text-base font-black tracking-tight"><ListFilter className="h-4 w-4 text-primary" />{t('orders.advancedFilters.sortTitle')}</h3>
+                                <div className="space-y-2">
+                                    <Label htmlFor="sales-orders-filter-sort">{t('orders.advancedFilters.sortBy')}</Label>
+                                    <Select value={salesOrderFilterDraft.sort || 'created_desc'} onValueChange={(value: OrdersListSort) => setSalesOrderFilterDraft((current) => ({ ...current, sort: value }))}>
+                                        <SelectTrigger id="sales-orders-filter-sort"><SelectValue /></SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="created_desc">{t('orders.advancedFilters.sortNewest')}</SelectItem>
+                                            <SelectItem value="created_asc">{t('orders.advancedFilters.sortOldest')}</SelectItem>
+                                            <SelectItem value="total_desc">{t('orders.advancedFilters.sortTotalHigh')}</SelectItem>
+                                            <SelectItem value="total_asc">{t('orders.advancedFilters.sortTotalLow')}</SelectItem>
+                                            <SelectItem value="delivery_asc">{t('orders.advancedFilters.sortDeliverySoonest')}</SelectItem>
+                                            <SelectItem value="delivery_desc">{t('orders.advancedFilters.sortDeliveryLatest')}</SelectItem>
+                                            <SelectItem value="fulfilled_asc">{t('orders.advancedFilters.sortFulfilledSoonest')}</SelectItem>
+                                            <SelectItem value="fulfilled_desc">{t('orders.advancedFilters.sortFulfilledLatest')}</SelectItem>
+                                            <SelectItem value="order_number_asc">{t('orders.advancedFilters.sortOrderNumberAsc')}</SelectItem>
+                                            <SelectItem value="order_number_desc">{t('orders.advancedFilters.sortOrderNumberDesc')}</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                                {!salesOrderFilterDraftValid ? (
+                                    <p role="alert" className="rounded-xl border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive">{t('orders.advancedFilters.invalidAmountRange')}</p>
+                                ) : null}
+                            </section>
+                        </div>
+                    </AppDialogBody>
+                    <AppDialogFooter className="flex-col-reverse sm:flex-row sm:justify-between">
+                        <Button type="button" variant="ghost" onClick={resetSalesOrderFilterDraft} className="rounded-xl">
+                            <RotateCcw className="me-2 h-4 w-4" />{t('orders.advancedFilters.resetDraft')}
+                        </Button>
+                        <div className="flex flex-col-reverse gap-2 sm:flex-row">
+                            <Button type="button" variant="outline" onClick={() => setSalesOrderFiltersOpen(false)} className="rounded-xl">{t('common.cancel')}</Button>
+                            <Button type="button" onClick={applySalesOrderFilters} disabled={!salesOrderFilterDraftValid} className="rounded-xl">{t('orders.advancedFilters.apply')}</Button>
+                        </div>
+                    </AppDialogFooter>
+                </AppDialogContent>
+            </AppDialog>
+
+            <ProductsViewModal
+                open={productFilterBrowseOpen}
+                onOpenChange={setProductFilterBrowseOpen}
+                products={products}
+                storages={accessibleStorages}
+                showStorageSelector={false}
+                onSelectProduct={(product) => setSalesOrderFilterDraft((current) => ({ ...current, productId: product.id, productName: product.name }))}
+                labels={{
+                    title: t('orders.advancedFilters.browseProducts'),
+                    description: t('orders.advancedFilters.productBrowseDescription'),
+                    searchLabel: t('orders.advancedFilters.searchProduct'),
+                    searchPlaceholder: t('orders.advancedFilters.searchProduct'),
+                    storageLabel: t('orders.advancedFilters.sourceStorage'),
+                    noProductsLabel: t('orders.advancedFilters.noProducts'),
+                    noResultsLabel: t('common.autocomplete.noResults'),
+                    skuLabel: t('products.form.sku', { defaultValue: 'SKU' }),
+                    selectSourceLabel: t('orders.advancedFilters.selectProduct'),
+                }}
+            />
 
             <PrintFlow
                 isOpen={showPrintPreview}

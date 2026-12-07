@@ -36,7 +36,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/ui/components'
-import { FileText, Search, Eye, Upload, RefreshCw, Share2, History, LoaderCircle, ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react'
+import { FileText, Search, Eye, Upload, RefreshCw, Share2, History, LoaderCircle, ArrowDown, ArrowUp, ArrowUpDown, CloudUpload, CircleAlert } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '@/auth'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
@@ -754,6 +754,18 @@ export function InvoicesHistory() {
                                                     {index === 0 && (
                                                         <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-bold uppercase text-primary">
                                                             {t('common.latest', { defaultValue: 'Latest' })}
+                                                        </span>
+                                                    )}
+                                                    {version.syncStatus === 'pending' && (
+                                                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                                            <CloudUpload className="h-3 w-3" />
+                                                            {t('invoices.pendingSync')}
+                                                        </span>
+                                                    )}
+                                                    {version.syncStatus === 'conflict' && (
+                                                        <span className="inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-[10px] font-semibold text-destructive">
+                                                            <CircleAlert className="h-3 w-3" />
+                                                            {t('invoices.syncConflict')}
                                                         </span>
                                                     )}
                                                 </div>

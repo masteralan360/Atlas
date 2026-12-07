@@ -2,6 +2,12 @@ PWA Faster
 
 Local workspace
 
+CRUD Performance debugger for app loading
+
+Not activated
+
+Downloading resources limit
+
 sidebar redesign mobile view
 
 Product Live Recongnition on camera

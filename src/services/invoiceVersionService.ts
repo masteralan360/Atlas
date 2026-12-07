@@ -3,6 +3,7 @@ import { db, type Invoice, type InvoiceOrigin, type InvoiceVersion } from '@/loc
 import { assetManager } from '@/lib/assetManager'
 import { isOnline } from '@/lib/network'
 import { generateId, toCamelCase } from '@/lib/utils'
+import { isRetriableWebRequestError } from '@/lib/supabaseRequest'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 
 import { saveInvoicePdfToLocalAppData } from './localInvoiceStorage'
@@ -19,6 +20,8 @@ type PersistInvoiceVersionOptions = {
     format: InvoicePrintFormat
     author: InvoiceVersionAuthor
     metadata?: Record<string, unknown>
+    /** Queue locally and let background sync upload after the caller proceeds. */
+    deferRemoteSync?: boolean
 }
 
 const sanitizePathSegment = (value: string) =>
@@ -131,14 +134,15 @@ async function updateLocalLatest(invoice: Invoice, version: InvoiceVersion) {
         lastSyncedAt: version.lastSyncedAt,
     }
 
+    const keepsLocalPdf = version.syncStatus === 'pending' || version.syncStatus === 'conflict'
     if (version.format === 'a4') {
         update.r2PathA4 = version.r2Path
         update.localPathA4 = version.localPath
-        update.pdfBlobA4 = version.syncStatus === 'pending' ? version.pdfBlob : undefined
+        update.pdfBlobA4 = keepsLocalPdf ? version.pdfBlob : undefined
     } else {
         update.r2PathReceipt = version.r2Path
         update.localPathReceipt = version.localPath
-        update.pdfBlobReceipt = version.syncStatus === 'pending' ? version.pdfBlob : undefined
+        update.pdfBlobReceipt = keepsLocalPdf ? version.pdfBlob : undefined
     }
 
     await db.invoices.update(invoice.id, update)
@@ -187,6 +191,7 @@ export async function persistInvoiceVersion({
     format,
     author,
     metadata,
+    deferRemoteSync = false,
 }: PersistInvoiceVersionOptions): Promise<InvoiceVersion> {
     const versionId = generateId()
     const sourceId = getInvoiceSourceId(invoice)
@@ -203,13 +208,20 @@ export async function persistInvoiceVersion({
         return storeLocalVersion(invoice, versionId, blob, format, author, 'synced', localPath, metadata)
     }
 
-    if (!isOnline()) {
+    if (deferRemoteSync || !isOnline()) {
         return storeLocalVersion(invoice, versionId, blob, format, author, 'pending', null, metadata)
     }
 
     const versionPath = getInvoiceVersionR2Path(invoice.workspaceId, origin, sourceId, format, versionId)
-    const uploadedVersionPath = await assetManager.uploadInvoicePdf(invoice.id, blob, format, versionPath)
-    if (!uploadedVersionPath) throw new Error('Failed to upload immutable invoice version')
+    let uploadedVersionPath: string | null = null
+    try {
+        uploadedVersionPath = await assetManager.uploadInvoicePdf(invoice.id, blob, format, versionPath)
+    } catch (error) {
+        console.warn('[InvoiceVersion] Immutable PDF upload failed; queueing the version locally:', error)
+    }
+    if (!uploadedVersionPath) {
+        return storeLocalVersion(invoice, versionId, blob, format, author, 'pending', null, metadata)
+    }
 
     let version: InvoiceVersion
     try {
@@ -217,7 +229,10 @@ export async function persistInvoiceVersion({
         version = await createRemoteVersion(invoice, versionId, format, versionPath, blob.size, author, metadata)
     } catch (error) {
         await import('./r2Service').then(({ r2Service }) => r2Service.delete(versionPath)).catch(() => undefined)
-        throw error
+        if (!isRetriableWebRequestError(error)) throw error
+
+        console.warn('[InvoiceVersion] Remote version save failed; queueing the version locally:', error)
+        return storeLocalVersion(invoice, versionId, blob, format, author, 'pending', null, metadata)
     }
 
     await db.invoice_versions.put(version)
@@ -270,22 +285,48 @@ export async function syncPendingInvoiceVersions(workspaceId: string) {
             pendingVersion.format,
             pendingVersion.id,
         )
-        const uploadedVersionPath = await assetManager.uploadInvoicePdf(invoice.id, pendingVersion.pdfBlob, pendingVersion.format, versionPath)
-        if (!uploadedVersionPath) throw new Error('Failed to upload pending immutable invoice version')
+        let uploadedVersionPath: string | null = null
+        try {
+            uploadedVersionPath = await assetManager.uploadInvoicePdf(invoice.id, pendingVersion.pdfBlob, pendingVersion.format, versionPath)
+        } catch (error) {
+            console.warn(`[InvoiceVersion] Upload retry delayed for pending version ${pendingVersion.id}:`, error)
+        }
+        if (!uploadedVersionPath) continue
 
         const author = { id: pendingVersion.createdBy, name: pendingVersion.createdByName }
-        await ensureRemoteInvoiceParent(invoice, author)
-        const remoteVersion = await createRemoteVersion(
-            invoice,
-            pendingVersion.id,
-            pendingVersion.format,
-            versionPath,
-            pendingVersion.fileSize,
-            author,
-            pendingVersion.metadata,
-        )
-        await db.invoice_versions.put(remoteVersion)
-        await updateLocalLatest(invoice, remoteVersion)
+        let remoteVersion: InvoiceVersion
+        try {
+            await ensureRemoteInvoiceParent(invoice, author)
+            remoteVersion = await createRemoteVersion(
+                invoice,
+                pendingVersion.id,
+                pendingVersion.format,
+                versionPath,
+                pendingVersion.fileSize,
+                author,
+                pendingVersion.metadata,
+            )
+        } catch (error) {
+            await import('./r2Service').then(({ r2Service }) => r2Service.delete(versionPath)).catch(() => undefined)
+            if (isRetriableWebRequestError(error)) {
+                console.warn(`[InvoiceVersion] Remote retry delayed for pending version ${pendingVersion.id}:`, error)
+                continue
+            }
+
+            const conflictedVersion: InvoiceVersion = { ...pendingVersion, syncStatus: 'conflict' }
+            await db.invoice_versions.put(conflictedVersion)
+            await updateLocalLatest(invoice, conflictedVersion)
+            console.error(`[InvoiceVersion] Server rejected pending version ${pendingVersion.id}:`, error)
+            continue
+        }
+
+        try {
+            await db.invoice_versions.put(remoteVersion)
+            await updateLocalLatest(invoice, remoteVersion)
+        } catch (error) {
+            console.warn(`[InvoiceVersion] Local reconciliation delayed for version ${pendingVersion.id}:`, error)
+            continue
+        }
 
         const aliasPath = getInvoiceLatestAliasR2Path(
             workspaceId,

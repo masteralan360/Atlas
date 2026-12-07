@@ -16,6 +16,7 @@ import { db } from './database'
 import { fetchCommerceOrderAttributions, findCommerceOrderIdsMatchingSearch, type CommerceOrderAttribution } from './commerceOperations'
 import { getAccessibleBusinessPartnerFacetIdsInLocalCache, getAccessibleBusinessPartnerIdsInLocalCache } from './businessPartnerAccess'
 import { getOrderBalanceAmount, getOrderPaymentStatus } from './orderInstallments'
+import { matchesAdvancedSalesOrderFilters } from './ordersListFilterRules'
 import { getCurrentStorageAccess, redactPurchaseOrderForStorageAccess, redactSalesOrderForStorageAccess, useStorageAccess } from './storagePermissions'
 import {
   getCommissionAssignedOrderAccess,
@@ -29,6 +30,7 @@ import { queryKeys } from '@/query/queryKeys'
 import { isCrudDebuggerEnabled, runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
 import type {
   Agent,
+  CurrencyCode,
   ProductCommissionRule,
   ProductCommissionRuleAgent,
   PurchaseOrder,
@@ -38,20 +40,10 @@ import type {
 import { supportsSalesAgentWorkflows } from './models'
 
 export type OrdersListType = 'sales' | 'purchase'
-export type OrdersListSort = 'created_desc' | 'created_asc' | 'total_desc' | 'total_asc' | 'delivery_asc' | 'delivery_desc' | 'order_number_asc' | 'order_number_desc'
+export type OrdersListSort = 'created_desc' | 'created_asc' | 'total_desc' | 'total_asc' | 'delivery_asc' | 'delivery_desc' | 'fulfilled_asc' | 'fulfilled_desc' | 'order_number_asc' | 'order_number_desc'
 export type OrdersListInstallmentFilter = 'all' | 'installments' | 'nonInstallments'
 
-export interface OrdersListPageQuery {
-  workspaceId?: string
-  orderType: OrdersListType
-  createdFrom?: string
-  createdTo?: string
-  fulfilledFrom?: string
-  fulfilledTo?: string
-  status?: string
-  paymentStatus?: string
-  ecommerceFilter?: string
-  commissionMode?: string
+export interface OrdersListAdvancedFilters {
   customerId?: string
   productId?: string
   sourceStorageId?: string
@@ -65,6 +57,19 @@ export interface OrdersListPageQuery {
   maxBalance?: number
   installmentFilter?: OrdersListInstallmentFilter
   sort?: OrdersListSort
+}
+
+export interface OrdersListPageQuery extends OrdersListAdvancedFilters {
+  workspaceId?: string
+  orderType: OrdersListType
+  createdFrom?: string
+  createdTo?: string
+  fulfilledFrom?: string
+  fulfilledTo?: string
+  status?: string
+  paymentStatus?: string
+  ecommerceFilter?: string
+  commissionMode?: string
   search?: string
   includeArchived?: boolean
   includeCommerceAttribution?: boolean
@@ -100,6 +105,17 @@ function compareOrderListRows(
       else if (leftDate !== null && rightDate === null) comparison = -1
       else if (leftDate && rightDate) {
         comparison = leftDate.localeCompare(rightDate) * (sort === 'delivery_asc' ? 1 : -1)
+      }
+      break
+    }
+    case 'fulfilled_asc':
+    case 'fulfilled_desc': {
+      const leftDate = left.actualDeliveryDate || null
+      const rightDate = right.actualDeliveryDate || null
+      if (leftDate === null && rightDate !== null) comparison = 1
+      else if (leftDate !== null && rightDate === null) comparison = -1
+      else if (leftDate && rightDate) {
+        comparison = leftDate.localeCompare(rightDate) * (sort === 'fulfilled_asc' ? 1 : -1)
       }
       break
     }
@@ -144,6 +160,24 @@ export interface OrdersProductCommissionPreviewContext {
 export interface OrdersListPageOptions {
   /** Trace this hook's primary page read in the development CRUD debugger. */
   debugTraceRead?: boolean
+}
+
+function toRemoteAdvancedOrderFilters(query: OrdersListPageQuery) {
+  return {
+    customerId: query.customerId || null,
+    productId: query.productId || null,
+    sourceStorageId: query.sourceStorageId || null,
+    approvalStatus: query.approvalStatus || null,
+    returnStatus: query.returnStatus || null,
+    paymentMethod: query.paymentMethod || null,
+    currencies: query.currencies || [],
+    minTotal: query.minTotal ?? null,
+    maxTotal: query.maxTotal ?? null,
+    minBalance: query.minBalance ?? null,
+    maxBalance: query.maxBalance ?? null,
+    installmentFilter: query.installmentFilter || 'all',
+    sort: query.sort || DEFAULT_ORDERS_LIST_SORT,
+  }
 }
 
 const EMPTY_ORDERS_PAGE: OrdersListPage = {
@@ -198,23 +232,7 @@ function matchesOrderFilters(
   if (query.fulfilledTo && (!order.actualDeliveryDate || order.actualDeliveryDate >= query.fulfilledTo)) return false
   if (query.status && query.status !== 'all' && order.status !== query.status) return false
 
-  if (query.orderType === 'sales') {
-    const salesOrder = order as SalesOrder
-    if (query.customerId && salesOrder.businessPartnerId !== query.customerId && salesOrder.customerId !== query.customerId) return false
-    if (query.productId && !salesOrder.items.some((item) => item.productId === query.productId)) return false
-    if (query.sourceStorageId && salesOrder.sourceStorageId !== query.sourceStorageId) return false
-    if (query.approvalStatus) {
-      const approvalStatus = salesOrder.approvalStatus || 'none'
-      if (approvalStatus !== query.approvalStatus) return false
-    }
-    if (query.returnStatus && (salesOrder.returnStatus || 'none') !== query.returnStatus) return false
-    if (query.paymentMethod && salesOrder.paymentMethod !== query.paymentMethod) return false
-    if (query.currencies?.length && !query.currencies.includes(salesOrder.currency)) return false
-    if (query.minTotal !== undefined && salesOrder.total < query.minTotal) return false
-    if (query.maxTotal !== undefined && salesOrder.total > query.maxTotal) return false
-    if (query.installmentFilter === 'installments' && !salesOrder.isInstallmentBased) return false
-    if (query.installmentFilter === 'nonInstallments' && salesOrder.isInstallmentBased) return false
-  }
+  if (query.orderType === 'sales' && !matchesAdvancedSalesOrderFilters(order as SalesOrder, query)) return false
 
   const paymentStatus = getOrderPaymentStatus(order)
   if (query.paymentStatus === 'returned') {
@@ -222,9 +240,6 @@ function matchesOrderFilters(
   } else if (query.paymentStatus && query.paymentStatus !== 'all' && paymentStatus !== query.paymentStatus) {
     return false
   }
-  const balance = getOrderBalanceAmount(order)
-  if (query.minBalance !== undefined && balance < query.minBalance) return false
-  if (query.maxBalance !== undefined && balance > query.maxBalance) return false
 
   if (query.orderType === 'sales') {
     const salesOrder = order as SalesOrder
@@ -575,9 +590,10 @@ export async function fetchOrdersListPage(
   if (isOnline(workspaceId) && !isLocalWorkspaceMode(workspaceId)) {
     const fetchPage = async () => {
       const result = await runSupabaseAction('orders.listPage', () => {
-        const request = getSupabaseClientForTable(
+        const client = getSupabaseClientForTable(
           query.orderType === 'sales' ? 'sales_orders' : 'purchase_orders'
-        ).rpc('get_orders_list_page_optimized', {
+        )
+        const rpcArgs = {
           p_workspace_id: workspaceId,
           p_order_type: query.orderType,
           p_created_from: query.createdFrom ?? null,
@@ -593,7 +609,13 @@ export async function fetchOrdersListPage(
           p_page: query.page,
           p_page_size: query.pageSize,
           p_include_product_commission_preview: false
-        })
+        }
+        const request = query.orderType === 'sales'
+          ? client.rpc('get_sales_orders_list_page_filtered', {
+            ...rpcArgs,
+            p_advanced_filters: toRemoteAdvancedOrderFilters(query),
+          })
+          : client.rpc('get_orders_list_page_optimized', rpcArgs)
         return signal ? request.abortSignal(signal) : request
       })
       if (result.error) throw normalizeSupabaseActionError(result.error)
@@ -693,12 +715,13 @@ export async function fetchOrdersListPage(
     : readLocalPage()
 }
 
-async function fetchRemoteProductCommissionPreview(query: OrdersListPageQuery) {
+async function fetchRemoteProductCommissionPreview(query: OrdersListPageQuery, signal?: AbortSignal) {
   const workspaceId = query.workspaceId
   if (!workspaceId) return []
 
-  const response = await runSupabaseAction('orders.productCommissionPreview', () => getSupabaseClientForTable('sales_orders')
-    .rpc('get_orders_list_page_optimized', {
+  const response = await runSupabaseAction('orders.productCommissionPreview', () => {
+    const request = getSupabaseClientForTable('sales_orders')
+    .rpc('get_sales_orders_list_page_filtered', {
       p_workspace_id: workspaceId,
       p_order_type: 'sales',
       p_created_from: query.createdFrom ?? null,
@@ -713,8 +736,11 @@ async function fetchRemoteProductCommissionPreview(query: OrdersListPageQuery) {
       p_include_archived: query.includeArchived ?? false,
       p_page: 1,
       p_page_size: 1,
-      p_include_product_commission_preview: true
-    }))
+      p_include_product_commission_preview: true,
+      p_advanced_filters: toRemoteAdvancedOrderFilters(query),
+    })
+    return signal ? request.abortSignal(signal) : request
+  })
 
   if (response.error) throw normalizeSupabaseActionError(response.error)
   const payload = response.data as Record<string, unknown> | null
@@ -762,6 +788,19 @@ export function useOrdersListPage(
     request.paymentStatus,
     request.ecommerceFilter,
     request.commissionMode,
+    request.customerId,
+    request.productId,
+    request.sourceStorageId,
+    request.approvalStatus,
+    request.returnStatus,
+    request.paymentMethod,
+    request.currencies,
+    request.minTotal,
+    request.maxTotal,
+    request.minBalance,
+    request.maxBalance,
+    request.installmentFilter,
+    request.sort,
     request.search,
     request.includeArchived,
     request.includeCommerceAttribution,
@@ -864,7 +903,7 @@ export function useOrdersListPage(
   })
   const remoteCommissionPreviewQuery = useQuery({
     queryKey: queryKeys.orders.commissionPreview(commissionSummaryRequest, viewOwn),
-    queryFn: () => fetchRemoteProductCommissionPreview(commissionSummaryRequest),
+    queryFn: ({ signal }) => fetchRemoteProductCommissionPreview(commissionSummaryRequest, signal),
     enabled: request.enabled !== false
       && Boolean(workspaceId)
       && usesRemote

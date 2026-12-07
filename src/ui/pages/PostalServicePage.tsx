@@ -38,6 +38,9 @@ import {
   ShieldCheck,
   CircleAlert,
   CheckCircle2,
+  LayoutGrid,
+  List as ListIcon,
+  Phone,
 } from 'lucide-react'
 import {
   AppDialog,
@@ -264,6 +267,9 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   })
   autoScanContextRef.current = { scope, workspaceName, language: i18n.language, t, toast, locationCatalog }
   const [tab, setTab] = useState<PostalServiceTab>('shipments')
+  const [shipmentViewMode, setShipmentViewMode] = useState<'details' | 'grid'>(() =>
+    localStorage.getItem('postal_shipments_view_mode') === 'grid' ? 'grid' : 'details',
+  )
   const [shipmentPrintOpen, setShipmentPrintOpen] = useState(false)
   const [preparingShipmentPrint, setPreparingShipmentPrint] = useState(false)
   const preparingShipmentPrintRef = useRef(false)
@@ -297,6 +303,19 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   const bulkRunRef = useRef(false)
   const selectedBulkShipments = Object.values(bulkShipmentsById)
   const selectedBulkState = selectedBulkShipments[0]?.state ?? null
+  const setBulkShipmentSelected = useCallback((shipment: PostalShipmentPageRow, selected: boolean) => {
+    setBulkPreflightContexts({})
+    setBulkShipmentsById((current) => {
+      if (selected) {
+        const first = Object.values(current)[0]
+        if (first && first.state !== shipment.state) return current
+        return { ...current, [shipment.id]: shipment }
+      }
+      const next = { ...current }
+      delete next[shipment.id]
+      return next
+    })
+  }, [])
   const bulkNeedsNewTransfer = selectedBulkShipments.some(
     (shipment) => bulkPreflightContexts[shipment.id]?.transfer?.status !== 'authorized',
   )
@@ -829,6 +848,9 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     isLoading: archivedShipmentsQuery.isFetching,
     error: archivedShipmentsQuery.error,
   })
+  useEffect(() => {
+    localStorage.setItem('postal_shipments_view_mode', shipmentViewMode)
+  }, [shipmentViewMode])
   const summary = usePostalSummary(
     {
       ...scope,
@@ -1270,21 +1292,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
                     disabled={(!checked && lockedToDifferentState) || query.isFetching}
                     aria-label={t('postal.bulk.selectShipment', { shipment: formatPostalShipmentId(shipment) })}
                     onCheckedChange={(value) => {
-                      if (value === true) {
-                        setBulkPreflightContexts({})
-                        setBulkShipmentsById((current) => {
-                          const first = Object.values(current)[0]
-                          if (first && first.state !== shipment.state) return current
-                          return { ...current, [shipment.id]: shipment }
-                        })
-                      } else {
-                        setBulkPreflightContexts({})
-                        setBulkShipmentsById((current) => {
-                          const next = { ...current }
-                          delete next[shipment.id]
-                          return next
-                        })
-                      }
+                      setBulkShipmentSelected(shipment, value === true)
                     }}
                   />
                 )
@@ -1646,12 +1654,14 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     t,
     i18n.language,
     locationCatalog,
+    scope.workspaceId,
     navigate,
     scope.role,
     shipmentAction.busy,
     bulkSelectionMode,
     bulkShipmentsById,
     selectedBulkState,
+    setBulkShipmentSelected,
     query.isFetching,
   ])
   const table = useReactTable({
@@ -1953,6 +1963,36 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
               </SelectContent>
             </Select>
           )}
+          {tab === 'shipments' && (
+            <div
+              className="flex w-full items-center rounded-xl border border-border/50 bg-muted/50 p-1 sm:w-auto"
+              role="group"
+              aria-label={t('postal.shipmentViewMode')}
+            >
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={shipmentViewMode === 'details'}
+                className={`h-8 flex-1 gap-2 rounded-lg px-3 font-bold transition-all sm:flex-none ${shipmentViewMode === 'details' ? 'bg-background shadow-sm' : 'text-muted-foreground'}`}
+                onClick={() => setShipmentViewMode('details')}
+              >
+                <ListIcon className="h-3.5 w-3.5" />
+                {t('postal.shipmentDetails')}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={shipmentViewMode === 'grid'}
+                className={`h-8 flex-1 gap-2 rounded-lg px-3 font-bold transition-all sm:flex-none ${shipmentViewMode === 'grid' ? 'bg-background shadow-sm' : 'text-muted-foreground'}`}
+                onClick={() => setShipmentViewMode('grid')}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                {t('postal.shipmentGrid')}
+              </Button>
+            </div>
+          )}
           {tab === 'cod' && (
             <Select value={codKind} onValueChange={(value) => setCodKind(value as typeof codKind)}>
               <SelectTrigger className="w-full sm:w-56" aria-label={t('postal.codEventFilter')}>
@@ -2049,6 +2089,143 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
           <div className="flex min-h-48 flex-col items-center justify-center gap-3 text-muted-foreground">
             <PackageCheck className="h-10 w-10" />
             <p>{t('postal.empty')}</p>
+          </div>
+        ) : tab === 'shipments' && shipmentViewMode === 'grid' ? (
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+            {query.data.rows.map((row) => {
+              const shipment = row as PostalShipmentPageRow
+              const shipmentId = formatPostalShipmentId(shipment)
+              const destination = [
+                locationLabel(shipment.governorate, i18n.language, undefined, locationCatalog),
+                locationLabel(shipment.area, i18n.language, shipment.governorate, locationCatalog),
+              ].filter(Boolean).join(' / ')
+              const checked = Object.prototype.hasOwnProperty.call(bulkShipmentsById, shipment.id)
+              const lockedToDifferentState = selectedBulkState !== null && selectedBulkState !== shipment.state
+
+              return (
+                <article
+                  key={shipment.id}
+                  className="group flex min-w-0 flex-col overflow-hidden rounded-2xl border bg-gradient-to-br from-card via-card to-muted/30 shadow-sm transition-all hover:-translate-y-0.5 hover:border-primary/30 hover:shadow-md"
+                >
+                  <div className="flex items-start justify-between gap-3 border-b border-border/60 p-4">
+                    <div className="flex min-w-0 items-center gap-3">
+                      {bulkSelectionMode && (
+                        <Checkbox
+                          checked={checked}
+                          disabled={(!checked && lockedToDifferentState) || query.isFetching}
+                          aria-label={t('postal.bulk.selectShipment', { shipment: shipmentId })}
+                          onCheckedChange={(value) => setBulkShipmentSelected(shipment, value === true)}
+                        />
+                      )}
+                      <ShipmentAttachmentMosaic
+                        workspaceId={scope.workspaceId}
+                        shipmentId={shipment.id}
+                        attachments={shipment.attachmentMosaic ?? []}
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate font-mono text-xs text-muted-foreground" dir="ltr">
+                          {shipmentId}
+                        </p>
+                        <h3 className="mt-1 line-clamp-2 break-words font-semibold leading-snug text-foreground group-hover:text-primary">
+                          {shipment.recipient_name}
+                        </h3>
+                      </div>
+                    </div>
+                    <span className={`max-w-[45%] shrink-0 whitespace-normal rounded-full px-2.5 py-1 text-center text-[11px] font-semibold ${postalStatusClasses[shipment.state]}`}>
+                      {shipment.state === 'arrived' && shipment.arrived_branch_name
+                        ? t('postal.states.arrivedWithBranch', { branch: shipment.arrived_branch_name })
+                        : t(`postal.states.${shipment.state}`)}
+                    </span>
+                  </div>
+
+                  <div className="flex-1 space-y-3 p-4">
+                    <dl className="grid gap-3 text-sm">
+                      {scope.role === 'admin' && (
+                        <div className="flex min-w-0 items-start gap-2">
+                          <Building2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('postal.organizationName')}</dt>
+                            <dd className="truncate">{shipment.organization_name || '—'}</dd>
+                          </div>
+                        </div>
+                      )}
+                      <div className="flex min-w-0 items-start gap-2">
+                        <Phone className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('postal.recipientPhoneNumber')}</dt>
+                          <dd className="truncate" dir="ltr">{shipment.primary_phone}</dd>
+                        </div>
+                      </div>
+                      <div className="flex min-w-0 items-start gap-2">
+                        <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('postal.destination')}</dt>
+                          <dd className="line-clamp-2">{destination || '—'}</dd>
+                        </div>
+                      </div>
+                    </dl>
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-primary/15 bg-primary/5 px-3 py-2.5">
+                      <span className="flex min-w-0 items-center gap-2 text-xs font-medium text-muted-foreground">
+                        <CircleDollarSign className="h-4 w-4 shrink-0 text-primary" />
+                        <span>{t('postal.codAmount')}</span>
+                      </span>
+                      <span className="shrink-0 font-bold tabular-nums text-primary" dir="ltr">
+                        {Number(shipment.cod_amount).toLocaleString(i18n.language)} {t('postal.iqd')}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 border-t border-border/60 bg-muted/20 p-3">
+                    <Button
+                      variant="default"
+                      size="sm"
+                      className="flex-1 gap-2"
+                      onClick={() => navigate(`/post-service/shipments/${shipmentId}`)}
+                    >
+                      <Eye className="h-4 w-4" />
+                      {t('postal.view')}
+                    </Button>
+                    {scope.role === 'admin' && shipment.state === 'cancelled' && !shipment.is_archive && (
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        className="shrink-0"
+                        aria-label={t('postal.restoreDraft.action')}
+                        title={t('postal.restoreDraft.action')}
+                        onClick={() => setRestoreTarget(shipment)}
+                      >
+                        <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    )}
+                    {scope.role === 'admin' && shipment.state === 'cancelled' && !shipment.is_archive && (
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        className="shrink-0"
+                        aria-label={t('postal.archive.archiveAction')}
+                        title={t('postal.archive.archiveAction')}
+                        onClick={() => setArchiveTarget({ shipment, isArchive: true })}
+                      >
+                        <Archive className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    )}
+                    {(scope.role === 'admin' || scope.role === 'merchant') && shipment.state === 'draft' && (
+                      <Button
+                        variant="destructive"
+                        size="icon"
+                        className="shrink-0"
+                        aria-label={t('postal.deleteDraftAction')}
+                        title={t('postal.deleteDraftAction')}
+                        disabled={shipmentAction.busy}
+                        onClick={() => setDeleteTarget(shipment)}
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    )}
+                  </div>
+                </article>
+              )
+            })}
           </div>
         ) : (
           <div className="overflow-x-auto">

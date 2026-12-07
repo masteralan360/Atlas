@@ -67,12 +67,16 @@ export class AssetManager extends SimpleEventEmitter {
     private workspaceId: string | null = null;
     private workspaceMode: WorkspaceDataMode | null = null;
     private watchInterval: any = null;
+    private pendingInvoiceVersionSyncInterval: ReturnType<typeof setInterval> | null = null;
+    private pendingInvoiceVersionSyncOnlineHandler: (() => void) | null = null;
+    private pendingInvoiceVersionSyncInProgress = false;
 
     constructor() {
         super();
     }
 
     initialize(workspaceId: string, workspaceMode?: WorkspaceDataMode) {
+        this.stopPendingInvoiceVersionSyncWatcher();
         this.workspaceId = workspaceId;
         this.workspaceMode = workspaceMode ?? null;
         console.log('[AssetManager] Initialized for workspace:', workspaceId);
@@ -106,6 +110,56 @@ export class AssetManager extends SimpleEventEmitter {
                 }
             }
             this.startWatcher();
+        }
+
+        // Browser and PWA builds do not run the desktop resource watcher, but
+        // queued invoice PDFs still need to retry after reconnects and transient
+        // upload failures.
+        if (!isTauri() && !this.isLocalMode()) {
+            this.startPendingInvoiceVersionSyncWatcher();
+        }
+    }
+
+    private stopPendingInvoiceVersionSyncWatcher() {
+        if (this.pendingInvoiceVersionSyncInterval) {
+            clearInterval(this.pendingInvoiceVersionSyncInterval);
+            this.pendingInvoiceVersionSyncInterval = null;
+        }
+
+        if (this.pendingInvoiceVersionSyncOnlineHandler && typeof window !== 'undefined') {
+            window.removeEventListener('online', this.pendingInvoiceVersionSyncOnlineHandler);
+        }
+        this.pendingInvoiceVersionSyncOnlineHandler = null;
+    }
+
+    private startPendingInvoiceVersionSyncWatcher() {
+        if (!this.workspaceId || this.isLocalMode()) return;
+
+        const trySync = () => {
+            void this.syncPendingInvoiceVersions();
+        };
+
+        this.pendingInvoiceVersionSyncOnlineHandler = trySync;
+        if (typeof window !== 'undefined') {
+            window.addEventListener('online', trySync);
+        }
+
+        trySync();
+        this.pendingInvoiceVersionSyncInterval = setInterval(trySync, 60_000);
+    }
+
+    private async syncPendingInvoiceVersions() {
+        const workspaceId = this.workspaceId;
+        if (!workspaceId || this.isLocalMode() || this.pendingInvoiceVersionSyncInProgress) return;
+
+        this.pendingInvoiceVersionSyncInProgress = true;
+        try {
+            const { syncPendingInvoiceVersions } = await import('@/services/invoiceVersionService');
+            await syncPendingInvoiceVersions(workspaceId);
+        } catch (error) {
+            console.warn('[AssetManager] Pending invoice version sync delayed:', error);
+        } finally {
+            this.pendingInvoiceVersionSyncInProgress = false;
         }
     }
 
@@ -392,6 +446,7 @@ export class AssetManager extends SimpleEventEmitter {
             clearInterval(this.watchInterval);
             this.watchInterval = null;
         }
+        this.stopPendingInvoiceVersionSyncWatcher();
     }
 
     async scanAndSync() {
@@ -448,14 +503,17 @@ export class AssetManager extends SimpleEventEmitter {
         try {
             // New invoice saves are synchronized as immutable version records first.
             // The legacy invoice blob scan below remains for pre-versioning records.
-            await import('@/services/invoiceVersionService')
-                .then(({ syncPendingInvoiceVersions }) => syncPendingInvoiceVersions(this.workspaceId!))
-                .catch((error) => console.warn('[AssetManager] Pending invoice version sync delayed:', error));
+            await this.syncPendingInvoiceVersions();
 
             // Find invoices with pending sync status and local blobs
+            const pendingVersionRows = await db.invoice_versions
+                .where('workspaceId').equals(this.workspaceId)
+                .filter((version) => version.syncStatus === 'pending')
+                .toArray();
+            const pendingVersionInvoiceIds = new Set(pendingVersionRows.map((version) => version.invoiceId));
             const pendingInvoices = await db.invoices
                 .where('workspaceId').equals(this.workspaceId)
-                .filter(i => i.syncStatus === 'pending')
+                .filter(i => i.syncStatus === 'pending' && !pendingVersionInvoiceIds.has(i.id))
                 .toArray();
 
             if (pendingInvoices.length === 0) return;

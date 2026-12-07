@@ -377,6 +377,7 @@ export function PrintFlow({
 
             const activeBlob = preGeneratedBlob || await ensureSaveBlob()
             let savedInvoice: Invoice | null = null
+            let invoiceVersionPendingSync = false
 
             const snapshotData: any = {
                 ...invoiceData,
@@ -407,11 +408,12 @@ export function PrintFlow({
                     : activeBlob)
 
                 reportPdfProgress(0.96, 'print.progressSavingInvoice')
-                await persistInvoiceVersion({
+                const persistedVersion = await persistInvoiceVersion({
                     invoice: { ...savedInvoice, sourceId: savedInvoice.sourceId || effectiveId },
                     blob: finalBlob,
                     format: invoicePrintFormat,
                     author: { id: user?.id, name: user?.name || savedInvoice.createdByName },
+                    deferRemoteSync: true,
                     metadata: {
                         module: module || null,
                         title: title || null,
@@ -419,13 +421,18 @@ export function PrintFlow({
                         templateLabel: customTemplate?.label || null,
                     },
                 })
+                invoiceVersionPendingSync = persistedVersion.syncStatus === 'pending'
                 reportPdfProgress(1, 'print.progressSavingInvoice')
             }
 
             if (savedInvoice) {
                 toast({
-                    title: t('print.saveSuccess') || 'Invoice Saved',
-                    description: t('print.saveSuccessDesc') || 'A record of this invoice has been added to history.'
+                    title: invoiceVersionPendingSync
+                        ? t('print.savePending')
+                        : t('print.saveSuccess') || 'Invoice Saved',
+                    description: invoiceVersionPendingSync
+                        ? t('print.savePendingDesc')
+                        : t('print.saveSuccessDesc') || 'A record of this invoice has been added to history.'
                 })
             }
 
