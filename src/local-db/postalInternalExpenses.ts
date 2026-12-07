@@ -16,7 +16,12 @@ export interface PostalInternalExpense {
   organization_name: string
   payee: string
   amount: number
+  delivery_fee: number | null
   paid: number
+  received: number
+  amount_due: number
+  payable_due: number
+  receivable_due: number
   shipment_number: number
   shipment_created_at: string
   governorate: string
@@ -38,9 +43,13 @@ export type PostalBranchExpensePrintInput = Omit<PostalInternalExpenseStatementI
 
 export interface PostalBranchExpensePrintData {
   branch: Pick<PostalBranch, 'id' | 'name' | 'governorate' | 'address'>
-  entries: Array<PostalInternalExpense & { qr_id: string; delivery_fee: number | null }>
+  entries: Array<PostalInternalExpense & { qr_id: string }>
   amount: bigint
+  deliveryFee: bigint
   paid: bigint
+  received: bigint
+  payableDue: bigint
+  receivableDue: bigint
   start?: string
   end?: string
   generatedAt: string
@@ -54,7 +63,13 @@ function normalizeExpense(value: unknown, workspaceId: string): PostalInternalEx
     || [row.shipment_created_at, row.created_at, row.updated_at].some((field) =>
       typeof field !== 'string' || !Number.isFinite(Date.parse(field)))
     || !Number.isSafeInteger(row.amount) || row.amount <= 0 || row.amount > 999999999999
-    || !Number.isSafeInteger(row.paid) || row.paid < 0 || row.paid > row.amount
+    || (row.delivery_fee !== null && (!Number.isSafeInteger(row.delivery_fee) || row.delivery_fee < 0 || row.delivery_fee > 999999999999))
+    || !Number.isSafeInteger(row.paid) || row.paid < 0 || row.paid > 999999999999
+    || !Number.isSafeInteger(row.received) || row.received < 0
+    || !Number.isSafeInteger(row.amount_due)
+    || !Number.isSafeInteger(row.payable_due) || row.payable_due !== Math.max(row.amount_due, 0)
+    || !Number.isSafeInteger(row.receivable_due) || row.receivable_due !== Math.max(-row.amount_due, 0)
+    || row.amount_due !== (row.delivery_fee ?? 0) - row.amount - row.paid + row.received
     || !Number.isSafeInteger(row.shipment_number) || row.shipment_number < 1) {
     throw new Error('postal_invalid_result')
   }
@@ -104,13 +119,25 @@ async function fetchStatementPage(input: PostalInternalExpenseStatementInput, si
   if (!data || !Array.isArray(data.rows) || data.rows.length > input.pageSize
     || !Number.isSafeInteger(data.total) || data.total < data.rows.length
     || typeof data.amount !== 'string' || !/^\d+$/.test(data.amount)
+    || typeof data.delivery_fee !== 'string' || !/^\d+$/.test(data.delivery_fee)
     || typeof data.paid !== 'string' || !/^\d+$/.test(data.paid)
-    || BigInt(data.paid) > BigInt(data.amount)) {
+    || typeof data.received !== 'string' || !/^\d+$/.test(data.received)
+    || typeof data.payable_due !== 'string' || !/^\d+$/.test(data.payable_due)
+    || typeof data.receivable_due !== 'string' || !/^\d+$/.test(data.receivable_due)) {
     throw new Error('postal_invalid_result')
   }
   const entries: PostalInternalExpense[] = data.rows.map((row: unknown) => normalizeExpense(row, input.workspaceId))
   if (entries.some((row) => row.branch_id !== input.branchId)) throw new Error('postal_invalid_result')
-  return { entries, total: Number(data.total), amount: BigInt(data.amount), paid: BigInt(data.paid) }
+  return {
+    entries,
+    total: Number(data.total),
+    amount: BigInt(data.amount),
+    deliveryFee: BigInt(data.delivery_fee),
+    paid: BigInt(data.paid),
+    received: BigInt(data.received),
+    payableDue: BigInt(data.payable_due),
+    receivableDue: BigInt(data.receivable_due),
+  }
 }
 
 export async function fetchPostalBranchExpensePrint(input: PostalBranchExpensePrintInput, signal: AbortSignal) {
@@ -132,32 +159,39 @@ export async function fetchPostalBranchExpensePrint(input: PostalBranchExpensePr
     const entries = [...first.entries]
     for (let page = 2; page <= Math.ceil(first.total / batchSize); page++) {
       const next = await fetchStatementPage({ ...input, page, pageSize: batchSize }, signal)
-      if (next.total !== first.total || next.amount !== first.amount || next.paid !== first.paid) {
+      if (next.total !== first.total || next.amount !== first.amount || next.deliveryFee !== first.deliveryFee
+        || next.paid !== first.paid || next.received !== first.received
+        || next.payableDue !== first.payableDue || next.receivableDue !== first.receivableDue) {
         throw new Error('postal_statement_changed')
       }
       entries.push(...next.entries)
     }
     const shipmentIds = [...new Set(entries.map((entry) => entry.shipment_id))]
     const totals = entries.reduce((sum, entry) => ({
-      amount: sum.amount + BigInt(entry.amount), paid: sum.paid + BigInt(entry.paid),
-    }), { amount: 0n, paid: 0n })
+      amount: sum.amount + BigInt(entry.amount),
+      deliveryFee: sum.deliveryFee + BigInt(entry.delivery_fee ?? 0),
+      paid: sum.paid + BigInt(entry.paid),
+      received: sum.received + BigInt(entry.received),
+      payableDue: sum.payableDue + BigInt(entry.payable_due),
+      receivableDue: sum.receivableDue + BigInt(entry.receivable_due),
+    }), { amount: 0n, deliveryFee: 0n, paid: 0n, received: 0n, payableDue: 0n, receivableDue: 0n })
     if (entries.length !== first.total || shipmentIds.length !== first.total
-      || totals.amount !== first.amount || totals.paid !== first.paid) throw new Error('postal_statement_changed')
+      || totals.amount !== first.amount || totals.deliveryFee !== first.deliveryFee || totals.paid !== first.paid
+      || totals.received !== first.received || totals.payableDue !== first.payableDue
+      || totals.receivableDue !== first.receivableDue) throw new Error('postal_statement_changed')
 
-    const shipmentDetails = new Map<string, { qr_id: string; delivery_fee: number | null }>()
+    const shipmentDetails = new Map<string, { qr_id: string }>()
     for (let offset = 0; offset < shipmentIds.length; offset += batchSize) {
       const batch = shipmentIds.slice(offset, offset + batchSize)
-      const { data, error } = await supabase.from('postal_shipments').select('id,qr_id,delivery_fee')
+      const { data, error } = await supabase.from('postal_shipments').select('id,qr_id')
         .eq('workspace_id', input.workspaceId).is('deleted_at', null)
         .in('id', batch).abortSignal(signal)
       if (error) throw error
       for (const row of data ?? []) {
-        const deliveryFee = row.delivery_fee === null ? null : Number(row.delivery_fee)
-        if (!batch.includes(row.id) || typeof row.qr_id !== 'string' || !row.qr_id
-          || (deliveryFee !== null && (!Number.isSafeInteger(deliveryFee) || deliveryFee <= 0 || deliveryFee > 999999999999))) {
+        if (!batch.includes(row.id) || typeof row.qr_id !== 'string' || !row.qr_id) {
           throw new Error('postal_invalid_result')
         }
-        shipmentDetails.set(row.id, { qr_id: row.qr_id, delivery_fee: deliveryFee })
+        shipmentDetails.set(row.id, { qr_id: row.qr_id })
       }
     }
     const printEntries = entries.map((entry) => {

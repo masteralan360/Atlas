@@ -1,7 +1,7 @@
 import { usePostalAction } from './usePostalAccess'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Loader2, ShieldCheck } from 'lucide-react'
+import { ArrowDownLeft, ArrowUpRight, Check, Loader2, ShieldCheck } from 'lucide-react'
 import {
   AppDialog,
   AppDialogBody,
@@ -73,7 +73,7 @@ export function OperationDialog({
   onSuccess?: () => void
   onClose: () => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const locationCatalogQuery = usePostalLocationCatalog(scope)
   const locationCatalog = locationCatalogQuery.data ?? emptyPostalLocationCatalog
   const needsBranch =
@@ -222,6 +222,13 @@ export function OperationDialog({
       Number.isSafeInteger(internalExpenseAmount) &&
       internalExpenseAmount > 0 &&
       internalExpenseAmount <= 999999999999)
+  const deliveryExpenseBalance =
+    Number(shipment.delivery_fee ?? 0) - (internalExpenseAmount ?? 0)
+  const deliveryExpenseBalanceLabel = deliveryExpenseBalance > 0
+    ? 'postal.internalExpense.companyOwes'
+    : deliveryExpenseBalance < 0
+      ? 'postal.internalExpense.payeeOwes'
+      : 'postal.internalExpense.settled'
   const validReceiveFee =
     !!tariff || (shipment.delivery_fee_addon ?? 0) > 0
   const receiveTariffFor = (currentShipment: PostalShipment) => {
@@ -383,6 +390,31 @@ export function OperationDialog({
                 >
                   {t('postal.errors.internalExpenseRequired')}
                 </p>
+              )}
+              {validInternalExpenseAmount && internalExpenseAmount !== null && (
+                <div className="rounded-xl border bg-muted/30 p-3 text-sm" aria-live="polite">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-muted-foreground">{t('postal.internalExpense.deliveryFee')}</span>
+                    <bdi className="font-medium tabular-nums">{Number(shipment.delivery_fee ?? 0).toLocaleString(i18n.language)} {t('postal.iqd')}</bdi>
+                  </div>
+                  <div className="mt-1 flex items-center justify-between gap-3">
+                    <span className="text-muted-foreground">{t('postal.internalExpense.amount')}</span>
+                    <bdi className="font-medium tabular-nums">{internalExpenseAmount.toLocaleString(i18n.language)} {t('postal.iqd')}</bdi>
+                  </div>
+                  <div className="mt-2 flex items-center justify-between gap-3 border-t pt-2 font-semibold">
+                    <span className="flex items-center gap-2">
+                      {deliveryExpenseBalance > 0 ? <ArrowUpRight className="h-4 w-4 text-amber-600" aria-hidden="true" />
+                        : deliveryExpenseBalance < 0 ? <ArrowDownLeft className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                          : <Check className="h-4 w-4 text-muted-foreground" aria-hidden="true" />}
+                      {deliveryExpenseBalance === 0
+                        ? t(deliveryExpenseBalanceLabel)
+                        : `${t('postal.internalExpense.amountDue')} · ${t(deliveryExpenseBalanceLabel)}`}
+                    </span>
+                    <bdi className="tabular-nums">
+                      {Math.abs(deliveryExpenseBalance).toLocaleString(i18n.language)} {t('postal.iqd')}
+                    </bdi>
+                  </div>
+                </div>
               )}
             </div>
           )}

@@ -2452,12 +2452,17 @@ const SAMPLE_POSTAL_BRANCH_EXPENSE_DATA: PostalBranchExpensePrintData = {
         id: 'sample-postal-branch-expense', workspace_id: 'sample-workspace', shipment_id: 'sample-postal-shipment',
         branch_id: 'sample-postal-branch', branch_name: 'Sample Distribution Branch', organization_name: 'Sample Merchant',
         payee: 'Sample Distributor', governorate: 'basra', area: 'al-zubair', amount: 5000, paid: 2000,
+        received: 0, amount_due: -2000, payable_due: 0, receivable_due: 2000,
         shipment_number: SAMPLE_POSTAL_SHIPMENT.shipment_number, shipment_created_at: SAMPLE_POSTAL_SHIPMENT.created_at,
         created_at: SAMPLE_POSTAL_SHIPMENT.created_at, updated_at: SAMPLE_POSTAL_SHIPMENT.updated_at,
         qr_id: SAMPLE_POSTAL_SHIPMENT.qr_id, delivery_fee: SAMPLE_POSTAL_SHIPMENT.delivery_fee ?? null,
     }],
     amount: 5000n,
+    deliveryFee: 5000n,
     paid: 2000n,
+    received: 0n,
+    payableDue: 0n,
+    receivableDue: 2000n,
     generatedAt: SAMPLE_POSTAL_SHIPMENT.created_at,
 }
 

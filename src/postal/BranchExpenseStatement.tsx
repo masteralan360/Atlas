@@ -70,9 +70,12 @@ export function BranchExpenseStatement({ scope }: { scope: PostalScope }) {
       ),
     },
     ...([
+      ['deliveryFee', (entry: PostalInternalExpense) => entry.delivery_fee ?? 0],
       ['amount', (entry: PostalInternalExpense) => entry.amount],
       ['paid', (entry: PostalInternalExpense) => entry.paid],
-      ['outstanding', (entry: PostalInternalExpense) => entry.amount - entry.paid],
+      ['received', (entry: PostalInternalExpense) => entry.received],
+      ['companyOwes', (entry: PostalInternalExpense) => entry.payable_due],
+      ['payeeOwes', (entry: PostalInternalExpense) => entry.receivable_due],
     ] as const).map(([key, value]): ColumnDef<PostalInternalExpense> => ({
       id: key, header: t(`postal.internalExpense.${key}`),
       cell: ({ row }) => <bdi className="whitespace-nowrap tabular-nums">{money.format(value(row.original))}</bdi>,
@@ -120,10 +123,14 @@ export function BranchExpenseStatement({ scope }: { scope: PostalScope }) {
         <Card>
           <CardHeader className="gap-4 p-4">
             {statement && (
-              <dl className="grid gap-3 sm:grid-cols-3">
+              <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {([
-                  ['amount', statement.amount], ['paid', statement.paid],
-                  ['outstanding', statement.amount - statement.paid],
+                  ['deliveryFee', statement.deliveryFee],
+                  ['amount', statement.amount],
+                  ['paid', statement.paid],
+                  ['received', statement.received],
+                  ['companyOwes', statement.payableDue],
+                  ['payeeOwes', statement.receivableDue],
                 ] as const).map(([label, value]) => (
                   <div key={label} className="rounded-lg bg-muted/50 p-3">
                     <dt className="text-sm text-muted-foreground">{t(`postal.internalExpense.${label}`)}</dt>

@@ -129,12 +129,16 @@ describe('branch delivery expense statement templates', () => {
             id: `expense-${index}`, workspace_id: 'workspace', shipment_id: `shipment-${index}`,
             branch_id: branch.id, branch_name: branch.name, organization_name: `Merchant ${index + 1}`,
             payee: 'Local Courier', governorate: 'basra', area: 'zubair', amount: 5000, paid: 2000,
+            received: 0, amount_due: -2000, payable_due: 0, receivable_due: 2000,
             shipment_number: index + 1, shipment_created_at: date, created_at: date, updated_at: date,
             qr_id: '00000000-0000-4000-8000-000000000007', delivery_fee: 5000,
         }))
         const options = {
             printLang: 'en',
-            postalBranchExpenseStatementData: { branch, entries, amount: 45000n, paid: 18000n, generatedAt: date },
+            postalBranchExpenseStatementData: {
+                branch, entries, amount: 45000n, deliveryFee: 45000n, paid: 18000n,
+                received: 0n, payableDue: 0n, receivableDue: 18000n, generatedAt: date,
+            },
         }
         const layout = {
             version: 1 as const, moduleTypeKey: target.moduleTypeKey, page: { widthMm: 297, heightMm: 210 },
@@ -151,7 +155,7 @@ describe('branch delivery expense statement templates', () => {
         expect(first).toContain('PS-2026-000001')
         expect(first).not.toContain('PS-2026-000009')
         expect(last).toContain('PS-2026-000009')
-        expect(last).toContain('27,000 IQD')
+        expect(last).toContain('18,000 IQD')
         expect(first + last).not.toContain('Local Courier')
     })
 })

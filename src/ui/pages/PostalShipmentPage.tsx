@@ -727,7 +727,7 @@ export default function PostalShipmentPage({
                   <Truck className="h-5 w-5 text-primary" aria-hidden="true" />
                   {t('postal.internalExpense.title')}
                 </h2>
-                <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   <div className="min-w-0">
                     <dt className="text-sm text-muted-foreground">{t('postal.internalExpense.branch')}</dt>
                     <dd className="break-words font-medium">{internalExpense.branch_name}</dd>
@@ -737,9 +737,12 @@ export default function PostalShipmentPage({
                     <dd className="break-words font-medium">{internalExpense.payee}</dd>
                   </div>
                   {([
+                    ['deliveryFee', internalExpense.delivery_fee ?? 0],
                     ['amount', internalExpense.amount],
                     ['paid', internalExpense.paid],
-                    ['outstanding', internalExpense.amount - internalExpense.paid],
+                    ['received', internalExpense.received],
+                    ['companyOwes', internalExpense.payable_due],
+                    ['payeeOwes', internalExpense.receivable_due],
                   ] as const).map(([label, amount]) => (
                     <div key={label}>
                       <dt className="text-sm text-muted-foreground">{t(`postal.internalExpense.${label}`)}</dt>
@@ -749,12 +752,19 @@ export default function PostalShipmentPage({
                     </div>
                   ))}
                 </dl>
-                {internalExpense.paid < internalExpense.amount && (
+                {internalExpense.amount_due === 0 && (
+                  <p className="rounded-lg bg-muted/50 p-3 text-sm font-medium text-muted-foreground">
+                    {t('postal.internalExpense.settled')}
+                  </p>
+                )}
+                {internalExpense.amount_due !== 0 && (
                   <div className="flex justify-end border-t pt-4">
                     <Button className="w-full gap-2 sm:w-auto" disabled={internalExpenseQuery.isFetching}
                       onClick={() => setPayout(internalExpense)}>
                       <CircleDollarSign className="h-4 w-4" aria-hidden="true" />
-                      {t('postal.internalExpense.recordPayout')}
+                      {t(internalExpense.amount_due > 0
+                        ? 'postal.internalExpense.recordPayout'
+                        : 'postal.internalExpense.recordCollection')}
                     </Button>
                   </div>
                 )}

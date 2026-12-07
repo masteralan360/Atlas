@@ -38,6 +38,8 @@ import type {
 import { supportsSalesAgentWorkflows } from './models'
 
 export type OrdersListType = 'sales' | 'purchase'
+export type OrdersListSort = 'created_desc' | 'created_asc' | 'total_desc' | 'total_asc' | 'delivery_asc' | 'delivery_desc' | 'order_number_asc' | 'order_number_desc'
+export type OrdersListInstallmentFilter = 'all' | 'installments' | 'nonInstallments'
 
 export interface OrdersListPageQuery {
   workspaceId?: string
@@ -50,6 +52,19 @@ export interface OrdersListPageQuery {
   paymentStatus?: string
   ecommerceFilter?: string
   commissionMode?: string
+  customerId?: string
+  productId?: string
+  sourceStorageId?: string
+  approvalStatus?: string
+  returnStatus?: string
+  paymentMethod?: string
+  currencies?: CurrencyCode[]
+  minTotal?: number
+  maxTotal?: number
+  minBalance?: number
+  maxBalance?: number
+  installmentFilter?: OrdersListInstallmentFilter
+  sort?: OrdersListSort
   search?: string
   includeArchived?: boolean
   includeCommerceAttribution?: boolean
@@ -57,6 +72,48 @@ export interface OrdersListPageQuery {
   pageSize: number
   refreshToken?: number
   enabled?: boolean
+}
+
+const DEFAULT_ORDERS_LIST_SORT: OrdersListSort = 'created_desc'
+
+function compareOrderListRows(
+  left: SalesOrder | PurchaseOrder,
+  right: SalesOrder | PurchaseOrder,
+  sort: OrdersListSort
+) {
+  let comparison = 0
+  switch (sort) {
+    case 'created_asc':
+      comparison = left.createdAt.localeCompare(right.createdAt)
+      break
+    case 'total_desc':
+      comparison = right.total - left.total
+      break
+    case 'total_asc':
+      comparison = left.total - right.total
+      break
+    case 'delivery_asc':
+    case 'delivery_desc': {
+      const leftDate = left.actualDeliveryDate || left.expectedDeliveryDate || null
+      const rightDate = right.actualDeliveryDate || right.expectedDeliveryDate || null
+      if (leftDate === null && rightDate !== null) comparison = 1
+      else if (leftDate !== null && rightDate === null) comparison = -1
+      else if (leftDate && rightDate) {
+        comparison = leftDate.localeCompare(rightDate) * (sort === 'delivery_asc' ? 1 : -1)
+      }
+      break
+    }
+    case 'order_number_asc':
+      comparison = left.orderNumber.localeCompare(right.orderNumber, undefined, { numeric: true, sensitivity: 'base' })
+      break
+    case 'order_number_desc':
+      comparison = right.orderNumber.localeCompare(left.orderNumber, undefined, { numeric: true, sensitivity: 'base' })
+      break
+    case 'created_desc':
+    default:
+      comparison = right.createdAt.localeCompare(left.createdAt)
+  }
+  return comparison || right.id.localeCompare(left.id)
 }
 
 export interface OrdersListPage {
@@ -141,12 +198,33 @@ function matchesOrderFilters(
   if (query.fulfilledTo && (!order.actualDeliveryDate || order.actualDeliveryDate >= query.fulfilledTo)) return false
   if (query.status && query.status !== 'all' && order.status !== query.status) return false
 
+  if (query.orderType === 'sales') {
+    const salesOrder = order as SalesOrder
+    if (query.customerId && salesOrder.businessPartnerId !== query.customerId && salesOrder.customerId !== query.customerId) return false
+    if (query.productId && !salesOrder.items.some((item) => item.productId === query.productId)) return false
+    if (query.sourceStorageId && salesOrder.sourceStorageId !== query.sourceStorageId) return false
+    if (query.approvalStatus) {
+      const approvalStatus = salesOrder.approvalStatus || 'none'
+      if (approvalStatus !== query.approvalStatus) return false
+    }
+    if (query.returnStatus && (salesOrder.returnStatus || 'none') !== query.returnStatus) return false
+    if (query.paymentMethod && salesOrder.paymentMethod !== query.paymentMethod) return false
+    if (query.currencies?.length && !query.currencies.includes(salesOrder.currency)) return false
+    if (query.minTotal !== undefined && salesOrder.total < query.minTotal) return false
+    if (query.maxTotal !== undefined && salesOrder.total > query.maxTotal) return false
+    if (query.installmentFilter === 'installments' && !salesOrder.isInstallmentBased) return false
+    if (query.installmentFilter === 'nonInstallments' && salesOrder.isInstallmentBased) return false
+  }
+
   const paymentStatus = getOrderPaymentStatus(order)
   if (query.paymentStatus === 'returned') {
     if (query.orderType !== 'sales' || (order as SalesOrder).returnStatus !== 'full') return false
   } else if (query.paymentStatus && query.paymentStatus !== 'all' && paymentStatus !== query.paymentStatus) {
     return false
   }
+  const balance = getOrderBalanceAmount(order)
+  if (query.minBalance !== undefined && balance < query.minBalance) return false
+  if (query.maxBalance !== undefined && balance > query.maxBalance) return false
 
   if (query.orderType === 'sales') {
     const salesOrder = order as SalesOrder
@@ -321,6 +399,22 @@ async function readLocalOrdersListPage(
   let maxCreatedAt: string | null = null
   const pageSize = Math.max(1, query.pageSize)
   const offset = (Math.max(1, query.page) - 1) * pageSize
+  const retainedRows: Array<SalesOrder | PurchaseOrder> = []
+  const retainedRowLimit = offset + pageSize
+  const sort = query.sort || DEFAULT_ORDERS_LIST_SORT
+
+  const retainOrderForPage = (order: SalesOrder | PurchaseOrder) => {
+    let low = 0
+    let high = retainedRows.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      if (compareOrderListRows(retainedRows[middle], order, sort) <= 0) low = middle + 1
+      else high = middle
+    }
+    if (low >= retainedRowLimit) return
+    retainedRows.splice(low, 0, order)
+    if (retainedRows.length > retainedRowLimit) retainedRows.pop()
+  }
 
   await getBase().reverse().each((rawOrder) => {
     const order = getVisibleMatchingOrder(rawOrder as SalesOrder | PurchaseOrder)
@@ -355,9 +449,10 @@ async function readLocalOrdersListPage(
       }
     }
 
-    const pagePosition = totalCount - 1
-    if (pagePosition >= offset && pageRows.length < pageSize) pageRows.push(order)
+    retainOrderForPage(order)
   })
+
+  pageRows.push(...retainedRows.slice(offset))
 
   const productCommissionPreviewByCurrency = isSales && commissionPreview
     ? await summarizeLocalProductCommissions(commissionOrderIds, workspaceId, access, commissionPreview)

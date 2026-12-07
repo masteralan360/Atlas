@@ -10,15 +10,17 @@ import {
 
 const printColumns = [
   { key: 'row_number', label: '#', width: 3 },
-  { key: 'receipt_number', label: 'postal.statement.receiptNumber', width: 12 },
-  { key: 'organization', label: 'postal.organizationName', width: 12 },
-  { key: 'payee', label: 'postal.internalExpense.payee', width: 14 },
-  { key: 'destination', label: 'postal.destination', width: 14 },
-  { key: 'expense_date', label: 'postal.internalExpense.expenseDate', width: 9 },
-  { key: 'amount', label: 'postal.internalExpense.amount', width: 9 },
-  { key: 'delivery_fee', label: 'postal.deliveryFee', width: 9 },
-  { key: 'paid', label: 'postal.internalExpense.paid', width: 9 },
-  { key: 'outstanding', label: 'postal.internalExpense.outstanding', width: 9 },
+  { key: 'receipt_number', label: 'postal.statement.receiptNumber', width: 10 },
+  { key: 'organization', label: 'postal.organizationName', width: 10 },
+  { key: 'payee', label: 'postal.internalExpense.payee', width: 11 },
+  { key: 'destination', label: 'postal.destination', width: 11 },
+  { key: 'expense_date', label: 'postal.internalExpense.expenseDate', width: 8 },
+  { key: 'delivery_fee', label: 'postal.internalExpense.deliveryFee', width: 7 },
+  { key: 'amount', label: 'postal.internalExpense.amount', width: 7 },
+  { key: 'paid', label: 'postal.internalExpense.paid', width: 7 },
+  { key: 'received', label: 'postal.internalExpense.received', width: 7 },
+  { key: 'company_owes', label: 'postal.internalExpense.companyOwes', width: 9 },
+  { key: 'payee_owes', label: 'postal.internalExpense.payeeOwes', width: 10 },
 ] as const
 
 export const POSTAL_BRANCH_EXPENSE_VISIBILITY_FIELDS = printColumns.map(({ key, label }) => ({ key, label }))
@@ -54,7 +56,14 @@ function BranchExpenseStatementPrintPage({
     ? `${data.start ? date(data.start) : '…'} - ${data.end ? date(Date.parse(data.end) - 1) : '…'}`
     : t('postal.statement.allDates')
   const currency = t('postal.iqd')
-  const totals = { amount: data.amount, paid: data.paid, outstanding: data.amount - data.paid }
+  const totals = {
+    amount: data.amount,
+    delivery_fee: data.deliveryFee,
+    paid: data.paid,
+    received: data.received,
+    company_owes: data.payableDue,
+    payee_owes: data.receivableDue,
+  }
   const visibleColumns = printColumns.filter((column) => !hiddenFields[column.key])
 
   const renderCell = (key: typeof printColumns[number]['key'], entry: PostalBranchExpensePrintData['entries'][number], index: number) => {
@@ -85,11 +94,15 @@ function BranchExpenseStatementPrintPage({
           {entry.delivery_fee === null ? '—' : number.format(entry.delivery_fee)}
         </td>
       case 'amount':
+        return <td key={key} className={numericCell}>{number.format(entry.amount)}</td>
       case 'paid':
-      case 'outstanding':
-        return <td key={key} className={`${numericCell} ${key === 'outstanding' ? 'font-semibold' : ''}`}>
-          {number.format(key === 'outstanding' ? entry.amount - entry.paid : entry[key])}
-        </td>
+        return <td key={key} className={numericCell}>{number.format(entry.paid)}</td>
+      case 'received':
+        return <td key={key} className={numericCell}>{number.format(entry.received)}</td>
+      case 'company_owes':
+        return <td key={key} className={`${numericCell} font-semibold`}>{number.format(entry.payable_due)}</td>
+      case 'payee_owes':
+        return <td key={key} className={`${numericCell} font-semibold`}>{number.format(entry.receivable_due)}</td>
     }
   }
 
@@ -107,7 +120,8 @@ function BranchExpenseStatementPrintPage({
       summaryStart={<>
         <p><b>{t('postal.statement.printed')}:</b> <bdi dir="ltr">{new Date(data.generatedAt).toLocaleString(printLang, { dateStyle: 'medium', timeStyle: 'short' })}</bdi></p>
         <p><b>{t('postal.statement.period')}:</b> <bdi dir="ltr">{periodLabel}</bdi></p>
-        <p><b>{currency} · {t('postal.internalExpense.outstanding')}:</b> <bdi dir="ltr">{number.format(totals.outstanding)}</bdi></p>
+        <p><b>{t('postal.internalExpense.companyOwes')}:</b> <bdi dir="ltr">{number.format(totals.company_owes)} {currency}</bdi></p>
+        <p><b>{t('postal.internalExpense.payeeOwes')}:</b> <bdi dir="ltr">{number.format(totals.payee_owes)} {currency}</bdi></p>
       </>}
       summaryMiddle={<>
         <p><b>{t('postal.statement.shipmentCount')}:</b> <bdi dir="ltr">{number.format(data.shipmentCount)}</bdi></p>
@@ -116,7 +130,9 @@ function BranchExpenseStatementPrintPage({
       </>}
       summaryEnd={<>
         <p><b>{t('postal.internalExpense.amount')}:</b> <bdi dir="ltr">{number.format(totals.amount)} {currency}</bdi></p>
+        <p><b>{t('postal.internalExpense.deliveryFee')}:</b> <bdi dir="ltr">{number.format(totals.delivery_fee)} {currency}</bdi></p>
         <p><b>{t('postal.internalExpense.paid')}:</b> <bdi dir="ltr">{number.format(totals.paid)} {currency}</bdi></p>
+        <p><b>{t('postal.internalExpense.received')}:</b> <bdi dir="ltr">{number.format(totals.received)} {currency}</bdi></p>
       </>}
       summaryHint={t('postal.internalExpense.printSummaryHint')}
     >
@@ -130,7 +146,7 @@ function BranchExpenseStatementPrintPage({
         {data.isLastPage && <tr className="bg-slate-200 font-bold" data-pdf-keep-together>
           {visibleColumns.map(({ key }, index) => <td key={key} className={numericCell}>
             {index === 0 && <span className="block text-[7px]">{t('postal.statement.periodTotals')}</span>}
-            {key in totals && <bdi>{number.format(totals[key as keyof typeof totals])}{key === 'outstanding' ? ` ${currency}` : ''}</bdi>}
+            {key in totals && <bdi>{number.format(totals[key as keyof typeof totals])}{key === 'row_number' ? '' : ` ${currency}`}</bdi>}
           </td>)}
         </tr>}
       </PostalStatementPrintTable>
