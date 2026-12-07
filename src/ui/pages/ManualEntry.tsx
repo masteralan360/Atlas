@@ -436,7 +436,6 @@ export function ManualEntry() {
         blob: pdfBlob,
         format: 'a4',
         author: { id: user?.id, name: user?.name },
-        deferRemoteSync: true,
         metadata: {
           module: 'manual_entry',
           manualEntryId: entryId,

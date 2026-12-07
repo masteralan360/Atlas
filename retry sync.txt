@@ -2,11 +2,17 @@ PWA Faster
 
 Local workspace
 
-CRUD Performance debugger for app loading
+#Assistance
 
-Not activated
+#CRUD Performance debugger for app loading
 
-Downloading resources limit
+#Not activated
+
+#Downloading resources limit
+
+#Sales Order Predictions
+
+#Pending PAYG in admin dashboard
 
 sidebar redesign mobile view
 

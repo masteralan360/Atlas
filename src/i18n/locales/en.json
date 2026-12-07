@@ -6883,7 +6883,7 @@
     "saveSuccess": "Invoice Saved",
     "saveSuccessDesc": "A record of this invoice has been added to history.",
     "savePending": "Invoice Saved on This Device",
-    "savePendingDesc": "The PDF is queued and will sync when the connection is available.",
+    "savePendingDesc": "The PDF is queued and will retry in the background.",
     "saveError": "Save Failed",
     "saveErrorDesc": "Could not save invoice record.",
     "progressTitle": "Saving & Printing",

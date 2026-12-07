@@ -20,8 +20,6 @@ type PersistInvoiceVersionOptions = {
     format: InvoicePrintFormat
     author: InvoiceVersionAuthor
     metadata?: Record<string, unknown>
-    /** Queue locally and let background sync upload after the caller proceeds. */
-    deferRemoteSync?: boolean
 }
 
 const sanitizePathSegment = (value: string) =>
@@ -191,7 +189,6 @@ export async function persistInvoiceVersion({
     format,
     author,
     metadata,
-    deferRemoteSync = false,
 }: PersistInvoiceVersionOptions): Promise<InvoiceVersion> {
     const versionId = generateId()
     const sourceId = getInvoiceSourceId(invoice)
@@ -208,7 +205,7 @@ export async function persistInvoiceVersion({
         return storeLocalVersion(invoice, versionId, blob, format, author, 'synced', localPath, metadata)
     }
 
-    if (deferRemoteSync || !isOnline()) {
+    if (!isOnline()) {
         return storeLocalVersion(invoice, versionId, blob, format, author, 'pending', null, metadata)
     }
 

@@ -413,7 +413,6 @@ export function PrintFlow({
                     blob: finalBlob,
                     format: invoicePrintFormat,
                     author: { id: user?.id, name: user?.name || savedInvoice.createdByName },
-                    deferRemoteSync: true,
                     metadata: {
                         module: module || null,
                         title: title || null,
