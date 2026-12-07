@@ -1958,6 +1958,11 @@
     "deleteTitle": "Delete Discount",
     "deleteDescription": "This discount will no longer apply to sales or marketplace pricing.",
     "searchPlaceholder": "Search discounts...",
+    "cachedData": "Showing cached workspace data. It may be out of date until sync completes.",
+    "loadFailed": "Discounts could not be loaded. Try again.",
+    "pendingSync": "Pending sync",
+    "pendingRemoval": "Pending removal",
+    "syncConflict": "Needs review",
     "missingProduct": "Deleted product",
     "missingCategory": "Deleted category",
     "stock": "Stock",
@@ -1992,7 +1997,9 @@
       "percentage": "Percentage"
     },
     "summary": {
-      "total": "Total discounts"
+      "total": "Total discounts",
+      "visiblePageDescription": "Status counts cover the items shown on this page.",
+      "pageProductMemberships": "Product links on this page"
     },
     "dialog": {
       "productDescription": "Choose a product, type, threshold, and window for this rule.",
@@ -2018,11 +2025,14 @@
       "activeProductConflict": "Another active discount already covers one or more of these price sources. Choose a different scope or edit that discount.",
       "activeCategoryConflict": "This category already has an active discount.",
       "priceBookRequired": "Select at least one Price Book.",
-      "fixedDiscountCurrency": "A fixed discount can only target prices in one currency. Use a percentage discount or narrow the Price Book scope."
+      "fixedDiscountCurrency": "A fixed discount can only target prices in one currency. Use a percentage discount or narrow the Price Book scope.",
+      "versionConflict": "This discount changed elsewhere. Reload the list and review the latest version."
     },
     "messages": {
       "saved": "Discount updated successfully.",
       "created": "Discount created successfully.",
+      "pendingTitle": "Change queued",
+      "pendingSave": "This discount change is pending sync and will remain marked until the server accepts it.",
       "saveError": "Failed to save discount.",
       "deleted": "Discount deleted successfully.",
       "deleteError": "Failed to delete discount."

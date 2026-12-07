@@ -325,19 +325,19 @@ const LOAN_SETTLEMENT_TRANSACTION_SOURCE_TYPES: PaymentTransactionSourceType[] =
 // CATEGORIES HOOKS
 // ===================
 
-export function useCategoriesState(workspaceId: string | undefined) {
+export function useCategoriesState(workspaceId: string | undefined, enabled = true) {
     const isOnline = useNetworkStatus()
     const [hydratedWorkspaceId, setHydratedWorkspaceId] = useState<string | null>(null)
 
     // 1. Local Cache (Always Source of Truth for UI)
     const categories = useLiveQuery(
-        () => workspaceId ? db.categories.where('workspaceId').equals(workspaceId).and(c => !c.isDeleted).toArray() : [],
-        [workspaceId]
+        () => enabled && workspaceId ? db.categories.where('workspaceId').equals(workspaceId).and(c => !c.isDeleted).toArray() : [],
+        [enabled, workspaceId]
     )
 
     // 2. Online: Fetch fresh data from Supabase & cleanup cache
     useEffect(() => {
-        if (!isOnline || !workspaceId || !shouldUseCloudBusinessData(workspaceId)) {
+        if (!enabled || !isOnline || !workspaceId || !shouldUseCloudBusinessData(workspaceId)) {
             setHydratedWorkspaceId(workspaceId ?? '')
             return
         }
@@ -355,9 +355,9 @@ export function useCategoriesState(workspaceId: string | undefined) {
         return () => {
             cancelled = true
         }
-    }, [isOnline, workspaceId])
+    }, [enabled, isOnline, workspaceId])
 
-    const isCloudHydrationRequired = isOnline && !!workspaceId && shouldUseCloudBusinessData(workspaceId)
+    const isCloudHydrationRequired = enabled && isOnline && !!workspaceId && shouldUseCloudBusinessData(workspaceId)
     return {
         rows: categories ?? [],
         isReady: categories !== undefined
@@ -365,8 +365,8 @@ export function useCategoriesState(workspaceId: string | undefined) {
     }
 }
 
-export function useCategories(workspaceId: string | undefined) {
-    return useCategoriesState(workspaceId).rows
+export function useCategories(workspaceId: string | undefined, enabled = true) {
+    return useCategoriesState(workspaceId, enabled).rows
 }
 
 async function createCategoryInternal(workspaceId: string, data: Omit<Category, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt' | 'syncStatus' | 'lastSyncedAt' | 'version' | 'isDeleted'>): Promise<Category> {
@@ -1814,7 +1814,7 @@ export async function addProductBarcode(
         isDeleted: false
     }
 
-    if (usesCloud && isOnline()) {
+    if (usesCloud && !shouldQueueOffline) {
         try {
             const { error } = await runMutation('product_barcodes.create', () =>
                 supabase.from('product_barcodes').insert(toSupabaseProductBarcodePayload(productBarcode))
@@ -1908,7 +1908,7 @@ export async function updateProductBarcode(
         return
     }
 
-    if (usesCloud && isOnline()) {
+    if (usesCloud && !shouldQueueOffline) {
         try {
             const { error } = await runMutation('product_barcodes.update', () =>
                 supabase.from('product_barcodes').upsert(rowsToPersist.map(toSupabaseProductBarcodePayload))
@@ -2026,27 +2026,32 @@ export async function deleteProductBarcode(id: string): Promise<void> {
 type DiscountEntity = ProductDiscount | CategoryDiscount
 type DiscountEntityTableName = 'product_discounts' | 'category_discounts'
 
+function invalidateDiscountPages(workspaceId: string) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.discounts.all(workspaceId) })
+}
+
 function useDiscountTable<T extends DiscountEntity>(
     workspaceId: string | undefined,
     tableName: DiscountEntityTableName,
-    table: any
+    table: any,
+    enabled = true
 ) {
     const online = useNetworkStatus()
 
     const rows = useLiveQuery(
-        () => workspaceId
+        () => workspaceId && enabled
             ? table.where('workspaceId').equals(workspaceId).and((item: T) => !item.isDeleted).toArray()
             : [],
-        [workspaceId]
+        [enabled, workspaceId]
     )
 
     useEffect(() => {
-        if (!workspaceId || !online || !shouldUseCloudBusinessData(workspaceId)) {
+        if (!enabled || !workspaceId || !online || !shouldUseCloudBusinessData(workspaceId)) {
             return
         }
 
         void fetchTableFromSupabase(tableName, table, workspaceId)
-    }, [online, table, tableName, workspaceId])
+    }, [enabled, online, table, tableName, workspaceId])
 
     return rows ?? []
 }
@@ -2081,28 +2086,45 @@ async function createDiscountEntity<T extends DiscountEntity>(
         isDeleted: false
     } as T
 
-    if (usesCloud && isOnline()) {
+    let shouldQueueOffline = usesCloud && !isOnline()
+    if (usesCloud && !shouldQueueOffline) {
         const payload = toSnakeCase({
             ...entity,
             syncStatus: undefined,
             lastSyncedAt: undefined
         })
-        const { error } = await runMutation(`${tableName}.create`, () => supabase.from(tableName).insert(payload))
+        const { data, error } = await runMutation(`${tableName}.create`, () =>
+            supabase.from(tableName).insert(payload).select('*').single()
+        )
         if (error) {
-            throw normalizeSupabaseActionError(error)
+            if (!shouldUseOfflineMutationFallback(error)) throw normalizeSupabaseActionError(error)
+            shouldQueueOffline = true
+        } else {
+            const acceptedEntity = {
+                ...(toCamelCase(data as unknown as Record<string, unknown>) as unknown as T),
+                syncStatus: 'synced',
+                lastSyncedAt: new Date().toISOString()
+            } as T
+            if (acceptedEntity.id !== id || acceptedEntity.workspaceId !== workspaceId) {
+                throw new Error('Invalid discount save response')
+            }
+            await table.put(acceptedEntity)
+            invalidateDiscountPages(workspaceId)
+            return acceptedEntity
         }
-
-        await table.put(entity)
-        return entity
     }
 
-    await table.put(entity)
+    const localEntity = shouldQueueOffline
+        ? { ...entity, syncStatus: 'pending', lastSyncedAt: null } as T
+        : entity
+    await table.put(localEntity)
 
-    if (usesCloud) {
-        await addToOfflineMutations(tableName, id, 'create', entity as unknown as Record<string, unknown>, workspaceId)
+    if (shouldQueueOffline) {
+        await addToOfflineMutations(tableName, id, 'create', localEntity as unknown as Record<string, unknown>, workspaceId)
     }
 
-    return entity
+    invalidateDiscountPages(workspaceId)
+    return localEntity
 }
 
 async function updateDiscountEntity<T extends DiscountEntity>(
@@ -2131,32 +2153,61 @@ async function updateDiscountEntity<T extends DiscountEntity>(
         version: existing.version + 1
     }
 
+    let shouldQueueOffline = usesCloud && !isOnline()
     if (usesCloud && isOnline()) {
         const payload = toSnakeCase({
             ...data,
-            updatedAt: now
+            updatedAt: now,
+            version: existing.version + 1
         })
-        const { error } = await runMutation(`${tableName}.update`, () => supabase.from(tableName).update(payload).eq('id', id))
+        const { data: acceptedData, error } = await runMutation(`${tableName}.update`, () =>
+            supabase.from(tableName).update(payload)
+                .eq('id', id)
+                .eq('workspace_id', existing.workspaceId)
+                .eq('version', existing.version)
+                .select('*')
+                .maybeSingle()
+        )
         if (error) {
-            throw normalizeSupabaseActionError(error)
+            if (!shouldUseOfflineMutationFallback(error)) throw normalizeSupabaseActionError(error)
+            shouldQueueOffline = true
+        } else {
+            if (!acceptedData) throw new Error('discount_version_conflict')
+            const acceptedEntity = {
+                ...(toCamelCase(acceptedData as unknown as Record<string, unknown>) as unknown as T),
+                syncStatus: 'synced',
+                lastSyncedAt: new Date().toISOString()
+            } as T
+            if (acceptedEntity.workspaceId !== existing.workspaceId || acceptedEntity.id !== id) {
+                throw new Error('Invalid discount save response')
+            }
+            await table.put(acceptedEntity)
+            invalidateDiscountPages(existing.workspaceId)
+            return acceptedEntity
         }
-
-        await table.put(updated)
-        return
     }
 
-    await table.put(updated)
+    const localUpdated = shouldQueueOffline
+        ? { ...updated, syncStatus: 'pending', lastSyncedAt: existing.lastSyncedAt } as T
+        : updated
+    await table.put(localUpdated)
 
-    if (usesCloud) {
-        await addToOfflineMutations(tableName, id, 'update', updated as unknown as Record<string, unknown>, existing.workspaceId)
+    if (shouldQueueOffline) {
+        await addToOfflineMutations(tableName, id, 'update', {
+            ...(localUpdated as unknown as Record<string, unknown>),
+            expectedVersion: existing.version
+        }, existing.workspaceId)
     }
+
+    invalidateDiscountPages(existing.workspaceId)
+    return localUpdated
 }
 
 async function deleteDiscountEntity(
     tableName: DiscountEntityTableName,
     table: any,
     id: string
-) {
+): Promise<DiscountEntity | undefined> {
     const now = new Date().toISOString()
     const existing = await table.get(id) as DiscountEntity | undefined
     if (!existing) {
@@ -2178,41 +2229,74 @@ async function deleteDiscountEntity(
         version: existing.version + 1
     }
 
+    let shouldQueueOffline = usesCloud && !isOnline()
     if (usesCloud && isOnline()) {
-        const { error } = await runMutation(`${tableName}.delete`, () =>
+        const { data: acceptedData, error } = await runMutation(`${tableName}.delete`, () =>
             supabase
                 .from(tableName)
-                .update({ is_deleted: true, is_active: false, updated_at: now })
+                .update({ is_deleted: true, is_active: false, updated_at: now, version: existing.version + 1 })
                 .eq('id', id)
+                .eq('workspace_id', existing.workspaceId)
+                .eq('version', existing.version)
+                .select('*')
+                .maybeSingle()
         )
 
         if (error) {
-            throw normalizeSupabaseActionError(error)
+            if (!shouldUseOfflineMutationFallback(error)) throw normalizeSupabaseActionError(error)
+            shouldQueueOffline = true
+        } else {
+            if (!acceptedData) throw new Error('discount_version_conflict')
+            const acceptedEntity: DiscountEntity = {
+                ...(toCamelCase(acceptedData as unknown as Record<string, unknown>) as unknown as DiscountEntity),
+                syncStatus: 'synced',
+                lastSyncedAt: new Date().toISOString()
+            } as DiscountEntity
+            if (acceptedEntity.workspaceId !== existing.workspaceId || acceptedEntity.id !== id || !acceptedEntity.isDeleted) {
+                throw new Error('Invalid discount delete response')
+            }
+            await table.put(acceptedEntity as any)
+            invalidateDiscountPages(existing.workspaceId)
+            return acceptedEntity
         }
-
-        await table.put(updated)
-        return
     }
 
-    await table.put(updated)
+    const localUpdated: DiscountEntity = shouldQueueOffline
+        ? { ...updated, syncStatus: 'pending', lastSyncedAt: existing.lastSyncedAt }
+        : updated as DiscountEntity
+    const pendingMutation = shouldQueueOffline
+        ? await db.offline_mutations
+            .where('[entityType+entityId+status]')
+            .equals([tableName, id, 'pending'])
+            .first()
+        : undefined
+    await table.put(localUpdated)
 
-    if (usesCloud) {
+    if (shouldQueueOffline) {
         await addToOfflineMutations(
             tableName,
             id,
             'delete',
-            { id, is_deleted: true, is_active: false, updated_at: now },
+            { id, is_deleted: true, is_active: false, updated_at: now, version: existing.version + 1, expectedVersion: existing.version },
             existing.workspaceId
         )
+        if (pendingMutation?.operation === 'create') {
+            await table.delete(id)
+            invalidateDiscountPages(existing.workspaceId)
+            return undefined
+        }
     }
+
+    invalidateDiscountPages(existing.workspaceId)
+    return localUpdated
 }
 
-export function useProductDiscounts(workspaceId: string | undefined) {
-    return useDiscountTable<ProductDiscount>(workspaceId, 'product_discounts', db.product_discounts)
+export function useProductDiscounts(workspaceId: string | undefined, enabled = true) {
+    return useDiscountTable<ProductDiscount>(workspaceId, 'product_discounts', db.product_discounts, enabled)
 }
 
-export function useCategoryDiscounts(workspaceId: string | undefined) {
-    return useDiscountTable<CategoryDiscount>(workspaceId, 'category_discounts', db.category_discounts)
+export function useCategoryDiscounts(workspaceId: string | undefined, enabled = true) {
+    return useDiscountTable<CategoryDiscount>(workspaceId, 'category_discounts', db.category_discounts, enabled)
 }
 
 export interface UseActiveDiscountMapOptions {
@@ -2284,11 +2368,11 @@ export async function createProductDiscount(
 }
 
 export async function updateProductDiscount(id: string, data: Partial<ProductDiscount>) {
-    await updateDiscountEntity<ProductDiscount>('product_discounts', db.product_discounts, id, data)
+    return await updateDiscountEntity<ProductDiscount>('product_discounts', db.product_discounts, id, data)
 }
 
 export async function deleteProductDiscount(id: string) {
-    await deleteDiscountEntity('product_discounts', db.product_discounts, id)
+    return await deleteDiscountEntity('product_discounts', db.product_discounts, id)
 }
 
 export async function createCategoryDiscount(
@@ -2299,11 +2383,11 @@ export async function createCategoryDiscount(
 }
 
 export async function updateCategoryDiscount(id: string, data: Partial<CategoryDiscount>) {
-    await updateDiscountEntity<CategoryDiscount>('category_discounts', db.category_discounts, id, data)
+    return await updateDiscountEntity<CategoryDiscount>('category_discounts', db.category_discounts, id, data)
 }
 
 export async function deleteCategoryDiscount(id: string) {
-    await deleteDiscountEntity('category_discounts', db.category_discounts, id)
+    return await deleteDiscountEntity('category_discounts', db.category_discounts, id)
 }
 
 // ===================

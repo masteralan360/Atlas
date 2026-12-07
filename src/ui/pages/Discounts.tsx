@@ -1,7 +1,9 @@
 import { useCallback, useMemo, useState } from 'react'
+import { getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table'
+import { usePaginationBounds, usePaginationPageMap } from '@/hooks/usePaginationState'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
 import { useTranslation } from 'react-i18next'
-import { Pencil, Percent, Plus, Shapes, Trash2 } from 'lucide-react'
+import { Loader2, Pencil, Percent, Plus, Shapes, Trash2 } from 'lucide-react'
 
 import { useAuth } from '@/auth/AuthContext'
 import {
@@ -24,10 +26,11 @@ import {
     useInventory,
     usePriceBookCatalogState,
     useProducts,
+    useProductsByIds,
     useProductDiscounts,
-    getProductCategoryIds,
     type ProductDiscountPriceScope
 } from '@/local-db'
+import { useDiscountPage, type DiscountPageItem } from '@/local-db/discountPages'
 import { buildInventoryTotalsByProduct, computeDiscountPrice, doProductDiscountPriceScopesOverlap, getDiscountStatus, type DiscountLifecycleStatus } from '@/lib/discounts'
 import { cn, formatCurrency, formatDateTime } from '@/lib/utils'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
@@ -43,6 +46,8 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  AppPagination,
+  Badge,
   Checkbox,
   Dialog,
   DialogContent,
@@ -91,7 +96,8 @@ type ProductDiscountRow = {
 type CategoryDiscountRow = {
     discount: CategoryDiscount
     category?: Category
-    categoryProducts: Product[]
+    categoryProductCount: number
+    hasEligibleStock: boolean
     status: DiscountLifecycleStatus
 }
 
@@ -125,6 +131,36 @@ type PriceTransitionProps = {
     className?: string
     arrowClassName?: string
 }
+
+const DISCOUNT_PAGE_SIZES = [10, 20, 50, 100]
+
+function readDiscountPageSize() {
+    try {
+        const size = Number(localStorage.getItem('discounts_page_size'))
+        return DISCOUNT_PAGE_SIZES.includes(size) ? size : 20
+    } catch {
+        return 20
+    }
+}
+
+function saveDiscountPageSize(size: number) {
+    if (!DISCOUNT_PAGE_SIZES.includes(size)) return
+    try {
+        localStorage.setItem('discounts_page_size', String(size))
+    } catch {
+        // Preference storage can be unavailable.
+    }
+}
+
+const PRODUCT_DISCOUNT_COLUMNS: ColumnDef<ProductDiscountRow>[] = [
+    { id: 'updatedAt', accessorFn: (row) => row.discount.updatedAt },
+    { id: 'id', accessorFn: (row) => row.discount.id },
+]
+
+const CATEGORY_DISCOUNT_COLUMNS: ColumnDef<CategoryDiscountRow>[] = [
+    { id: 'updatedAt', accessorFn: (row) => row.discount.updatedAt },
+    { id: 'id', accessorFn: (row) => row.discount.id },
+]
 
 function PriceTransition({ from, to, currency, iqdPreference, className, arrowClassName }: PriceTransitionProps) {
     return (
@@ -269,6 +305,13 @@ function pluralizeProducts(count: number, t: (key: string, options?: Record<stri
     return t('discounts.productsCount', { count })
 }
 
+function getDiscountSyncLabel(discount: DiscountEntity) {
+    if (discount.syncStatus === 'conflict') return 'discounts.syncConflict'
+    if (discount.isDeleted && discount.syncStatus !== 'synced') return 'discounts.pendingRemoval'
+    if (discount.syncStatus === 'pending') return 'discounts.pendingSync'
+    return null
+}
+
 function getCategoryDiscountLifecycleStatus(
     discount: Pick<CategoryDiscount, 'startsAt' | 'endsAt' | 'isActive' | 'minStockThreshold'>,
     categoryProducts: Product[],
@@ -303,26 +346,30 @@ function getCategoryDiscountLifecycleStatus(
     return 'active'
 }
 
+function getPagedCategoryDiscountLifecycleStatus(
+    discount: Pick<CategoryDiscount, 'startsAt' | 'endsAt' | 'isActive' | 'minStockThreshold'>,
+    hasEligibleStock: boolean,
+    now = new Date()
+): DiscountLifecycleStatus {
+    if (!discount.isActive) return 'inactive'
+    const startsAt = new Date(discount.startsAt)
+    const endsAt = new Date(discount.endsAt)
+    if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime())) return 'inactive'
+    if (startsAt.getTime() > now.getTime()) return 'scheduled'
+    if (endsAt.getTime() < now.getTime()) return 'expired'
+    if (typeof discount.minStockThreshold === 'number' && !hasEligibleStock) return 'stock_paused'
+    return 'active'
+}
+
 export function Discounts() {
     const { t } = useTranslation()
     const { user } = useAuth()
     const { toast } = useToast()
     const { features, hasCapability } = useWorkspace()
     const iqdPreference = features.iqd_display_preference as any
-    const products = useProducts(user?.workspaceId)
-    const categories = useCategories(user?.workspaceId)
-    const inventory = useInventory(user?.workspaceId)
-    const productDiscounts = useProductDiscounts(user?.workspaceId)
-    const categoryDiscounts = useCategoryDiscounts(user?.workspaceId)
-
     const workspaceId = user?.workspaceId
-    const priceBooksEnabled = hasCapability('priceBooks')
-    const { priceBooks, priceBookItems } = usePriceBookCatalogState(
-        priceBooksEnabled ? workspaceId : undefined,
-        { enabled: priceBooksEnabled }
-    )
     const canEdit = user?.role === 'admin' || user?.role === 'staff'
-    const canDelete = user?.role === 'admin'
+    const canDelete = canEdit
     const [activeTab, setActiveTab] = useState<DiscountTab>('products')
     const [search, setSearch] = useState('')
     const [targetSearch, setTargetSearch] = useState('')
@@ -335,9 +382,85 @@ export function Discounts() {
     const [isDeleting, setIsDeleting] = useState(false)
     const [form, setForm] = useState<DiscountFormState>(() => buildDefaultForm())
 
+    const pagination = usePaginationPageMap({
+        initialPages: { products: 1, categories: 1 },
+        initialPageSize: readDiscountPageSize(),
+        resetOn: [workspaceId, search.trim()],
+        onPageSizeChange: saveDiscountPageSize,
+    })
+    const productPage = useDiscountPage({
+        workspaceId: workspaceId ?? '',
+        kind: 'products',
+        page: pagination.pages.products,
+        pageSize: pagination.pageSize,
+        search,
+    })
+    const categoryPage = useDiscountPage({
+        workspaceId: workspaceId ?? '',
+        kind: 'categories',
+        page: pagination.pages.categories,
+        pageSize: pagination.pageSize,
+        search,
+    })
+    const pageProductIds = useMemo(() => [...new Set((productPage.data?.items ?? [])
+        .map((item) => (item.discount as ProductDiscount).productId))], [productPage.data])
+    const pageProducts = useProductsByIds(workspaceId, pageProductIds)
+    const pageProductsById = useMemo(() => new Map(pageProducts.map((product) => [product.id, product])), [pageProducts])
+    const productPagination = usePaginationBounds({
+        currentPage: pagination.pages.products,
+        setCurrentPage: (page) => pagination.setPage('products', page),
+        totalCount: productPage.data?.totalCount ?? 0,
+        pageSize: pagination.pageSize,
+        isLoading: productPage.isLoading,
+        error: productPage.error,
+    })
+    const categoryPagination = usePaginationBounds({
+        currentPage: pagination.pages.categories,
+        setCurrentPage: (page) => pagination.setPage('categories', page),
+        totalCount: categoryPage.data?.totalCount ?? 0,
+        pageSize: pagination.pageSize,
+        isLoading: categoryPage.isLoading,
+        error: categoryPage.error,
+    })
+
+    const priceBooksEnabled = hasCapability('priceBooks')
+    const priceBookProductIds = useMemo(() => [...new Set([
+        ...pageProductIds,
+        ...(activeTab === 'products' && form.targetId ? [form.targetId] : []),
+    ])].sort(), [activeTab, form.targetId, pageProductIds])
+    const { priceBooks, priceBookItems } = usePriceBookCatalogState(
+        priceBooksEnabled ? workspaceId : undefined,
+        { enabled: priceBooksEnabled, productIds: priceBookProductIds }
+    )
+    const products = useProducts(workspaceId, { enabled: dialogOpen || productsViewOpen })
+    const categories = useCategories(workspaceId, dialogOpen)
+    const inventory = useInventory(workspaceId, { enabled: dialogOpen })
+    const productDiscounts = useProductDiscounts(workspaceId, dialogOpen)
+    const categoryDiscounts = useCategoryDiscounts(workspaceId, dialogOpen)
+
     const inventoryTotals = useMemo(() => buildInventoryTotalsByProduct(inventory), [inventory])
-    const productsById = useMemo(() => new Map(products.map((product) => [product.id, product])), [products])
-    const categoriesById = useMemo(() => new Map(categories.map((category) => [category.id, category])), [categories])
+    const productRows = useMemo<ProductDiscountRow[]>(() => (productPage.data?.items ?? []).map((item: DiscountPageItem) => {
+        const discount = item.discount as ProductDiscount
+        return { discount, product: pageProductsById.get(discount.productId), stockTotal: item.stockTotal, status: getDiscountStatus(discount, item.stockTotal) }
+    }), [pageProductsById, productPage.data])
+    const categoryRows = useMemo<CategoryDiscountRow[]>(() => (categoryPage.data?.items ?? []).map((item: DiscountPageItem) => {
+        const discount = item.discount as CategoryDiscount
+        return {
+            discount,
+            category: item.category,
+            categoryProductCount: item.categoryProductCount,
+            hasEligibleStock: item.hasEligibleStock,
+            status: getPagedCategoryDiscountLifecycleStatus(discount, item.hasEligibleStock),
+        }
+    }), [categoryPage.data])
+    const productsById = useMemo(() => new Map([
+        ...products.map((product) => [product.id, product] as const),
+        ...pageProducts.map((product) => [product.id, product] as const),
+    ]), [pageProducts, products])
+    const categoriesById = useMemo(() => new Map([
+        ...categories.map((category) => [category.id, category] as const),
+        ...categoryRows.flatMap((row) => row.category ? [[row.category.id, row.category] as const] : []),
+    ]), [categories, categoryRows])
     const productsByCategory = useMemo(() => {
         const map = new Map<string, Product[]>()
         for (const product of products) {
@@ -359,88 +482,18 @@ export function Discounts() {
         )
     }, [categoryDiscounts])
 
-    const productRows = useMemo<ProductDiscountRow[]>(() => {
-        const query = search.trim().toLowerCase()
-
-        return productDiscounts
-            .filter((discount: ProductDiscount) => !discount.isDeleted)
-            .map((discount: ProductDiscount) => {
-                const product = productsById.get(discount.productId)
-                const stockTotal = inventoryTotals.get(discount.productId) ?? 0
-                const status = getDiscountStatus(discount, stockTotal)
-
-                return {
-                    discount,
-                    product,
-                    stockTotal,
-                    status
-                }
-            })
-            .filter((row: ProductDiscountRow) => {
-                if (!query) {
-                    return true
-                }
-
-                const haystack = [
-                    row.product?.name,
-                    row.product?.sku,
-                    ...(row.product ? getProductCategoryIds(row.product).map((categoryId) => categoriesById.get(categoryId)?.name) : []),
-                    row.discount.discountType
-                ]
-                    .filter((value): value is string => !!value)
-                    .join(' ')
-                    .toLowerCase()
-
-                return haystack.includes(query)
-            })
-            .sort((left: ProductDiscountRow, right: ProductDiscountRow) => right.discount.updatedAt.localeCompare(left.discount.updatedAt))
-    }, [categoriesById, inventoryTotals, productDiscounts, productsById, search])
-
-    const categoryRows = useMemo<CategoryDiscountRow[]>(() => {
-        const query = search.trim().toLowerCase()
-
-        return categoryDiscounts
-            .filter((discount: CategoryDiscount) => !discount.isDeleted)
-            .map((discount: CategoryDiscount) => {
-                const category = categoriesById.get(discount.categoryId)
-                const categoryProducts = productsByCategory.get(discount.categoryId) ?? []
-                const status = getCategoryDiscountLifecycleStatus(discount, categoryProducts, inventoryTotals)
-
-                return {
-                    discount,
-                    category,
-                    categoryProducts,
-                    status
-                }
-            })
-            .filter((row: CategoryDiscountRow) => {
-                if (!query) {
-                    return true
-                }
-
-                const haystack = [row.category?.name, row.discount.discountType]
-                    .filter((value): value is string => !!value)
-                    .join(' ')
-                    .toLowerCase()
-
-                return haystack.includes(query)
-            })
-            .sort((left: CategoryDiscountRow, right: CategoryDiscountRow) => right.discount.updatedAt.localeCompare(left.discount.updatedAt))
-    }, [categoriesById, categoryDiscounts, inventoryTotals, productsByCategory, search])
-
     const summary = useMemo(() => {
-        const allStatuses = [
-            ...productRows.map((row: ProductDiscountRow) => row.status),
-            ...categoryRows.map((row: CategoryDiscountRow) => row.status)
-        ]
+        const visibleStatuses = activeTab === 'products'
+            ? productRows.map((row: ProductDiscountRow) => row.status)
+            : categoryRows.map((row: CategoryDiscountRow) => row.status)
 
         return {
-            total: productRows.length + categoryRows.length,
-            active: allStatuses.filter((status) => status === 'active').length,
-            scheduled: allStatuses.filter((status) => status === 'scheduled').length,
-            stockPaused: allStatuses.filter((status) => status === 'stock_paused').length
+            total: (productPage.data?.totalCount ?? 0) + (categoryPage.data?.totalCount ?? 0),
+            active: visibleStatuses.filter((status) => status === 'active').length,
+            scheduled: visibleStatuses.filter((status) => status === 'scheduled').length,
+            stockPaused: visibleStatuses.filter((status) => status === 'stock_paused').length
         }
-    }, [categoryRows, productRows])
+    }, [activeTab, categoryPage.data?.totalCount, categoryRows, productPage.data?.totalCount, productRows])
 
     const productDiscountTargets = useMemo(() => {
         return products
@@ -633,6 +686,7 @@ export function Discounts() {
 
         setIsSaving(true)
         try {
+            let savedDiscount: DiscountEntity
             if (activeTab === 'products') {
                 const payload = {
                     productId: form.targetId,
@@ -648,9 +702,9 @@ export function Discounts() {
                 }
 
                 if (editingDiscount) {
-                    await updateProductDiscount(editingDiscount.id, payload)
+                    savedDiscount = await updateProductDiscount(editingDiscount.id, payload)
                 } else {
-                    await createProductDiscount(workspaceId, payload)
+                    savedDiscount = await createProductDiscount(workspaceId, payload)
                 }
             } else {
                 const payload = {
@@ -664,17 +718,18 @@ export function Discounts() {
                 }
 
                 if (editingDiscount) {
-                    await updateCategoryDiscount(editingDiscount.id, payload)
+                    savedDiscount = await updateCategoryDiscount(editingDiscount.id, payload)
                 } else {
-                    await createCategoryDiscount(workspaceId, payload)
+                    savedDiscount = await createCategoryDiscount(workspaceId, payload)
                 }
             }
 
+            const isPendingSync = savedDiscount.syncStatus !== 'synced'
             toast({
-                title: t('messages.success'),
-                description: editingDiscount
-                    ? t('discounts.messages.saved')
-                    : t('discounts.messages.created')
+                title: isPendingSync ? t('discounts.messages.pendingTitle') : t('messages.success'),
+                description: isPendingSync
+                    ? t('discounts.messages.pendingSave')
+                    : editingDiscount ? t('discounts.messages.saved') : t('discounts.messages.created')
             })
 
             setDialogOpen(false)
@@ -684,11 +739,17 @@ export function Discounts() {
             setProductSearch('')
         } catch (error: any) {
             const isScopeConflict = error?.message?.includes('active_product_discount_scope_conflict')
+            const isVersionConflict = error?.message === 'discount_version_conflict'
+            const isCategoryConflict = activeTab === 'categories' && error?.code === '23505'
             toast({
                 title: t('common.error'),
                 description: isScopeConflict
                     ? t('discounts.validation.activeProductConflict')
-                    : error?.message || t('discounts.messages.saveError'),
+                    : isVersionConflict
+                        ? t('discounts.validation.versionConflict')
+                        : isCategoryConflict
+                            ? t('discounts.validation.activeCategoryConflict')
+                            : t('discounts.messages.saveError'),
                 variant: 'destructive'
             })
         } finally {
@@ -703,21 +764,25 @@ export function Discounts() {
 
         setIsDeleting(true)
         try {
+            let deletedDiscount: DiscountEntity | undefined
             if (deleteTarget.type === 'products') {
-                await deleteProductDiscount(deleteTarget.id)
+                deletedDiscount = await deleteProductDiscount(deleteTarget.id)
             } else {
-                await deleteCategoryDiscount(deleteTarget.id)
+                deletedDiscount = await deleteCategoryDiscount(deleteTarget.id)
             }
 
+            const isPendingSync = deletedDiscount?.syncStatus !== undefined && deletedDiscount.syncStatus !== 'synced'
             toast({
-                title: t('messages.success'),
-                description: t('discounts.messages.deleted')
+                title: isPendingSync ? t('discounts.messages.pendingTitle') : t('messages.success'),
+                description: isPendingSync ? t('discounts.messages.pendingSave') : t('discounts.messages.deleted')
             })
             setDeleteTarget(null)
         } catch (error: any) {
             toast({
                 title: t('common.error'),
-                description: error?.message || t('discounts.messages.deleteError'),
+                description: error?.message === 'discount_version_conflict'
+                    ? t('discounts.validation.versionConflict')
+                    : t('discounts.messages.deleteError'),
                 variant: 'destructive'
             })
         } finally {
@@ -731,8 +796,10 @@ export function Discounts() {
             ? t('discounts.addProductDiscount')
             : t('discounts.addCategoryDiscount')
 
-    const productTabCountLabel = productRows.length > 99 ? '99+' : String(productRows.length)
-    const categoryTabCountLabel = categoryRows.length > 99 ? '99+' : String(categoryRows.length)
+    const productCount = productPage.data?.totalCount ?? 0
+    const categoryCount = categoryPage.data?.totalCount ?? 0
+    const productTabCountLabel = productCount > 99 ? '99+' : String(productCount)
+    const categoryTabCountLabel = categoryCount > 99 ? '99+' : String(categoryCount)
     const selectedTarget = targetOptions.find((option) => option.id === form.targetId)
     const selectedProduct = activeTab === 'products' ? productsById.get(form.targetId) : undefined
     const selectedCategory = activeTab === 'categories' ? categoriesById.get(form.targetId) : undefined
@@ -869,8 +936,37 @@ export function Discounts() {
         active: categoryRows.filter((row) => row.status === 'active').length,
         scheduled: categoryRows.filter((row) => row.status === 'scheduled').length,
         stockPaused: categoryRows.filter((row) => row.status === 'stock_paused').length,
-        coveredProducts: new Set(categoryRows.flatMap((row) => row.categoryProducts.map((product) => product.id))).size
+        coveredProducts: categoryRows.reduce((total, row) => total + row.categoryProductCount, 0)
     }), [categoryRows])
+
+    const productDiscountTable = useReactTable({
+        data: productRows,
+        columns: PRODUCT_DISCOUNT_COLUMNS,
+        getCoreRowModel: getCoreRowModel(),
+        getRowId: (row) => row.discount.id,
+        manualFiltering: true,
+        manualPagination: true,
+        manualSorting: true,
+        rowCount: productPage.data?.totalCount ?? 0,
+        state: {
+            pagination: { pageIndex: pagination.pages.products - 1, pageSize: pagination.pageSize },
+            sorting: [{ id: 'updatedAt', desc: true }, { id: 'id', desc: true }],
+        },
+    })
+    const categoryDiscountTable = useReactTable({
+        data: categoryRows,
+        columns: CATEGORY_DISCOUNT_COLUMNS,
+        getCoreRowModel: getCoreRowModel(),
+        getRowId: (row) => row.discount.id,
+        manualFiltering: true,
+        manualPagination: true,
+        manualSorting: true,
+        rowCount: categoryPage.data?.totalCount ?? 0,
+        state: {
+            pagination: { pageIndex: pagination.pages.categories - 1, pageSize: pagination.pageSize },
+            sorting: [{ id: 'updatedAt', desc: true }, { id: 'id', desc: true }],
+        },
+    })
 
     const previewStatus = useMemo<DiscountLifecycleStatus | null>(() => {
         if (!form.targetId || !isDateRangeValid || !isMinStockThresholdValid) {
@@ -982,7 +1078,7 @@ export function Discounts() {
                         {t('discounts.title')}
                     </h1>
                     <p className="text-muted-foreground">
-                        {t('discounts.subtitle')} <ModulePageFreshness className="ms-2" />
+                        {t('discounts.subtitle')} <ModulePageFreshness className="ms-2" tableNames={['product_discounts', 'category_discounts', 'products', 'categories', 'product_categories', 'inventory']} />
                     </p>
                 </div>
                 {canEdit ? (
@@ -1031,7 +1127,7 @@ export function Discounts() {
                     <div>
                         <CardTitle>{t('discounts.title')}</CardTitle>
                         <CardDescription>
-                            {t('discounts.description')}
+                            {t('discounts.description')} {t('discounts.summary.visiblePageDescription')}
                         </CardDescription>
                     </div>
                     <div className="w-full max-w-sm">
@@ -1050,7 +1146,7 @@ export function Discounts() {
                         <TabsList className="grid h-auto min-h-12 w-full max-w-xl grid-cols-2 rounded-2xl items-stretch">
                             <TabsTrigger value="products" className="group min-h-10 gap-2 px-2 sm:px-3">
                                 <span className="truncate">{t('discounts.tabs.products')}</span>
-                                {productRows.length > 0 ? (
+                                {(productPage.data?.totalCount ?? 0) > 0 ? (
                                     <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-primary/10 px-2 text-xs font-semibold text-primary group-data-[state=active]:bg-primary group-data-[state=active]:text-primary-foreground">
                                         {productTabCountLabel}
                                     </span>
@@ -1058,7 +1154,7 @@ export function Discounts() {
                             </TabsTrigger>
                             <TabsTrigger value="categories" className="group min-h-10 gap-2 px-2 sm:px-3">
                                 <span className="truncate">{t('discounts.tabs.categories')}</span>
-                                {categoryRows.length > 0 ? (
+                                {(categoryPage.data?.totalCount ?? 0) > 0 ? (
                                     <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-primary/10 px-2 text-xs font-semibold text-primary group-data-[state=active]:bg-primary group-data-[state=active]:text-primary-foreground">
                                         {categoryTabCountLabel}
                                     </span>
@@ -1067,9 +1163,28 @@ export function Discounts() {
                         </TabsList>
 
                         <TabsContent value="products" className="space-y-6">
+                            <AppPagination
+                                currentPage={productPagination.currentPage}
+                                pageCount={productPagination.pageCount}
+                                totalCount={productPage.data?.totalCount ?? 0}
+                                pageSize={pagination.pageSize}
+                                onPageChange={(page) => pagination.setPage('products', page)}
+                                onPageSizeChange={pagination.setPageSize}
+                                pageSizeOptions={DISCOUNT_PAGE_SIZES}
+                            />
+                            {productPage.isStale ? <p role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">{t('discounts.cachedData')}</p> : null}
                             <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,2fr)_320px]">
                                 <div className="space-y-4">
-                                    {productRows.length === 0 ? (
+                                    {productPage.isLoading ? (
+                                        <div role="status" className="flex min-h-48 items-center justify-center gap-2 rounded-3xl border text-muted-foreground">
+                                            <Loader2 className="h-5 w-5 animate-spin" />{t('common.loading')}
+                                        </div>
+                                    ) : productPage.error ? (
+                                        <div role="alert" className="rounded-3xl border border-destructive/30 bg-destructive/5 px-6 py-12 text-center">
+                                            <p className="text-sm text-destructive">{t('discounts.loadFailed')}</p>
+                                            <Button type="button" variant="outline" className="mt-4" onClick={() => void productPage.refetch()}>{t('common.retry')}</Button>
+                                        </div>
+                                    ) : productRows.length === 0 ? (
                                         <div className="rounded-3xl border border-dashed border-muted-foreground/30 bg-muted/10 px-6 py-12 text-center">
                                             <Percent className="mx-auto mb-4 h-10 w-10 text-primary/70" />
                                             <h3 className="text-lg font-semibold">{t('discounts.empty.products')}</h3>
@@ -1094,8 +1209,10 @@ export function Discounts() {
                                             </div>
 
                                             <div className="divide-y">
-                                                {productRows.map((row) => {
+                                                {productDiscountTable.getRowModel().rows.map((tableRow) => {
+                                                    const row = tableRow.original
                                                     const remainingDays = getDaysUntilDateTime(row.discount.endsAt)
+                                                    const syncLabel = getDiscountSyncLabel(row.discount)
                                                     const pricingPreviews = row.product
                                                         ? getProductDiscountPricePreviews(row.product, row.discount, availablePriceBooks, priceBookItems)
                                                         : []
@@ -1118,6 +1235,7 @@ export function Discounts() {
                                                                 <div className="text-sm font-semibold">
                                                                     {row.product?.name || t('discounts.missingProduct')}
                                                                 </div>
+                                                                {syncLabel ? <Badge variant="outline" className="mt-1">{t(syncLabel)}</Badge> : null}
                                                                 <div className="mt-1 text-xs text-muted-foreground">
                                                                     SKU: {row.product?.sku || row.discount.productId}
                                                                 </div>
@@ -1207,7 +1325,7 @@ export function Discounts() {
                                     <CardHeader className="space-y-3 p-6">
                                         <CardTitle className="text-2xl">{t('discounts.insightTitle')}</CardTitle>
                                         <CardDescription className="text-emerald-100/85">
-                                            {t('discounts.productInsightDescription')}
+                                            {t('discounts.productInsightDescription')} {t('discounts.summary.visiblePageDescription')}
                                         </CardDescription>
                                     </CardHeader>
                                     <CardContent className="grid gap-4 p-6 pt-0">
@@ -1235,9 +1353,28 @@ export function Discounts() {
                         </TabsContent>
 
                         <TabsContent value="categories" className="space-y-6">
+                            <AppPagination
+                                currentPage={categoryPagination.currentPage}
+                                pageCount={categoryPagination.pageCount}
+                                totalCount={categoryPage.data?.totalCount ?? 0}
+                                pageSize={pagination.pageSize}
+                                onPageChange={(page) => pagination.setPage('categories', page)}
+                                onPageSizeChange={pagination.setPageSize}
+                                pageSizeOptions={DISCOUNT_PAGE_SIZES}
+                            />
+                            {categoryPage.isStale ? <p role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">{t('discounts.cachedData')}</p> : null}
                             <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,2fr)_320px]">
                                 <div className="space-y-4">
-                                    {categoryRows.length === 0 ? (
+                                    {categoryPage.isLoading ? (
+                                        <div role="status" className="flex min-h-48 items-center justify-center gap-2 rounded-3xl border text-muted-foreground">
+                                            <Loader2 className="h-5 w-5 animate-spin" />{t('common.loading')}
+                                        </div>
+                                    ) : categoryPage.error ? (
+                                        <div role="alert" className="rounded-3xl border border-destructive/30 bg-destructive/5 px-6 py-12 text-center">
+                                            <p className="text-sm text-destructive">{t('discounts.loadFailed')}</p>
+                                            <Button type="button" variant="outline" className="mt-4" onClick={() => void categoryPage.refetch()}>{t('common.retry')}</Button>
+                                        </div>
+                                    ) : categoryRows.length === 0 ? (
                                         <div className="rounded-3xl border border-dashed border-muted-foreground/30 bg-muted/10 px-6 py-12 text-center">
                                             <Shapes className="mx-auto mb-4 h-10 w-10 text-primary/70" />
                                             <h3 className="text-lg font-semibold">{t('discounts.empty.categories')}</h3>
@@ -1262,8 +1399,10 @@ export function Discounts() {
                                             </div>
 
                                             <div className="divide-y">
-                                                {categoryRows.map((row) => {
+                                                {categoryDiscountTable.getRowModel().rows.map((tableRow) => {
+                                                    const row = tableRow.original
                                                     const remainingDays = getDaysUntilDateTime(row.discount.endsAt)
+                                                    const syncLabel = getDiscountSyncLabel(row.discount)
 
                                                     return (
                                                         <div key={row.discount.id} className="grid gap-4 px-5 py-5 md:grid-cols-[minmax(0,1.4fr)_minmax(0,0.9fr)_minmax(0,1fr)_minmax(0,0.95fr)_120px_84px] md:items-center">
@@ -1271,13 +1410,14 @@ export function Discounts() {
                                                                 <div className="text-sm font-semibold">
                                                                     {row.category?.name || t('discounts.missingCategory')}
                                                                 </div>
+                                                                {syncLabel ? <Badge variant="outline" className="mt-1">{t(syncLabel)}</Badge> : null}
                                                                 <div className="mt-1 text-xs text-muted-foreground">
-                                                                    {t('discounts.productsCount', { count: row.categoryProducts.length })}
+                                                                    {t('discounts.productsCount', { count: row.categoryProductCount })}
                                                                 </div>
                                                             </div>
 
                                                             <div className="space-y-1 text-sm">
-                                                                <div className="font-semibold">{pluralizeProducts(row.categoryProducts.length, t)}</div>
+                                                                <div className="font-semibold">{pluralizeProducts(row.categoryProductCount, t)}</div>
                                                                 <div className="text-xs text-muted-foreground">
                                                                     {t('discounts.thresholdShort')}: {row.discount.minStockThreshold ?? '-'}
                                                                 </div>
@@ -1344,7 +1484,7 @@ export function Discounts() {
                                     <CardHeader className="space-y-3 p-6">
                                         <CardTitle className="text-2xl">{t('discounts.insightTitle')}</CardTitle>
                                         <CardDescription className="text-emerald-100/85">
-                                            {t('discounts.categoryInsightDescription')}
+                                            {t('discounts.categoryInsightDescription')} {t('discounts.summary.visiblePageDescription')}
                                         </CardDescription>
                                     </CardHeader>
                                     <CardContent className="grid gap-4 p-6 pt-0">
@@ -1353,7 +1493,7 @@ export function Discounts() {
                                             <div className="mt-2 text-4xl font-semibold">{categoryInsightStats.active}</div>
                                         </div>
                                         <div className="rounded-2xl bg-white/10 p-4">
-                                            <div className="text-xs uppercase tracking-[0.2em] text-emerald-100/80">{t('discounts.coveredProducts')}</div>
+                                            <div className="text-xs uppercase tracking-[0.2em] text-emerald-100/80">{t('discounts.summary.pageProductMemberships')}</div>
                                             <div className="mt-2 text-3xl font-semibold">{categoryInsightStats.coveredProducts}</div>
                                         </div>
                                         <div className="grid grid-cols-2 gap-4">
@@ -1666,7 +1806,7 @@ export function Discounts() {
                                         <div className="text-xs uppercase tracking-[0.2em] text-emerald-100/80">
                                             {activeTab === 'products'
                                                 ? t('discounts.status.active')
-                                                : t('discounts.coveredProducts')}
+                                                : t('discounts.summary.pageProductMemberships')}
                                         </div>
                                         <div className="mt-2 text-4xl font-semibold">
                                             {activeTab === 'products' ? productInsightStats.active : categoryInsightStats.coveredProducts}

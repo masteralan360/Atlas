@@ -362,9 +362,17 @@ export async function addToOfflineMutations(
                 return
             }
 
+            const deletePayload: Record<string, unknown> = { ...queuedPayload, id: entityId }
+            if (entityType === 'product_discounts' || entityType === 'category_discounts') {
+                const originalExpectedVersion = existing.payload.expectedVersion
+                    ?? (Number(existing.payload.version) > 0 ? Number(existing.payload.version) - 1 : undefined)
+                if (originalExpectedVersion !== undefined) {
+                    deletePayload.expectedVersion = originalExpectedVersion
+                }
+            }
             await db.offline_mutations.update(existing.id, {
                 operation: 'delete',
-                payload: { ...queuedPayload, id: entityId },
+                payload: deletePayload,
                 createdAt: new Date().toISOString()
             })
             return
@@ -372,6 +380,17 @@ export async function addToOfflineMutations(
 
         if (operation === 'update' || operation === 'create') {
             const mergedPayload = { ...existing.payload, ...queuedPayload }
+            if (entityType === 'product_discounts' || entityType === 'category_discounts') {
+                if (existing.operation === 'create') {
+                    delete mergedPayload.expectedVersion
+                } else {
+                    const originalExpectedVersion = existing.payload.expectedVersion
+                        ?? (Number(existing.payload.version) > 0 ? Number(existing.payload.version) - 1 : undefined)
+                    if (originalExpectedVersion !== undefined) {
+                        mergedPayload.expectedVersion = originalExpectedVersion
+                    }
+                }
+            }
             for (const field of options.omitFields ?? []) {
                 delete mergedPayload[field]
             }

@@ -66,7 +66,11 @@ const NON_REMOTE_FIELDS_BY_ENTITY: Readonly<Record<string, ReadonlySet<string>>>
     // Purchase orders use destination_storage_id; source_storage_id belongs
     // to sales orders and is absent from the remote purchase_orders schema.
     "source_storage_id",
-  ])
+  ]),
+  // Discount queue writes use this client-side compare-and-swap value to
+  // preserve the original server version across multiple offline edits.
+  product_discounts: new Set(["expected_version"]),
+  category_discounts: new Set(["expected_version"]),
 };
 
 // Development-only fault injection. Set VITE_DEBUG_FORCE_SYNC_SCHEMA_MISMATCH

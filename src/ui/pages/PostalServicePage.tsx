@@ -267,9 +267,23 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   })
   autoScanContextRef.current = { scope, workspaceName, language: i18n.language, t, toast, locationCatalog }
   const [tab, setTab] = useState<PostalServiceTab>('shipments')
-  const [shipmentViewMode, setShipmentViewMode] = useState<'details' | 'grid'>(() =>
-    localStorage.getItem('postal_shipments_view_mode') === 'grid' ? 'grid' : 'details',
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches,
   )
+  const [mobileShipmentViewMode, setMobileShipmentViewMode] = useState<'details' | 'grid'>(() => {
+    const savedMode = localStorage.getItem('postal_shipments_view_mode_mobile')
+    return savedMode === 'details' || savedMode === 'grid' ? savedMode : 'grid'
+  })
+  const [desktopShipmentViewMode, setDesktopShipmentViewMode] = useState<'details' | 'grid'>(() => {
+    const savedMode = localStorage.getItem('postal_shipments_view_mode_desktop')
+      ?? localStorage.getItem('postal_shipments_view_mode')
+    return savedMode === 'grid' ? 'grid' : 'details'
+  })
+  const shipmentViewMode = isMobileViewport ? mobileShipmentViewMode : desktopShipmentViewMode
+  const setShipmentViewMode = useCallback((mode: 'details' | 'grid') => {
+    if (isMobileViewport) setMobileShipmentViewMode(mode)
+    else setDesktopShipmentViewMode(mode)
+  }, [isMobileViewport])
   const [shipmentPrintOpen, setShipmentPrintOpen] = useState(false)
   const [preparingShipmentPrint, setPreparingShipmentPrint] = useState(false)
   const preparingShipmentPrintRef = useRef(false)
@@ -849,8 +863,18 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     error: archivedShipmentsQuery.error,
   })
   useEffect(() => {
-    localStorage.setItem('postal_shipments_view_mode', shipmentViewMode)
-  }, [shipmentViewMode])
+    const mobileViewportQuery = window.matchMedia('(max-width: 767px)')
+    const updateViewport = (event: MediaQueryListEvent) => setIsMobileViewport(event.matches)
+    mobileViewportQuery.addEventListener('change', updateViewport)
+    return () => mobileViewportQuery.removeEventListener('change', updateViewport)
+  }, [])
+  useEffect(() => {
+    localStorage.setItem('postal_shipments_view_mode_mobile', mobileShipmentViewMode)
+  }, [mobileShipmentViewMode])
+  useEffect(() => {
+    localStorage.setItem('postal_shipments_view_mode_desktop', desktopShipmentViewMode)
+    localStorage.setItem('postal_shipments_view_mode', desktopShipmentViewMode)
+  }, [desktopShipmentViewMode])
   const summary = usePostalSummary(
     {
       ...scope,

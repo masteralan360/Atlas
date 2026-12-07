@@ -4081,6 +4081,13 @@ export class AtlasDatabase extends Dexie {
       }))
     })
 
+    this.version(171).stores({
+      product_discounts:
+        'id, workspaceId, productId, isActive, startsAt, endsAt, updatedAt, isDeleted, [workspaceId+productId], [workspaceId+updatedAt+id]',
+      category_discounts:
+        'id, workspaceId, categoryId, isActive, startsAt, endsAt, updatedAt, isDeleted, [workspaceId+categoryId], [workspaceId+updatedAt+id]',
+    })
+
     this.registerIndexedDbDiagnostics()
     this.registerLocalModeSqliteAuthority()
     this.registerLocalModeSyncHooks()

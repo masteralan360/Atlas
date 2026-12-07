@@ -1,4 +1,5 @@
 import type { OrdersListPageQuery } from '@/local-db/ordersList'
+import type { DiscountPageQuery } from '@/local-db/discountPages'
 import type { MarketplaceOrderPageQuery, MarketplaceOrderSummaryQuery } from '@/local-db/marketplaceOrders'
 import type { StockAdjustmentPageQuery } from '@/local-db/stockAdjustments'
 import type { StockBatchGroupPageQuery } from '@/local-db/stockBatches'
@@ -116,6 +117,23 @@ export const queryKeys = {
   directTransactions: {
     all: (workspaceId: string | undefined) =>
       ['atlas', 'workspace', workspaceId ?? 'unscoped', 'direct-transactions'] as const,
+  },
+  discounts: {
+    all: (workspaceId: string | undefined) =>
+      ['atlas', 'workspace', workspaceId ?? 'unscoped', 'discounts'] as const,
+    page: (query: DiscountPageQuery, userId?: string | null, role?: string | null, source?: 'local' | 'remote', permissionScope?: string) => [
+      ...queryKeys.discounts.all(query.workspaceId),
+      'page',
+      query.kind,
+      query.search.trim(),
+      query.page,
+      query.pageSize,
+      'updatedAt:desc,id:desc',
+      userId ?? null,
+      role ?? null,
+      permissionScope ?? null,
+      source ?? 'remote',
+    ] as const,
   },
   workspacePayment: {
     all: (workspaceId: string | undefined) =>

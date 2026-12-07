@@ -19,6 +19,12 @@ import {
     Checkbox,
     Label
 } from '@/ui/components'
+import {
+    Tooltip,
+    TooltipContent,
+    TooltipProvider,
+    TooltipTrigger
+} from '@/ui/components/ui/tooltip'
 
 const QUICK_DELETE_KEY = 'quickDeleteExpiry'
 const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000
@@ -153,12 +159,12 @@ export function DeleteConfirmationModal({
             <SmallDialogContent
                 overlayClassName={overlayClassName}
                 className={cn(
-                    "max-w-md w-[95vw] sm:w-full overflow-hidden p-0 rounded-[2.5rem]",
+                    "max-w-md w-[95vw] sm:w-full grid-cols-1 overflow-hidden p-0 rounded-[2.5rem]",
                     "dark:bg-zinc-950/90 backdrop-blur-2xl border-zinc-200 dark:border-zinc-800 shadow-2xl animate-in fade-in zoom-in duration-300",
                     contentClassName
                 )}
             >
-                <div className="relative p-8 flex flex-col items-center text-center space-y-6">
+                <div className="relative w-full min-w-0 p-8 flex flex-col items-center text-center space-y-6">
                     {/* Background Glow */}
                     <div className="absolute top-0 left-1/2 -translate-x-1/2 w-48 h-12 bg-destructive/20 blur-[60px] -z-10" />
 
@@ -186,13 +192,24 @@ export function DeleteConfirmationModal({
 
                     {/* Item Preview */}
                     {itemName && (
-                        <div className="w-full bg-muted/30 p-4 rounded-2xl border border-border/50 flex flex-col gap-1">
+                        <div className="w-full min-w-0 max-w-full overflow-hidden bg-muted/30 p-4 rounded-2xl border border-border/50 flex flex-col gap-1">
                             <span className="text-[10px] font-black uppercase tracking-widest text-muted-foreground opacity-60">
                                 {t('common.targetItem') || 'Item to delete'}
                             </span>
-                            <span className="text-base font-bold text-foreground truncate">
-                                {itemName}
-                            </span>
+                            <TooltipProvider delayDuration={200}>
+                                <Tooltip>
+                                    <TooltipTrigger asChild>
+                                        <span
+                                            className="block w-full min-w-0 max-w-full overflow-hidden text-ellipsis whitespace-nowrap text-base font-bold text-foreground underline decoration-dotted underline-offset-4 decoration-muted-foreground/60 hover:decoration-foreground cursor-help rounded-sm"
+                                        >
+                                            {itemName}
+                                        </span>
+                                    </TooltipTrigger>
+                                    <TooltipContent side="top" className="max-w-[min(20rem,90vw)] whitespace-normal break-words text-center">
+                                        {itemName}
+                                    </TooltipContent>
+                                </Tooltip>
+                            </TooltipProvider>
                         </div>
                     )}
 

@@ -19,6 +19,8 @@ import {
 } from "@/sync/syncErrors";
 import { prepareRemoteMutationPayload } from "@/sync/syncPayloadContract";
 import { invalidatePartnerSummaries } from '@/local-db/partnerSummaryState';
+import { queryClient } from '@/query/queryClient';
+import { queryKeys } from '@/query/queryKeys';
 import {
   finishSyncProgress,
   startSyncProgress,
@@ -668,6 +670,59 @@ function toCamelCase(obj: Record<string, unknown>): Record<string, unknown> {
     result[camelKey] = obj[key];
   }
   return result;
+}
+
+const DISCOUNT_REMOTE_FIELDS = new Set([
+  'id', 'workspace_id', 'product_id', 'category_id', 'created_by',
+  'discount_type', 'discount_value', 'discount_currency', 'price_scope',
+  'price_book_ids', 'starts_at', 'ends_at', 'min_stock_threshold',
+  'is_active', 'is_deleted', 'version',
+]);
+
+function isDiscountEntity(entityType: string): entityType is 'product_discounts' | 'category_discounts' {
+  return entityType === 'product_discounts' || entityType === 'category_discounts';
+}
+
+function discountRemoteValuesMatch(
+  remote: Record<string, unknown>,
+  payload: Record<string, unknown>,
+) {
+  return Object.entries(payload).every(([key, value]) => {
+    if (!DISCOUNT_REMOTE_FIELDS.has(key) || value === undefined) return true;
+    const remoteValue = remote[key];
+    if (key === 'discount_value' || key === 'min_stock_threshold') {
+      return value === null
+        ? remoteValue === null
+        : Number(remoteValue) === Number(value);
+    }
+    return JSON.stringify(remoteValue ?? null) === JSON.stringify(value ?? null);
+  });
+}
+
+function throwDiscountVersionConflict(): never {
+  throw Object.assign(new Error('discount_version_conflict'), { code: '23514' });
+}
+
+async function persistSyncedDiscount(
+  entityType: 'product_discounts' | 'category_discounts',
+  entityId: string,
+  workspaceId: string,
+  remote: Record<string, unknown>,
+) {
+  const table = (db as any)[entityType];
+  const accepted: Record<string, unknown> = {
+    ...toCamelCase(remote),
+    syncStatus: 'synced',
+    lastSyncedAt: new Date().toISOString(),
+  };
+  const local = await table.get(entityId) as Record<string, unknown> | undefined;
+  const localVersion = Number(local?.version ?? 0);
+  const acceptedVersion = Number(accepted.version ?? 0);
+  const localHasNewerPendingChange = Boolean(local)
+    && local!.workspaceId === workspaceId
+    && (local!.syncStatus === 'pending' || local!.syncStatus === 'conflict')
+    && localVersion > acceptedVersion;
+  if (!localHasNewerPendingChange) await table.put(accepted);
 }
 
 // Get table name for entity type
@@ -1345,6 +1400,7 @@ export async function processMutationQueue(
       // Unknown fields are intentionally not removed: a server rejection must
       // remain visible so that business data cannot be lost silently.
       const dbPayload = prepareRemoteMutationPayload(entityType, payload);
+      const queuedExpectedVersion = Number(payload.expectedVersion ?? payload.expected_version);
       // Ensure workspace scope is present for workspace-bound rows.
       if (
         entityType !== "workspaces" &&
@@ -1381,7 +1437,77 @@ export async function processMutationQueue(
         });
         if (error) throw error;
       } else if (operation === "create" || operation === "update") {
-        if (entityType === "sales") {
+        if (isDiscountEntity(entityType)) {
+          let remoteDiscount: Record<string, unknown> | null = null;
+          if (operation === "create") {
+            const { data, error } = await client
+              .from(remoteTableName)
+              .insert(dbPayload)
+              .select("*")
+              .maybeSingle();
+            if (error) {
+              if ((error as { code?: unknown }).code !== "23505") throw error;
+              const { data: existing, error: lookupError } = await client
+                .from(remoteTableName)
+                .select("*")
+                .eq("id", entityId)
+                .eq("workspace_id", workspaceId)
+                .maybeSingle();
+              if (lookupError) throw lookupError;
+              if (
+                !existing
+                || Number(existing.version) !== Number(dbPayload.version)
+                || !discountRemoteValuesMatch(existing as Record<string, unknown>, dbPayload)
+              ) {
+                throwDiscountVersionConflict();
+              }
+              remoteDiscount = existing as Record<string, unknown>;
+            } else {
+              remoteDiscount = data as Record<string, unknown> | null;
+            }
+          } else {
+            const expectedVersion = Number.isSafeInteger(queuedExpectedVersion)
+              ? queuedExpectedVersion
+              : Number(dbPayload.version) - 1;
+            if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+              throwDiscountVersionConflict();
+            }
+            const { data, error } = await client
+              .from(remoteTableName)
+              .update(dbPayload)
+              .eq("id", entityId)
+              .eq("workspace_id", workspaceId)
+              .eq("version", expectedVersion)
+              .select("*")
+              .maybeSingle();
+            if (error) throw error;
+            if (data) {
+              remoteDiscount = data as Record<string, unknown>;
+            } else {
+              // A prior attempt may have committed before its response was
+              // lost. Treat that exact accepted version as success; every
+              // other mismatch remains a durable conflict.
+              const { data: existing, error: lookupError } = await client
+                .from(remoteTableName)
+                .select("*")
+                .eq("id", entityId)
+                .eq("workspace_id", workspaceId)
+                .maybeSingle();
+              if (lookupError) throw lookupError;
+              if (
+                !existing
+                || Number(existing.version) !== Number(dbPayload.version)
+                || !discountRemoteValuesMatch(existing as Record<string, unknown>, dbPayload)
+              ) {
+                throwDiscountVersionConflict();
+              }
+              remoteDiscount = existing as Record<string, unknown>;
+            }
+          }
+          if (!remoteDiscount) throw new Error("Discount write returned no row");
+          await persistSyncedDiscount(entityType, entityId, workspaceId, remoteDiscount);
+          entityHandledInline = true;
+        } else if (entityType === "sales") {
           const rpcAction =
             typeof dbPayload.__rpc_action === "string"
               ? String(dbPayload.__rpc_action)
@@ -1796,7 +1922,43 @@ export async function processMutationQueue(
           if (error) throw error;
         }
       } else if (operation === "delete") {
-        if (shouldHardDelete) {
+        if (isDiscountEntity(entityType)) {
+          const expectedVersion = Number.isSafeInteger(queuedExpectedVersion)
+            ? queuedExpectedVersion
+            : Number(dbPayload.version) - 1;
+          if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+            throwDiscountVersionConflict();
+          }
+          const { data, error } = await client
+            .from(remoteTableName)
+            .update(dbPayload)
+            .eq("id", entityId)
+            .eq("workspace_id", workspaceId)
+            .eq("version", expectedVersion)
+            .select("*")
+            .maybeSingle();
+          if (error) throw error;
+          let remoteDiscount = data as Record<string, unknown> | null;
+          if (!remoteDiscount) {
+            const { data: existing, error: lookupError } = await client
+              .from(remoteTableName)
+              .select("*")
+              .eq("id", entityId)
+              .eq("workspace_id", workspaceId)
+              .maybeSingle();
+            if (lookupError) throw lookupError;
+            if (
+              !existing
+              || Number(existing.version) !== Number(dbPayload.version)
+              || !discountRemoteValuesMatch(existing as Record<string, unknown>, dbPayload)
+            ) {
+              throwDiscountVersionConflict();
+            }
+            remoteDiscount = existing as Record<string, unknown>;
+          }
+          await persistSyncedDiscount(entityType, entityId, workspaceId, remoteDiscount);
+          entityHandledInline = true;
+        } else if (shouldHardDelete) {
           const { error } = await client
             .from(remoteTableName)
             .delete()
@@ -1887,6 +2049,10 @@ export async function processMutationQueue(
               : previous?.orderReturnId ?? null,
           });
         }
+      }
+
+      if (isDiscountEntity(entityType)) {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.discounts.all(workspaceId) });
       }
 
       successCount++;
