@@ -163,6 +163,38 @@ export async function addPostalShipmentAttachments(
   return rows
 }
 
+/** Removes selected shipment photos and queues their R2 objects for cleanup atomically. */
+export async function removePostalShipmentAttachments(
+  scope: PostalScope,
+  shipmentId: string,
+  objectKeys: string[],
+): Promise<string[]> {
+  const uniqueKeys = [...new Set(objectKeys)]
+  const prefix = `${scope.workspaceId}/shipment-attachments/${shipmentId}/`
+  if (
+    uniqueKeys.length < 1 || uniqueKeys.length > 5 ||
+    uniqueKeys.some((key) => !key.startsWith(prefix)) ||
+    uniqueKeys.length !== objectKeys.length
+  ) {
+    throw new Error('postal_attachment_invalid_result')
+  }
+
+  const { data, error } = await supabase.rpc('postal_remove_shipment_attachments', {
+    p_workspace_id: scope.workspaceId,
+    p_shipment_id: shipmentId,
+    p_object_keys: uniqueKeys,
+  })
+  if (error) throw error
+  if (
+    !Array.isArray(data) || data.length !== uniqueKeys.length ||
+    data.some((key) => typeof key !== 'string' || !uniqueKeys.includes(key))
+  ) {
+    throw new Error('postal_attachment_invalid_result')
+  }
+  await invalidateShipmentAttachmentQueries(scope, shipmentId)
+  return data as string[]
+}
+
 export async function fetchPostalShipmentAttachmentCleanup(
   workspaceId: string,
   shipmentId: string,

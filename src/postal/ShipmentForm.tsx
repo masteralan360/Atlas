@@ -34,14 +34,17 @@ import {
 import { detectSupportedImageMime } from "@/lib/imageCompression";
 import { getImageUploadProfile } from "@/lib/imageUploadProfiles";
 import { mediaUploadService, getMediaUploadErrorCode, MediaUploadError } from "@/services/mediaUploadService";
+import { r2Service } from "@/services/r2Service";
 import {
   addPostalShipmentAttachments,
   fetchPostalShipmentAttachments,
+  removePostalShipmentAttachments,
   savePostalShipmentAttachments,
   type NewPostalShipmentAttachment,
   type PostalShipmentAttachment,
 } from "@/local-db/postalAttachments";
 import {
+  cleanupRemovedShipmentAttachmentObjects,
   cleanupDeletedShipmentAttachments,
   deleteShipmentAttachmentObjects,
   deleteShipmentAttachmentUploads,
@@ -70,6 +73,7 @@ import { BranchPicker, LocationPicker, PostalError, PostalLoading } from "./shar
 import { OrganizationAutoCompleteInput } from "./OrganizationAutoCompleteInput";
 import { ShipmentTariffSelector } from "./ShipmentTariffSelector";
 import { ShipmentAttachmentsDialog } from "@/ui/components/postal/ShipmentAttachmentsDialog";
+import { DeleteConfirmationDialog } from "@/ui/components/ui/delete-confirmation-dialog";
 
 const validationFields = {
   recipient_name: ["shipment-recipient_name", "postal.recipient_name"],
@@ -246,6 +250,9 @@ export function ShipmentForm({
   const pendingEditUploadKeys = useRef(new Set<string>());
   const [attachments, setAttachments] = useState<ShipmentAttachmentDraft[]>([]);
   const [existingAttachments, setExistingAttachments] = useState<PostalShipmentAttachment[]>([]);
+  const [attachmentsMarkedForRemoval, setAttachmentsMarkedForRemoval] = useState<string[]>([]);
+  const [attachmentRemovalTarget, setAttachmentRemovalTarget] = useState<PostalShipmentAttachment | null>(null);
+  const [existingAttachmentPreviews, setExistingAttachmentPreviews] = useState<Record<string, string | null>>({});
   const [existingAttachmentState, setExistingAttachmentState] = useState<"loading" | "ready" | "failed">(
     editing && source ? "loading" : "ready",
   );
@@ -257,11 +264,14 @@ export function ShipmentForm({
   const [closingProvisional, setClosingProvisional] = useState(false);
   const isProcessing = action.busy || closingProvisional;
   const completedAttachmentUploads = attachments.filter((item) => item.status === "uploaded").length;
+  const visibleExistingAttachments = existingAttachments.filter(
+    (item) => !attachmentsMarkedForRemoval.includes(item.id),
+  );
   const attachmentProfile = getImageUploadProfile("shipment-attachment");
   const attachmentRequired = !import.meta.env.DEV;
   const canManageAttachments = !editing || source?.state === "draft" ||
     (scope.role === "admin" && source?.state !== "cancelled");
-  const attachmentCount = existingAttachments.length + attachments.length;
+  const attachmentCount = visibleExistingAttachments.length + attachments.length;
   const attachmentRequirementMet = attachmentCount > 0 &&
     (!editing || existingAttachmentState === "ready");
   const attachmentSelectionDisabled = isProcessing || !canManageAttachments ||
@@ -278,6 +288,7 @@ export function ShipmentForm({
     }
     let cancelled = false;
     setExistingAttachmentState("loading");
+    setAttachmentsMarkedForRemoval([]);
     void fetchPostalShipmentAttachments(scope.workspaceId, source.id)
       .then((items) => {
         if (cancelled) return;
@@ -292,6 +303,28 @@ export function ShipmentForm({
       cancelled = true;
     };
   }, [attachmentLoadAttempt, editing, scope.workspaceId, source?.id]);
+  useEffect(() => {
+    let cancelled = false;
+    const objectUrls = new Set<string>();
+    setExistingAttachmentPreviews({});
+    void Promise.all(existingAttachments.map(async (attachment) => {
+      try {
+        const bytes = await r2Service.download(attachment.object_key);
+        if (!bytes || cancelled) return [attachment.id, null] as const;
+        const previewUrl = URL.createObjectURL(new Blob([bytes], { type: attachment.content_type }));
+        objectUrls.add(previewUrl);
+        return [attachment.id, previewUrl] as const;
+      } catch {
+        return [attachment.id, null] as const;
+      }
+    })).then((entries) => {
+      if (!cancelled) setExistingAttachmentPreviews(Object.fromEntries(entries));
+    });
+    return () => {
+      cancelled = true;
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+    };
+  }, [existingAttachments]);
   useEffect(() => () => {
     for (const url of previewUrls.current) URL.revokeObjectURL(url);
     previewUrls.current.clear();
@@ -358,7 +391,7 @@ export function ShipmentForm({
     event.target.value = "";
     setAttachmentError(null);
     if (selectedFiles.length === 0) return;
-    const remaining = Math.max(0, MAX_SHIPMENT_ATTACHMENTS - existingAttachments.length - attachments.length);
+    const remaining = Math.max(0, MAX_SHIPMENT_ATTACHMENTS - visibleExistingAttachments.length - attachments.length);
     if (selectedFiles.length > remaining) setAttachmentError("limit");
     const next: ShipmentAttachmentDraft[] = [];
     for (const file of selectedFiles.slice(0, Math.max(0, remaining))) {
@@ -391,6 +424,13 @@ export function ShipmentForm({
       if (previewUrls.current.delete(item.previewUrl)) URL.revokeObjectURL(item.previewUrl);
     }
     setAttachments([]);
+  };
+  const confirmExistingAttachmentRemoval = () => {
+    if (!attachmentRemovalTarget) return;
+    setAttachmentsMarkedForRemoval((current) => current.includes(attachmentRemovalTarget.id)
+      ? current
+      : [...current, attachmentRemovalTarget.id]);
+    setAttachmentRemovalTarget(null);
   };
   const uploadEditAttachments = async (shipmentId: string) => {
     if (attachments.length === 0) return;
@@ -629,6 +669,10 @@ export function ShipmentForm({
             const signature = JSON.stringify({
               payload: commandPayload,
               attachmentAttempt,
+              attachmentRemovalKeys: existingAttachments
+                .filter((item) => attachmentsMarkedForRemoval.includes(item.id))
+                .map((item) => item.object_key)
+                .sort(),
             });
             void action.run(signature, async (request) => {
               setAttachmentError(null);
@@ -640,6 +684,16 @@ export function ShipmentForm({
                   request,
                 );
                 editRevision.current = shipment.revision;
+                const removalKeys = existingAttachments
+                  .filter((item) => attachmentsMarkedForRemoval.includes(item.id))
+                  .map((item) => item.object_key);
+                if (removalKeys.length > 0) {
+                  const removedKeys = await removePostalShipmentAttachments(scope, shipment.id, removalKeys);
+                  const removedKeySet = new Set(removedKeys);
+                  setExistingAttachments((current) => current.filter((item) => !removedKeySet.has(item.object_key)));
+                  setAttachmentsMarkedForRemoval([]);
+                  await cleanupRemovedShipmentAttachmentObjects(scope.workspaceId, shipment.id, removedKeys);
+                }
                 if (attachments.length > 0 && source) {
                   await uploadEditAttachments(shipment.id);
                 }
@@ -1220,7 +1274,7 @@ export function ShipmentForm({
                     {t("postal.attachments.requiredError")}
                   </p>
                 )}
-              {editing && existingAttachmentState === "ready" && existingAttachments.length > 0 && (
+              {editing && existingAttachmentState === "ready" && visibleExistingAttachments.length > 0 && (
                 <Button
                   type="button"
                   variant="outline"
@@ -1230,8 +1284,57 @@ export function ShipmentForm({
                 >
                   <Images className="h-4 w-4" aria-hidden="true" />
                   {t("postal.attachments.view")}
-                  <Badge variant="secondary" className="ms-1 tabular-nums">{existingAttachments.length}</Badge>
+                  <Badge variant="secondary" className="ms-1 tabular-nums">{visibleExistingAttachments.length}</Badge>
                 </Button>
+              )}
+              {editing && existingAttachmentState === "ready" && visibleExistingAttachments.length > 0 && (
+                <ul className="grid gap-2 sm:grid-cols-2" aria-label={t("postal.attachments.assignedPhotos")}>
+                  {visibleExistingAttachments.map((item) => {
+                    const photoNumber = existingAttachments.findIndex((attachment) => attachment.id === item.id) + 1;
+                    const previewUrl = existingAttachmentPreviews[item.id];
+                    return (
+                      <li key={item.id} className="flex min-w-0 items-center gap-3 rounded-lg border bg-background p-2">
+                        {previewUrl ? (
+                          <img
+                            src={previewUrl}
+                            alt={t("postal.attachments.photoAlt", { count: photoNumber })}
+                            className="h-16 w-16 shrink-0 rounded-md bg-muted object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground" aria-hidden="true">
+                            <Images className="h-6 w-6" />
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-medium">{t("postal.attachments.photoName", { count: photoNumber })}</p>
+                          <p className="inline-flex items-center gap-1 text-xs text-emerald-600">
+                            <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                            {t("postal.attachments.assigned")}
+                          </p>
+                        </div>
+                        {canManageAttachments && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 shrink-0"
+                            disabled={isProcessing}
+                            aria-label={t("postal.attachments.remove", { name: t("postal.attachments.photoName", { count: photoNumber }) })}
+                            onClick={() => setAttachmentRemovalTarget(item)}
+                          >
+                            <X className="h-4 w-4" aria-hidden="true" />
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {attachmentsMarkedForRemoval.length > 0 && (
+                <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+                  <CircleHelp className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  {t("postal.attachments.removeOnSave")}
+                </p>
               )}
               {canManageAttachments && (
                 <>
@@ -1371,8 +1474,26 @@ export function ShipmentForm({
         onOpenChange={setAttachmentsDialogOpen}
         workspaceId={scope.workspaceId}
         shipmentId={source.id}
+        excludeAttachmentIds={attachmentsMarkedForRemoval}
       />
     )}
+    <DeleteConfirmationDialog
+      isOpen={attachmentRemovalTarget !== null}
+      isLoading={isProcessing}
+      simpleConfirmation
+      itemName={attachmentRemovalTarget
+        ? t("postal.attachments.photoName", {
+            count: existingAttachments.findIndex((item) => item.id === attachmentRemovalTarget.id) + 1,
+          })
+        : ""}
+      title={t("postal.attachments.removeConfirmTitle")}
+      description={t("postal.attachments.removeConfirmDescription")}
+      confirmLabel={t("postal.attachments.removeConfirmAction")}
+      onClose={() => {
+        if (!isProcessing) setAttachmentRemovalTarget(null);
+      }}
+      onConfirm={confirmExistingAttachmentRemoval}
+    />
     </>
   );
 }

@@ -49,6 +49,7 @@ export function OperationDialog({
   bulkDestinationBranchId,
   bulkProgress,
   onBulkConfirm,
+  onSuccess,
   onClose,
 }: {
   scope: PostalScope
@@ -69,6 +70,7 @@ export function OperationDialog({
     tariffs: Record<string, PostalTariffOption | null>
     notes: string
   }) => Promise<void>
+  onSuccess?: () => void
   onClose: () => void
 }) {
   const { t } = useTranslation()
@@ -529,7 +531,8 @@ export function OperationDialog({
                   } else {
                     await postalCommand(scope, operation, payload, id)
                   }
-                  onClose()
+                  if (onSuccess) onSuccess()
+                  else onClose()
                 },
               )
             }

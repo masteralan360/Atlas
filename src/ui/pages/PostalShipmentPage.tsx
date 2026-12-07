@@ -812,10 +812,12 @@ export default function PostalShipmentPage({
       )}
       {operation && (
         <OperationDialog
+          key={operation}
           scope={scope}
           shipment={shipment}
           transfer={transfer}
           operation={operation}
+          onSuccess={operation === 'receive' ? () => setOperation('authorize_transfer') : undefined}
           onClose={() => setOperation('')}
         />
       )}

@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'wouter'
 import {
     ArrowLeft,
     BadgeCheck,
     CalendarDays,
+    Check,
     CircleDollarSign,
+    Copy,
     FileText,
     LayoutGrid,
     List,
@@ -74,6 +76,7 @@ import {
   TableHeader,
   TableRow,
   Textarea,
+  useToast,
 } from '@/ui/components'
 
 function transitionActionLabel(t: (key: string, options?: Record<string, unknown>) => string, nextStatus: MarketplaceOrderStatus | null) {
@@ -233,11 +236,14 @@ export function EcommerceDetailView({
     onSaveItems: (orderId: string, items: EditableMarketplaceOrderItem[]) => Promise<void>
 }) {
     const { t } = useTranslation()
+    const { toast } = useToast()
     const { features } = useWorkspace()
     const [, navigate] = useLocation()
     const [cancelDialogOpen, setCancelDialogOpen] = useState(false)
     const [cancelReason, setCancelReason] = useState('')
     const [editItemsOpen, setEditItemsOpen] = useState(false)
+    const [copiedCustomerField, setCopiedCustomerField] = useState<string | null>(null)
+    const copiedCustomerFieldTimeoutRef = useRef<number | null>(null)
     const [viewMode, setViewMode] = useState<'table' | 'grid'>(() => (
         localStorage.getItem('ecommerce_details_view_mode') === 'grid' ? 'grid' : 'table'
     ))
@@ -284,6 +290,68 @@ export function EcommerceDetailView({
     useEffect(() => {
         localStorage.setItem('ecommerce_details_view_mode', viewMode)
     }, [viewMode])
+
+    useEffect(() => () => {
+        if (copiedCustomerFieldTimeoutRef.current !== null) {
+            window.clearTimeout(copiedCustomerFieldTimeoutRef.current)
+        }
+    }, [])
+
+    const copyCustomerDetail = async (field: string, value: string | null | undefined) => {
+        if (!value?.trim()) return
+
+        try {
+            await navigator.clipboard.writeText(value)
+            if (copiedCustomerFieldTimeoutRef.current !== null) {
+                window.clearTimeout(copiedCustomerFieldTimeoutRef.current)
+            }
+            setCopiedCustomerField(`${order.id}:${field}`)
+            copiedCustomerFieldTimeoutRef.current = window.setTimeout(() => {
+                setCopiedCustomerField(null)
+                copiedCustomerFieldTimeoutRef.current = null
+            }, 2000)
+        } catch {
+            toast({
+                description: t('ecommerce.copyFailed', { defaultValue: 'Could not copy this detail. Please try again.' }),
+                variant: 'destructive'
+            })
+        }
+    }
+
+    const renderCustomerDetailCard = (field: string, label: string, value: string | null | undefined) => {
+        const hasValue = Boolean(value?.trim())
+        const isCopied = copiedCustomerField === `${order.id}:${field}`
+
+        return (
+            <button
+                key={field}
+                type="button"
+                onClick={() => void copyCustomerDetail(field, value)}
+                disabled={!hasValue}
+                aria-label={t('ecommerce.copyField', { field: label, defaultValue: 'Copy {{field}}' })}
+                title={t('ecommerce.copyField', { field: label, defaultValue: 'Copy {{field}}' })}
+                className={cn(
+                    'group w-full min-w-0 rounded-2xl border bg-background/70 p-4 text-start transition-all duration-200',
+                    hasValue
+                        ? 'cursor-pointer hover:border-primary/50 hover:bg-primary/[0.03] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background'
+                        : 'cursor-not-allowed opacity-70'
+                )}
+            >
+                <span className="flex items-center justify-between gap-2 text-xs font-bold uppercase tracking-[0.16em] text-muted-foreground">
+                    <span className="truncate">{label}</span>
+                    {isCopied ? (
+                        <span aria-live="polite" className="inline-flex shrink-0 items-center gap-1 text-emerald-500 animate-in fade-in zoom-in duration-300">
+                            <Check className="h-3 w-3" />
+                            {t('auth.copied', { defaultValue: 'Copied!' })}
+                        </span>
+                    ) : (
+                        <Copy className="h-3 w-3 shrink-0 opacity-0 transition-all group-hover:opacity-70 group-focus-visible:opacity-70" />
+                    )}
+                </span>
+                <span className="mt-2 block truncate text-2xl font-black text-foreground">{value || '—'}</span>
+            </button>
+        )
+    }
 
     const submitCancel = async () => {
         await onCancel(cancelReason)
@@ -577,22 +645,10 @@ export function EcommerceDetailView({
                     </div>
 
                     <div className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-                        <div className="rounded-2xl border bg-background/70 p-4">
-                            <div className="text-xs font-bold uppercase tracking-[0.16em] text-muted-foreground">{t('ecommerce.customer', { defaultValue: 'Customer' })}</div>
-                            <div className="mt-2 truncate text-2xl font-black">{order.customer_name}</div>
-                        </div>
-                        <div className="rounded-2xl border bg-background/70 p-4">
-                            <div className="text-xs font-bold uppercase tracking-[0.16em] text-muted-foreground">{t('ecommerce.customerPhone', { defaultValue: 'Phone' })}</div>
-                            <div className="mt-2 truncate text-2xl font-black">{order.customer_phone}</div>
-                        </div>
-                        <div className="rounded-2xl border bg-background/70 p-4">
-                            <div className="text-xs font-bold uppercase tracking-[0.16em] text-muted-foreground">{t('ecommerce.customerCity', { defaultValue: 'City' })}</div>
-                            <div className="mt-2 text-2xl font-black">{order.customer_city || '—'}</div>
-                        </div>
-                        <div className="rounded-2xl border bg-background/70 p-4">
-                            <div className="text-xs font-bold uppercase tracking-[0.16em] text-muted-foreground">{t('ecommerce.customerAddress', { defaultValue: 'Delivery Address' })}</div>
-                            <div className="mt-2 truncate text-2xl font-black">{order.customer_address || '—'}</div>
-                        </div>
+                        {renderCustomerDetailCard('customer', t('ecommerce.customer', { defaultValue: 'Customer' }), order.customer_name)}
+                        {renderCustomerDetailCard('phone', t('ecommerce.customerPhone', { defaultValue: 'Phone' }), order.customer_phone)}
+                        {renderCustomerDetailCard('city', t('ecommerce.customerCity', { defaultValue: 'City' }), order.customer_city)}
+                        {renderCustomerDetailCard('address', t('ecommerce.customerAddress', { defaultValue: 'Delivery Address' }), order.customer_address)}
                     </div>
 
                     <div className="mt-6 space-y-2">

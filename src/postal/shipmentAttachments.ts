@@ -34,6 +34,31 @@ export async function deleteShipmentAttachmentObjects(
   return deletesSucceeded
 }
 
+/** Deletes objects that the removal RPC has already queued; failures stay retryable. */
+export async function cleanupRemovedShipmentAttachmentObjects(
+  workspaceId: string,
+  shipmentId: string,
+  objectKeys: string[],
+): Promise<boolean> {
+  const prefix = shipmentAttachmentPrefix(workspaceId, shipmentId)
+  const keys = [...new Set(objectKeys.filter((key) => key.startsWith(prefix)))]
+  if (keys.length === 0) return true
+
+  const results = await Promise.allSettled(keys.map((key) => r2Service.delete(key)))
+  if (results.some((result) => result.status !== 'fulfilled')) {
+    void retryPendingShipmentAttachmentCleanup(workspaceId)
+    return false
+  }
+
+  try {
+    await finishPostalShipmentAttachmentCleanup(workspaceId, shipmentId, keys)
+    return true
+  } catch {
+    void retryPendingShipmentAttachmentCleanup(workspaceId)
+    return false
+  }
+}
+
 export async function deleteShipmentAttachmentUploads(
   workspaceId: string,
   shipmentId: string,

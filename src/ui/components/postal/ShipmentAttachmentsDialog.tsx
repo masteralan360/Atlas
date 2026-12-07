@@ -22,11 +22,13 @@ export function ShipmentAttachmentsDialog({
   onOpenChange,
   workspaceId,
   shipmentId,
+  excludeAttachmentIds = [],
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   workspaceId: string
   shipmentId: string
+  excludeAttachmentIds?: readonly string[]
 }) {
   const { t } = useTranslation()
   const [attachments, setAttachments] = useState<LoadedShipmentAttachment[]>([])
@@ -34,6 +36,7 @@ export function ShipmentAttachmentsDialog({
   const [hasError, setHasError] = useState(false)
   const [retry, setRetry] = useState(0)
   const [selected, setSelected] = useState<LoadedShipmentAttachment | null>(null)
+  const excludeSignature = excludeAttachmentIds.join('|')
 
   useEffect(() => {
     if (!open || !workspaceId || !shipmentId) {
@@ -53,7 +56,9 @@ export function ShipmentAttachmentsDialog({
 
     void (async () => {
       try {
-        const metadata = await fetchPostalShipmentAttachments(workspaceId, shipmentId)
+        const excluded = new Set(excludeSignature ? excludeSignature.split('|') : [])
+        const metadata = (await fetchPostalShipmentAttachments(workspaceId, shipmentId))
+          .filter((attachment) => !excluded.has(attachment.id))
         const loaded = await Promise.all(metadata.map(async (attachment) => {
           try {
             const bytes = await r2Service.download(attachment.object_key)
@@ -84,7 +89,7 @@ export function ShipmentAttachmentsDialog({
       cancelled = true
       for (const url of objectUrls) URL.revokeObjectURL(url)
     }
-  }, [open, retry, shipmentId, workspaceId])
+  }, [excludeSignature, open, retry, shipmentId, workspaceId])
 
   const closePreview = (nextOpen: boolean) => {
     if (!nextOpen) setSelected(null)
