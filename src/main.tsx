@@ -1,4 +1,4 @@
-import { StrictMode, type ReactNode } from 'react'
+import { StrictMode, Suspense, lazy, useLayoutEffect, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { queryClient } from '@/query/queryClient'
@@ -11,6 +11,7 @@ import {
     refreshPwaDeployment,
 } from '@/lib/pwaUpdateControl'
 import { areApplicationUpdatesDisabled } from '@/lib/updatePreference'
+import { beginStartupStage, finishStartupCapture, measureStartupWork, startStartupCapture } from '@/dev/crud-debugger/startup'
 
 type ShellStartupController = {
     update: (message: string, progress?: number, supportingText?: string) => void
@@ -28,6 +29,10 @@ const updateShellStartup = (message: string, progress?: number, supportingText?:
 const isMarketplaceHost =
     typeof window !== 'undefined'
     && window.location.hostname === 'shop.atlaserp.dev'
+
+const CrudPerformanceDebugger = import.meta.env.DEV && !isMarketplaceHost
+    ? lazy(() => import('@/dev/crud-debugger/CrudPerformanceDebugger'))
+    : null
 
 const isTauriRuntime =
     typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -121,23 +126,34 @@ const root = createRoot(rootElement)
 
 const dismissShellRecovery = () => getShellStartupController()?.dismiss()
 
+function StartupCommit({ committed }: { committed: () => void }) {
+    useLayoutEffect(committed, [committed])
+    return null
+}
+
 const renderRoot = (content: ReactNode) => {
     updateShellStartup('Opening your workspace', 100)
     dismissShellRecovery()
+    const committed = import.meta.env.DEV ? beginStartupStage('rootCommit', 'response') : undefined
     root.render(
         <StrictMode>
             <QueryClientProvider client={queryClient}>
                 {content}
+                {committed && <StartupCommit committed={committed} />}
+                {CrudPerformanceDebugger && (
+                    <Suspense fallback={null}><CrudPerformanceDebugger /></Suspense>
+                )}
             </QueryClientProvider>
         </StrictMode>,
     )
 }
 
 const renderStartupFailure = (error: unknown) => {
+    if (import.meta.env.DEV) finishStartupCapture('failure')
     console.error('[Atlas] Application startup failed:', error)
     const canRecoverCurrentDeployment = isDynamicImportFailure(error) && !areApplicationUpdatesDisabled()
     dismissShellRecovery()
-    root.render(
+    const failureContent = (
         <div
             role="alert"
             style={{
@@ -180,7 +196,15 @@ const renderStartupFailure = (error: unknown) => {
                     Retry
                 </button>
             </div>
-        </div>,
+        </div>
+    )
+    root.render(
+        <>
+            {failureContent}
+            {CrudPerformanceDebugger && (
+                <Suspense fallback={null}><CrudPerformanceDebugger /></Suspense>
+            )}
+        </>,
     )
 
     if (canRecoverCurrentDeployment) {
@@ -209,6 +233,7 @@ const renderMarketplace = async () => {
 
 const bootApp = async () => {
     updateShellStartup('Loading the Atlas interface', 35)
+    const importsLoaded = import.meta.env.DEV ? beginStartupStage('appImports', 'application') : undefined
 
     const [
         ,
@@ -216,20 +241,21 @@ const bootApp = async () => {
         { platformService },
         { connectionManager },
         { default: App }
-    ] = await Promise.all([
+    ] = await measureStartupWork(importsLoaded, () => Promise.all([
         import('./index.css'),
         import('@/ui/components/theme-provider'),
         import('@/services/platformService'),
         import('@/lib/connectionManager'),
         import('./App.tsx'),
-    ])
+    ] as const))
 
     updateShellStartup('Preparing your workspace', 65)
     connectionManager.init()
 
     try {
         updateShellStartup('Starting device services', 78)
-        await platformService.initialize()
+        const servicesReady = import.meta.env.DEV ? beginStartupStage('deviceServices', 'application') : undefined
+        await measureStartupWork(servicesReady, () => platformService.initialize())
     } catch (error) {
         console.error('Failed to initialize platform service:', error)
     }
@@ -266,7 +292,8 @@ const init = async () => {
 const PWA_RELOAD_GUARD_KEY = 'atlas_pwa_startup_reload_build'
 
 const runStartup = async () => {
-    await i18nReady
+    const languageReady = import.meta.env.DEV ? beginStartupStage('language', 'application') : undefined
+    await measureStartupWork(languageReady, () => i18nReady)
 
     if (isTauriRuntime || isPwaDesktop()) {
         await import('@/lib/consoleErrorCapture')
@@ -330,4 +357,5 @@ const runStartup = async () => {
     await init()
 }
 
+if (import.meta.env.DEV && !isMarketplaceHost) startStartupCapture()
 void runStartup().catch(renderStartupFailure)

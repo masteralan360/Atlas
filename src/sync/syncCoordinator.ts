@@ -1,5 +1,6 @@
 import type { SyncResult } from './syncEngine'
 import { fullSync } from './syncEngine'
+import { beginStartupStage, measureStartupWork } from '@/dev/crud-debugger/startup'
 
 interface ActiveSync {
     key: string
@@ -16,7 +17,9 @@ function startManagedSync(
     lastSyncTime: string | null
 ): Promise<SyncResult> {
     const key = `${userId}:${workspaceId}`
-    const promise = fullSync(userId, workspaceId, lastSyncTime).finally(() => {
+    const span = import.meta.env.DEV ? beginStartupStage('sync', 'data') : undefined
+    const promise = measureStartupWork(span, () => fullSync(userId, workspaceId, lastSyncTime),
+        (result) => result.success ? 'success' : 'failure').finally(() => {
         if (activeSync?.promise === promise) activeSync = null
     })
     activeSync = { key, isFullPull: lastSyncTime === null, promise }

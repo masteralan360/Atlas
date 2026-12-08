@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { Activity, Bug, Check, ChevronDown, CircleAlert, Clock3, EyeOff, Grip, LoaderCircle, Trash2, X } from 'lucide-react'
+import { Activity, Bug, Check, ChevronDown, CircleAlert, Clock3, Download, EyeOff, Grip, LoaderCircle, RotateCw, Trash2, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import {
   ContextMenu,
@@ -17,9 +17,12 @@ import {
   setCrudDebuggerEnabled,
   subscribeCrudTrace,
   type CrudStageStatus,
+  type CrudTraceSnapshot,
   type CrudTraceStage,
   type CrudTraceStatus
 } from './trace'
+import { finishStartupCapture, isStartupCaptureArmed, setStartupCaptureArmed } from './startup'
+import { downloadCrudTrace } from './downloadTrace'
 
 type Position = { left: number; top: number }
 type Size = { width: number; height: number }
@@ -47,6 +50,14 @@ function durationLabel(durationMs?: number) {
   return typeof durationMs === 'number' ? `${durationMs.toFixed(1)} ms` : '—'
 }
 
+function getStartupReadyStage(trace: CrudTraceSnapshot) {
+  const workspace = trace.stages.find((stage) => stage.labelKey === 'crudDebugger.startup.stages.workspaceReady')
+  const session = trace.stages.find((stage) => stage.labelKey === 'crudDebugger.startup.stages.authReady')
+  const stage = workspace ?? session
+  if (stage?.status !== 'success' || stage.offsetMs === undefined || stage.durationMs === undefined) return undefined
+  return { durationMs: stage.offsetMs + stage.durationMs, workspace: Boolean(workspace) }
+}
+
 function StageRow({ stage, slowest }: { stage: CrudTraceStage; slowest: boolean }) {
   const { t } = useTranslation()
   const [expanded, setExpanded] = useState(false)
@@ -61,7 +72,10 @@ function StageRow({ stage, slowest }: { stage: CrudTraceStage; slowest: boolean 
         <span className={`shrink-0 ${statusTone(stage.status)}`}>{statusIcon(stage.status)}</span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-xs font-medium text-slate-100">{t(stage.labelKey)}</span>
-          <span className="block truncate text-[10px] text-slate-400">{t(`crudDebugger.layers.${stage.layer}`)}</span>
+          <span className="block truncate text-[10px] text-slate-400">
+            {stage.offsetMs !== undefined && <span className="me-1.5 font-mono">+{durationLabel(stage.offsetMs)}</span>}
+            {stage.details ?? t(`crudDebugger.layers.${stage.layer}`)}
+          </span>
         </span>
         <span className="shrink-0 font-mono text-[11px] text-slate-200">{durationLabel(stage.durationMs)}</span>
         {slowest && <span className="shrink-0 text-[9px] font-semibold uppercase tracking-wide text-amber-300">{t('crudDebugger.slowest')}</span>}
@@ -69,6 +83,10 @@ function StageRow({ stage, slowest }: { stage: CrudTraceStage; slowest: boolean 
       {expanded && (
         <div className="border-t border-slate-700/80 px-2.5 py-2 text-[10px] text-slate-300">
           <div className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1">
+            {stage.offsetMs !== undefined && <>
+              <span className="text-slate-500">{t('crudDebugger.startup.fromNavigation')}</span>
+              <span className="font-mono">+{durationLabel(stage.offsetMs)}</span>
+            </>}
             <span className="text-slate-500">{t(stage.startedAt ? 'crudDebugger.started' : stage.queuedAt ? 'crudDebugger.queued' : 'crudDebugger.detected')}</span>
             <time className="font-mono">{stage.startedAt || stage.queuedAt ? new Date(stage.startedAt ?? stage.queuedAt!).toLocaleTimeString() : '—'}</time>
             <span className="text-slate-500">{t('crudDebugger.ended')}</span><span className="font-mono">{stage.endedAt ? new Date(stage.endedAt).toLocaleTimeString() : t('crudDebugger.pending')}</span>
@@ -93,9 +111,67 @@ export default function CrudPerformanceDebugger() {
   const [size, setSize] = useState<Size | null>(null)
   const [historyOpen, setHistoryOpen] = useState(true)
   const [debugButtonHidden, setDebugButtonHidden] = useState(false)
+  const [startupArmed, setStartupArmed] = useState(isStartupCaptureArmed)
+  const [startupArmFailed, setStartupArmFailed] = useState(false)
+  const [exportFeedback, setExportFeedback] = useState<'success' | 'failure' | null>(null)
+  const [exportingId, setExportingId] = useState<string | null>(null)
+  const exportInProgress = useRef(false)
   const [, setElapsedTick] = useState(0)
   const dragOriginRef = useRef<DragOrigin | null>(null)
   const resizeOriginRef = useRef<ResizeOrigin | null>(null)
+
+  const toggleStartupCapture = () => {
+    const next = !startupArmed
+    const saved = setStartupCaptureArmed(next)
+    if (saved) setStartupArmed(next)
+    setStartupArmFailed(!saved)
+  }
+
+  const disableDebugger = () => {
+    finishStartupCapture('cancelled')
+    setCrudDebuggerEnabled(false)
+  }
+
+  const clearHistory = () => {
+    finishStartupCapture('cancelled')
+    clearCrudTrace()
+  }
+
+  const exportTrace = async (item: CrudTraceSnapshot) => {
+    if (exportInProgress.current) return
+    exportInProgress.current = true
+    setExportingId(item.id)
+    setExportFeedback(null)
+    try {
+      await downloadCrudTrace(item)
+      setExportFeedback('success')
+    } catch {
+      setExportFeedback('failure')
+    } finally {
+      exportInProgress.current = false
+      setExportingId(null)
+    }
+  }
+
+  const renderDownloadButton = (item: CrudTraceSnapshot) => {
+    const label = t('crudDebugger.downloadOperationJson', {
+      action: t(`crudDebugger.actions.${item.action}`),
+      entity: t(`crudDebugger.entities.${item.entityKey}`)
+    })
+    const Icon = exportingId === item.id ? LoaderCircle : Download
+    return (
+      <button
+        type="button"
+        onClick={() => void exportTrace(item)}
+        disabled={exportingId !== null}
+        className="grid size-8 shrink-0 place-items-center rounded-md text-sky-300 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:text-slate-500"
+        aria-label={label}
+        title={label}
+      >
+        <Icon className={`size-4 ${exportingId === item.id ? 'animate-spin' : ''}`} aria-hidden="true" />
+      </button>
+    )
+  }
 
   useEffect(() => {
     if (!traceId || !isTracePending) return
@@ -255,6 +331,7 @@ export default function CrudPerformanceDebugger() {
       : slowest
   ), undefined)
   const currentDuration = trace ? getCrudTraceElapsedMs() : 0
+  const startupReady = trace?.action === 'load' ? getStartupReadyStage(trace) : undefined
   const style = {
     ...(position
       ? { left: `${position.left}px`, top: `${position.top}px`, right: 'auto', bottom: 'auto' }
@@ -271,7 +348,7 @@ export default function CrudPerformanceDebugger() {
           <ContextMenuTrigger asChild>
             <button
               type="button"
-              onClick={() => setCrudDebuggerEnabled(false)}
+              onClick={disableDebugger}
               className="fixed bottom-3 right-3 z-[10000] inline-flex items-center gap-2 rounded-full border border-sky-500/70 bg-slate-950/95 px-3 py-2 font-mono text-xs text-slate-100 shadow-xl hover:border-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               aria-label={t('crudDebugger.disable')}
               title={t('crudDebugger.disable')}
@@ -307,12 +384,26 @@ export default function CrudPerformanceDebugger() {
             <div className="truncate text-xs font-semibold tracking-wide">{t('crudDebugger.title')}</div>
             <div className="text-[9px] uppercase tracking-widest text-slate-500">{t('crudDebugger.devOnly')}</div>
           </div>
-          <button type="button" onClick={clearCrudTrace} disabled={!trace && history.length === 0} className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-40" aria-label={t('crudDebugger.clear')} title={t('crudDebugger.clear')}>
+          <button type="button" onClick={clearHistory} disabled={!trace && history.length === 0} className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-40" aria-label={t('crudDebugger.clear')} title={t('crudDebugger.clear')}>
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
-          <button type="button" onClick={() => setCrudDebuggerEnabled(false)} className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white" aria-label={t('crudDebugger.disable')} title={t('crudDebugger.disable')}>
+          <button type="button" onClick={disableDebugger} className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white" aria-label={t('crudDebugger.disable')} title={t('crudDebugger.disable')}>
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
+        </div>
+
+        <div className="border-b border-slate-800 px-3 py-2">
+          <button
+            type="button"
+            onClick={toggleStartupCapture}
+            aria-pressed={startupArmed}
+            className="inline-flex items-center gap-2 rounded-md border border-slate-700 px-2 py-1.5 text-xs text-sky-200 hover:border-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+          >
+            <RotateCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {t('crudDebugger.startup.recordNext')}
+          </button>
+          {startupArmed && <p className="mt-1 text-[10px] text-sky-200" role="status">{t('crudDebugger.startup.armed')}</p>}
+          {startupArmFailed && <p className="mt-1 text-[10px] text-rose-300" role="alert">{t('crudDebugger.startup.storageError')}</p>}
         </div>
 
         <div className="border-b border-slate-800">
@@ -331,18 +422,19 @@ export default function CrudPerformanceDebugger() {
               {history.length ? (
                 <ol className="space-y-1">
                   {history.map((item) => (
-                    <li key={item.id}>
+                    <li key={item.id} className="flex items-center gap-1">
                       <button
                         type="button"
                         onClick={() => selectCrudTrace(item.id)}
                         aria-current={trace?.id === item.id ? 'true' : undefined}
-                        className={`flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-left ${trace?.id === item.id ? 'border-sky-500/50 bg-sky-500/10' : 'border-transparent bg-slate-900/50 hover:border-slate-700'}`}
+                        className={`flex min-w-0 flex-1 items-center gap-2 rounded-md border px-2 py-1.5 text-left ${trace?.id === item.id ? 'border-sky-500/50 bg-sky-500/10' : 'border-transparent bg-slate-900/50 hover:border-slate-700'}`}
                       >
                         <span className={`shrink-0 ${statusTone(item.status)}`}>{statusIcon(item.status)}</span>
                         <span className="min-w-0 flex-1 truncate text-[10px] text-slate-200">{t(`crudDebugger.actions.${item.action}`)} {t(`crudDebugger.entities.${item.entityKey}`)}</span>
-                        <span className="shrink-0 font-mono text-[9px] text-slate-400">{durationLabel(item.durationMs)}</span>
+                        <span className="shrink-0 font-mono text-[9px] text-slate-400">{durationLabel(item.action === 'load' ? getStartupReadyStage(item)?.durationMs : item.durationMs)}</span>
                         <time className="shrink-0 font-mono text-[9px] text-slate-500">{new Date(item.endedAt ?? item.startedAt).toLocaleTimeString()}</time>
                       </button>
+                      {renderDownloadButton(item)}
                     </li>
                   ))}
                 </ol>
@@ -350,6 +442,14 @@ export default function CrudPerformanceDebugger() {
                 <p className="rounded border border-dashed border-slate-800 px-2 py-2 text-center text-[9px] text-slate-500">{t('crudDebugger.noHistory')}</p>
               )}
             </div>
+          )}
+          {exportFeedback && (
+            <p
+              role={exportFeedback === 'failure' ? 'alert' : 'status'}
+              className={`px-3 pb-2 text-[10px] ${exportFeedback === 'failure' ? 'text-rose-300' : 'text-sky-200'}`}
+            >
+              {t(exportFeedback === 'failure' ? 'crudDebugger.downloadOperationFailed' : 'crudDebugger.downloadOperationStarted')}
+            </p>
           )}
         </div>
 
@@ -373,6 +473,7 @@ export default function CrudPerformanceDebugger() {
                 <span className={`rounded border px-1.5 py-0.5 text-[9px] uppercase ${statusTone(trace.status)} border-current/30`}>
                   {t(`crudDebugger.statuses.${trace.status}`)}
                 </span>
+                {renderDownloadButton(trace)}
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2">
                 <div className="rounded bg-slate-950/80 p-2">
@@ -380,9 +481,15 @@ export default function CrudPerformanceDebugger() {
                   <div className="mt-1 text-xs text-slate-200">{t(`crudDebugger.modes.${trace.workspaceMode}`)}</div>
                 </div>
                 <div className="rounded bg-slate-950/80 p-2">
-                  <div className="text-[9px] uppercase tracking-wide text-slate-500">{t('crudDebugger.totalElapsed')}</div>
+                  <div className="text-[9px] uppercase tracking-wide text-slate-500">{t(trace.action === 'load' ? 'crudDebugger.startup.captureElapsed' : 'crudDebugger.totalElapsed')}</div>
                   <div className="mt-1 flex items-center gap-1.5 text-xs text-slate-200"><Clock3 className="h-3 w-3 text-sky-300" aria-hidden="true" />{durationLabel(currentDuration)}</div>
                 </div>
+                {startupReady && (
+                  <div className="col-span-2 rounded bg-slate-950/80 p-2">
+                    <div className="text-[9px] uppercase tracking-wide text-slate-500">{t(startupReady.workspace ? 'crudDebugger.startup.timeToWorkspace' : 'crudDebugger.startup.timeToSession')}</div>
+                    <div className="mt-1 text-xs text-slate-200">{durationLabel(startupReady.durationMs)}</div>
+                  </div>
+                )}
               </div>
               <div className="mt-2 text-[10px] text-slate-500">{t('crudDebugger.started')}: <time>{new Date(trace.startedAt).toLocaleTimeString()}</time></div>
               {trace.error && <p className="mt-2 break-words rounded bg-rose-950/50 p-2 text-[10px] text-rose-200">{trace.error}</p>}
@@ -392,6 +499,9 @@ export default function CrudPerformanceDebugger() {
               <h3 className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">{t('crudDebugger.timeline')}</h3>
               <span className="text-[9px] text-slate-500">{t('crudDebugger.correlationId')}: {trace.id.slice(-8)}</span>
             </div>
+            {trace.action === 'load' && (
+              <p className="mt-1 px-0.5 text-[9px] leading-relaxed text-slate-500">{t('crudDebugger.startup.timelineNote')}</p>
+            )}
             {trace.stages.length ? (
               <ol className="mt-2 space-y-1.5">
                 {trace.stages.map((stage) => (
@@ -401,7 +511,9 @@ export default function CrudPerformanceDebugger() {
             ) : (
               <p className="mt-2 rounded border border-dashed border-slate-700 px-3 py-4 text-center text-[10px] text-slate-500">{t('crudDebugger.noStages')}</p>
             )}
-            <p className="mt-3 border-t border-slate-800 pt-2 text-[9px] leading-relaxed text-slate-500">{t('crudDebugger.paintNote')}</p>
+            {trace.action !== 'load' && (
+              <p className="mt-3 border-t border-slate-800 pt-2 text-[9px] leading-relaxed text-slate-500">{t('crudDebugger.paintNote')}</p>
+            )}
           </div>
         )}
         {resizeCorners.map((corner) => {

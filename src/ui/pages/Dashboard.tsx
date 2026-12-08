@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { beginStartupStage } from '@/dev/crud-debugger/startup'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'wouter'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
@@ -258,6 +259,9 @@ function DashboardCashCard({
 }
 
 export function Dashboard() {
+    useLayoutEffect(() => {
+        if (import.meta.env.DEV) beginStartupStage('dashboardCommit', 'response', { once: 'dashboard' })?.()
+    }, [])
     const { user } = useAuth()
     const { features, hasFeature } = useWorkspace()
     const { hasPermission } = useWorkspacePermissions()

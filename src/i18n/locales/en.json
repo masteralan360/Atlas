@@ -26,6 +26,37 @@
     "slowest": "Slowest",
     "noStages": "No measured stages yet",
     "paintNote": "Trace starts at instrumented shared data boundaries. UI event handling, visual paint, and server-side database time are not inferred.",
+    "downloadOperationJson": "Download JSON for {{action}} {{entity}}",
+    "downloadOperationStarted": "JSON download started.",
+    "downloadOperationFailed": "The operation could not be downloaded. Try again.",
+    "startup": {
+      "recordNext": "Record next startup",
+      "armed": "Reload Atlas in this tab to begin recording.",
+      "storageError": "This tab could not save the startup recording setting.",
+      "fromNavigation": "Started after navigation",
+      "captureElapsed": "Capture elapsed",
+      "timeToWorkspace": "Time to workspace access",
+      "timeToSession": "Time to session resolution",
+      "timelineNote": "Stages can overlap. Pending stages in a finished capture were still running when recording stopped. The first dashboard commit can occur before its data arrives.",
+      "stages": {
+        "entry": "Navigation to JavaScript entry",
+        "language": "Language initialization",
+        "appImports": "Atlas app imports",
+        "deviceServices": "Device service initialization",
+        "rootCommit": "First React root commit",
+        "authReady": "Session resolution",
+        "workspaceReady": "Workspace access resolution",
+        "dashboardCommit": "First dashboard commit",
+        "supabaseRequest": "Supabase request",
+        "hydrationQueue": "Wait for a table hydration slot",
+        "tableHydration": "Remote table hydration and cache reconciliation",
+        "sync": "Background workspace sync",
+        "modulePreload": "Background module preload",
+        "sqliteHydration": "SQLite to IndexedDB hydration",
+        "indexedDbRead": "First IndexedDB read for table",
+        "indexedDbWrite": "First IndexedDB write for table"
+      }
+    },
     "resize": {
       "topLeft": "Resize from top left",
       "topRight": "Resize from top right",
@@ -33,12 +64,14 @@
       "bottomRight": "Resize from bottom right"
     },
     "actions": {
+      "load": "Load",
       "create": "Create",
       "read": "Read",
       "update": "Update",
       "delete": "Delete"
     },
     "entities": {
+      "atlasStartup": "Atlas startup",
       "product": "Product",
       "category": "Category",
       "unit": "Unit",

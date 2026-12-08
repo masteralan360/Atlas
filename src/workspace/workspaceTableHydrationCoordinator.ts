@@ -1,6 +1,7 @@
 import {
   readWorkspaceTableHydrationFetch,
 } from './workspaceDataFreshness'
+import { beginStartupStage } from '@/dev/crud-debugger/startup'
 
 export type WorkspaceTableHydrationPriority = 'foreground' | 'background'
 
@@ -35,6 +36,7 @@ type HydrationJob = {
   promise: Promise<boolean>
   resolve: (value: boolean) => void
   run: (signal: AbortSignal, operationId: string) => Promise<boolean>
+  endQueueWait?: ReturnType<typeof beginStartupStage>
 }
 
 const MAX_CONCURRENT_REMOTE_TABLE_READS = 3
@@ -130,6 +132,7 @@ function flushQueue() {
 
     job.state = 'running'
     runningCount += 1
+    job.endQueueWait?.()
     void job.run(job.controller.signal, job.key)
       .catch((error) => {
         if (!job.controller.signal.aborted) {
@@ -164,6 +167,7 @@ function createLease(job: HydrationJob): WorkspaceTableHydrationLease {
       if (job.consumers > 0 || job.state === 'settled') return
 
       if (job.state === 'queued') {
+        job.endQueueWait?.('cancelled')
         dequeue(job)
         job.state = 'settled'
         if (jobs.get(job.key) === job) jobs.delete(job.key)
@@ -210,6 +214,9 @@ export function acquireWorkspaceTableHydration(
     promise,
     resolve,
     run,
+    endQueueWait: import.meta.env.DEV
+      ? beginStartupStage('hydrationQueue', 'data', { details: request.tableName })
+      : undefined,
   }
   jobs.set(key, job)
   if (request.priority === 'foreground') {

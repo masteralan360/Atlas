@@ -26,6 +26,37 @@
     "slowest": "الأبطأ",
     "noStages": "لا توجد مراحل مقاسة بعد",
     "paintNote": "يبدأ التتبع عند حدود البيانات المشتركة التي جرى تجهيزها. لا يتم تخمين معالجة أحداث الواجهة أو الرسم المرئي أو وقت قاعدة البيانات على الخادم.",
+    "downloadOperationJson": "تنزيل JSON لعملية {{action}} {{entity}}",
+    "downloadOperationStarted": "بدأ تنزيل JSON.",
+    "downloadOperationFailed": "تعذّر تنزيل العملية. حاول مرة أخرى.",
+    "startup": {
+      "recordNext": "تسجيل بدء التشغيل التالي",
+      "armed": "أعِد تحميل Atlas في علامة التبويب هذه لبدء التسجيل.",
+      "storageError": "تعذّر حفظ إعداد تسجيل بدء التشغيل في علامة التبويب هذه.",
+      "fromNavigation": "البدء بعد التنقّل",
+      "captureElapsed": "مدة التسجيل",
+      "timeToWorkspace": "الوقت حتى تحديد الوصول إلى مساحة العمل",
+      "timeToSession": "الوقت حتى تحديد حالة الجلسة",
+      "timelineNote": "قد تتداخل المراحل زمنياً. المراحل المعلّقة في تسجيل مكتمل كانت جارية عند توقف التسجيل. قد تظهر لوحة التحكم قبل وصول بياناتها.",
+      "stages": {
+        "entry": "من التنقّل إلى بدء تشغيل JavaScript",
+        "language": "تهيئة اللغة",
+        "appImports": "تحميل وحدات تطبيق Atlas",
+        "deviceServices": "تهيئة خدمات الجهاز",
+        "rootCommit": "أول تحديث لجذر React",
+        "authReady": "تحديد حالة الجلسة",
+        "workspaceReady": "تحديد الوصول إلى مساحة العمل",
+        "dashboardCommit": "أول تحديث للوحة التحكم",
+        "supabaseRequest": "طلب Supabase",
+        "hydrationQueue": "انتظار دور تحميل بيانات الجدول",
+        "tableHydration": "تحميل بيانات الجدول من الخادم وتسويتها مع ذاكرة التخزين المؤقت",
+        "sync": "مزامنة مساحة العمل في الخلفية",
+        "modulePreload": "التحميل المسبق للوحدات في الخلفية",
+        "sqliteHydration": "تحميل البيانات من SQLite إلى IndexedDB",
+        "indexedDbRead": "أول قراءة للجدول من IndexedDB",
+        "indexedDbWrite": "أول كتابة للجدول في IndexedDB"
+      }
+    },
     "resize": {
       "topLeft": "تغيير الحجم من الزاوية العلوية اليسرى",
       "topRight": "تغيير الحجم من الزاوية العلوية اليمنى",
@@ -33,12 +64,14 @@
       "bottomRight": "تغيير الحجم من الزاوية السفلية اليمنى"
     },
     "actions": {
+      "load": "تحميل",
       "create": "إنشاء",
       "read": "قراءة",
       "update": "تحديث",
       "delete": "حذف"
     },
     "entities": {
+      "atlasStartup": "بدء تشغيل Atlas",
       "product": "المنتج",
       "category": "الفئة",
       "unit": "الوحدة",

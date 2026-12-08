@@ -56,9 +56,7 @@ import { checkForTauriUpdate } from "@/lib/tauriUpdater";
 import { QueryScopeBoundary } from "@/query/QueryScopeBoundary";
 import { GlobalStockReservationConflict } from '@/ui/components/inventory/StockReservationInfo';
 
-const CrudPerformanceDebugger = import.meta.env.DEV
-  ? lazy(() => import("@/dev/crud-debugger/CrudPerformanceDebugger"))
-  : null;
+import { StartupWorkspaceProbe } from "@/dev/crud-debugger/StartupWorkspaceProbe";
 
 // @ts-ignore
 const isTauri = !!window.__TAURI_INTERNALS__;
@@ -1466,6 +1464,7 @@ function App() {
     <AuthProvider>
       <DeviceTokenBootstrap />
       <WorkspaceProvider>
+        {import.meta.env.DEV && <StartupWorkspaceProbe />}
         <QueryScopeBoundary />
         <ClinicalRegistryLocaleSync />
         <WorkspacePermissionsProvider>
@@ -2707,11 +2706,6 @@ function App() {
               )}
               <Toaster />
               <GlobalStockReservationConflict />
-              {CrudPerformanceDebugger && (
-                <Suspense fallback={null}>
-                  <CrudPerformanceDebugger />
-                </Suspense>
-              )}
               {isTauri && currentPatch && (
                 <PatchNoteModal
                   isOpen={showModal}

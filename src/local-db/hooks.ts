@@ -113,6 +113,7 @@ import { isRetriableWebRequestError, normalizeSupabaseActionError, runSupabaseAc
 import { getSupabaseClientForTable, getSupabaseRemoteTableName, getWorkspaceScopedPartnerReadRpc } from '@/lib/supabaseSchema'
 import { getWorkspaceDataMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { isCrudDebuggerEnabled, runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
+import { beginStartupStage } from '@/dev/crud-debugger/startup'
 import { persistLoanAggregateRpcResult } from './loanTransactions'
 import {
     cancelWorkspaceDataHydration,
@@ -2617,6 +2618,9 @@ export function acquireTableHydrationFromSupabase<T extends { id: string, syncSt
             }
 
             startWorkspaceDataHydration(workspaceId, 'supabase', tableName, operationId)
+            const endHydration = import.meta.env.DEV
+                ? beginStartupStage('tableHydration', 'data', { details: tableName })
+                : undefined
             try {
                 const completed = await fetchTableFromSupabaseInternal<T>(
                     tableName,
@@ -2626,6 +2630,7 @@ export function acquireTableHydrationFromSupabase<T extends { id: string, syncSt
                     operationId,
                     signal
                 )
+                endHydration?.(completed ? 'success' : 'cancelled')
                 if (completed) {
                     completeWorkspaceDataHydration(workspaceId, 'supabase', tableName, undefined, operationId)
                 } else {
@@ -2633,6 +2638,7 @@ export function acquireTableHydrationFromSupabase<T extends { id: string, syncSt
                 }
                 return completed
             } catch (error) {
+                endHydration?.(signal.aborted ? 'cancelled' : 'failure')
                 if (signal.aborted) {
                     cancelWorkspaceDataHydration(workspaceId, 'supabase', tableName, operationId)
                     return false

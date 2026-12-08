@@ -1,8 +1,9 @@
-import { isTauri } from '@/lib/platform'
+import { downloadTextFile } from '@/lib/downloadTextFile'
 import { buildIntegrityAuditModel } from './auditModel'
 import type { IntegrityAuditResult } from './types'
 
 function safeFilePart(value: string) {
+  // eslint-disable-next-line no-control-regex -- Strip control characters that Windows filenames cannot contain.
   return value.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/\s+/g, '-').slice(0, 80) || 'transaction'
 }
 
@@ -13,19 +14,5 @@ export async function downloadIntegrityAuditModel(result: IntegrityAuditResult):
   const reference = safeFilePart(result.transactionNumber ?? result.transactionId)
   const fileName = `transaction-integrity-audit-${reference}-${timestamp}.json`
 
-  if (isTauri()) {
-    const { BaseDirectory, writeTextFile } = await import('@tauri-apps/plugin-fs')
-    await writeTextFile(fileName, content, { baseDir: BaseDirectory.Download })
-    return
-  }
-
-  const url = URL.createObjectURL(new Blob([content], { type: 'application/json;charset=utf-8' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = fileName
-  link.style.display = 'none'
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  await downloadTextFile(fileName, content, 'application/json;charset=utf-8')
 }

@@ -1,6 +1,6 @@
 import { getWorkspaceDataMode } from '@/workspace/workspaceMode'
 
-export type CrudAction = 'create' | 'read' | 'update' | 'delete'
+export type CrudAction = 'create' | 'read' | 'update' | 'delete' | 'load'
 export type CrudWorkspaceMode = 'cloud' | 'hybrid' | 'local' | 'demo' | 'unknown'
 export type CrudTraceStatus = 'pending' | 'success' | 'failure' | 'cancelled'
 export type CrudStageStatus = 'pending' | 'success' | 'failure' | 'cancelled'
@@ -15,6 +15,7 @@ export interface CrudTraceStage {
   queuedAt?: string
   endedAt?: string
   durationMs?: number
+  offsetMs?: number
   details?: string
   detailsKey?: string
   error?: string
@@ -59,7 +60,10 @@ type CrudTraceInput = {
   entityId?: string | null
   workspaceId?: string | null
   workspaceMode?: CrudWorkspaceMode
+  navigationStart?: boolean
 }
+
+type SettledStatus = Exclude<CrudTraceStatus, 'pending'>
 
 const isDevelopment = import.meta.env.DEV
 const historyStorageKey = 'atlas:dev:crud-trace-history:v1'
@@ -77,7 +81,7 @@ function isTraceSnapshot(value: unknown): value is CrudTraceSnapshot {
   if (!value || typeof value !== 'object') return false
   const trace = value as Partial<CrudTraceSnapshot>
   return typeof trace.id === 'string'
-    && (trace.action === 'create' || trace.action === 'read' || trace.action === 'update' || trace.action === 'delete')
+    && (trace.action === 'create' || trace.action === 'read' || trace.action === 'update' || trace.action === 'delete' || trace.action === 'load')
     && typeof trace.entityKey === 'string'
     && typeof trace.startedAt === 'string'
     && (trace.status === 'success' || trace.status === 'failure' || trace.status === 'cancelled')
@@ -218,16 +222,11 @@ function finishActiveTrace(id: string, update: (trace: CrudTraceSnapshot) => Cru
   publish()
 }
 
-export async function runCrudOperation<T>(
-  input: CrudTraceInput,
-  execute: (trace: CrudTraceHandle | undefined) => Promise<T> | T
-): Promise<T> {
-  if (!isCrudDebuggerEnabled()) {
-    return execute(undefined)
-  }
+export function startCrudTrace(input: CrudTraceInput) {
+  if (!isCrudDebuggerEnabled()) return undefined
 
   const id = createId()
-  const started = monotonicNow()
+  const started = input.navigationStart ? 0 : monotonicNow()
   const initialTrace: CrudTraceSnapshot = {
     id,
     action: input.action,
@@ -235,81 +234,67 @@ export async function runCrudOperation<T>(
     entityId: input.entityId || undefined,
     workspaceMode: input.workspaceMode ?? (input.workspaceId ? getWorkspaceDataMode(input.workspaceId) : 'unknown'),
     status: 'pending',
-    startedAt: new Date().toISOString(),
+    startedAt: new Date(input.navigationStart ? performance.timeOrigin : Date.now()).toISOString(),
     stages: []
   }
   activeTraces.set(id, initialTrace)
   activeStartedMonotonic.set(id, started)
-  currentTrace = initialTrace
+  if (currentTrace?.action !== 'load' || currentTrace.status !== 'pending') currentTrace = initialTrace
   publish()
+
+  const startStage = (labelKey: string, layer: CrudStageLayer, options?: {
+    detailsKey?: string
+    details?: string
+    fromNavigation?: boolean
+  }) => {
+    const stageStart = options?.fromNavigation ? 0 : monotonicNow()
+    const stage: CrudTraceStage = {
+      id: createId(),
+      labelKey,
+      layer,
+      status: 'pending',
+      startedAt: new Date(options?.fromNavigation ? performance.timeOrigin : Date.now()).toISOString(),
+      offsetMs: input.navigationStart ? Math.max(0, stageStart - started) : undefined,
+      detailsKey: options?.detailsKey,
+      details: options?.details
+    }
+    updateActiveTrace(id, (trace) => ({ ...trace, stages: [...trace.stages, stage] }))
+    let ended = false
+    return (status: SettledStatus = 'success', error?: unknown) => {
+      if (ended) return
+      ended = true
+      const durationMs = Math.max(0, monotonicNow() - stageStart)
+      const endedAt = new Date().toISOString()
+      updateActiveTrace(id, (trace) => ({
+        ...trace,
+        stages: trace.stages.map((item) => item.id === stage.id
+          ? { ...item, status, endedAt, durationMs, error: error === undefined ? undefined : safeError(error) }
+          : item)
+      }))
+    }
+  }
 
   const handle: CrudTraceHandle = {
     id,
     async measure<TStage>(labelKey: string, layer: CrudStageLayer, work: () => Promise<TStage> | TStage, detailsKey?: string) {
-      const stageId = createId()
-      const stageStart = monotonicNow()
-      const stage: CrudTraceStage = {
-        id: stageId,
-        labelKey,
-        layer,
-        status: 'pending',
-        startedAt: new Date().toISOString(),
-        detailsKey
-      }
-      updateActiveTrace(id, (trace) => ({ ...trace, status: 'pending', stages: [...trace.stages, stage] }))
+      const end = startStage(labelKey, layer, { detailsKey })
       try {
         const result = await work()
-        const durationMs = Math.max(0, monotonicNow() - stageStart)
-        updateActiveTrace(id, (trace) => ({
-          ...trace,
-          stages: trace.stages.map((item) => item.id === stageId
-            ? { ...item, status: 'success', endedAt: new Date().toISOString(), durationMs }
-            : item)
-        }))
+        end()
         return result
       } catch (error) {
-        const durationMs = Math.max(0, monotonicNow() - stageStart)
-        const status = isCancellation(error) ? 'cancelled' : 'failure'
-        updateActiveTrace(id, (trace) => ({
-          ...trace,
-          stages: trace.stages.map((item) => item.id === stageId
-            ? { ...item, status, endedAt: new Date().toISOString(), durationMs, error: safeError(error) }
-            : item)
-        }))
+        end(isCancellation(error) ? 'cancelled' : 'failure', error)
         throw error
       }
     },
     measureSync<TStage>(labelKey: string, layer: CrudStageLayer, work: () => TStage, detailsKey?: string) {
-      const stageId = createId()
-      const stage: CrudTraceStage = {
-        id: stageId,
-        labelKey,
-        layer,
-        status: 'pending',
-        startedAt: new Date().toISOString(),
-        detailsKey
-      }
-      updateActiveTrace(id, (trace) => ({ ...trace, status: 'pending', stages: [...trace.stages, stage] }))
-      const stageStart = monotonicNow()
+      const end = startStage(labelKey, layer, { detailsKey })
       try {
         const result = work()
-        const durationMs = Math.max(0, monotonicNow() - stageStart)
-        updateActiveTrace(id, (trace) => ({
-          ...trace,
-          stages: trace.stages.map((item) => item.id === stageId
-            ? { ...item, status: 'success', endedAt: new Date().toISOString(), durationMs }
-            : item)
-        }))
+        end()
         return result
       } catch (error) {
-        const durationMs = Math.max(0, monotonicNow() - stageStart)
-        const status = isCancellation(error) ? 'cancelled' : 'failure'
-        updateActiveTrace(id, (trace) => ({
-          ...trace,
-          stages: trace.stages.map((item) => item.id === stageId
-            ? { ...item, status, endedAt: new Date().toISOString(), durationMs, error: safeError(error) }
-            : item)
-        }))
+        end(isCancellation(error) ? 'cancelled' : 'failure', error)
         throw error
       }
     },
@@ -332,34 +317,47 @@ export async function runCrudOperation<T>(
     }
   }
 
-  try {
-    const result = await execute(handle)
+  const finish = (status: SettledStatus, error?: unknown) => {
     const durationMs = Math.max(0, monotonicNow() - started)
-    finishActiveTrace(id, (trace) => ({ ...trace, status: 'success', endedAt: new Date().toISOString(), durationMs }))
-    return result
-  } catch (error) {
-    const durationMs = Math.max(0, monotonicNow() - started)
-    const status = isCancellation(error) ? 'cancelled' : 'failure'
-    const failedAt = new Date().toISOString()
+    const endedAt = new Date().toISOString()
     finishActiveTrace(id, (trace) => {
+      if (error === undefined) return { ...trace, status, endedAt, durationMs }
       const hasFailureStage = trace.stages.some((stage) => stage.status === 'failure' || stage.status === 'cancelled')
       const failureMarker: CrudTraceStage = {
         id: createId(),
         labelKey: 'crudDebugger.stages.unmeasuredOperationWork',
         layer: 'unknown',
         status,
-        endedAt: failedAt,
+        endedAt,
         error: safeError(error)
       }
       return {
         ...trace,
         status,
-        endedAt: failedAt,
+        endedAt,
         durationMs,
         error: safeError(error),
         stages: hasFailureStage ? trace.stages : [...trace.stages, failureMarker]
       }
     })
+  }
+
+  return { handle, startStage, finish, isActive: () => activeTraces.has(id) }
+}
+
+export async function runCrudOperation<T>(
+  input: CrudTraceInput,
+  execute: (trace: CrudTraceHandle | undefined) => Promise<T> | T
+): Promise<T> {
+  const trace = startCrudTrace(input)
+  if (!trace) return execute(undefined)
+
+  try {
+    const result = await execute(trace.handle)
+    trace.finish('success')
+    return result
+  } catch (error) {
+    trace.finish(isCancellation(error) ? 'cancelled' : 'failure', error ?? 'Unknown error')
     throw error
   }
 }

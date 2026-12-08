@@ -1,4 +1,5 @@
 import { RETIRED_ENTITY_TYPES } from './retiredEntities'
+import { beginStartupStage, measureStartupWork } from '@/dev/crud-debugger/startup'
 import Dexie, {
   type DBCore,
   type DBCoreMutateRequest,
@@ -4122,13 +4123,21 @@ export class AtlasDatabase extends Dexie {
       }
     }
 
-    const withDiagnostics = <T>(operation: string, stores: string[], task: () => Promise<T>): Promise<T> => {
+    const withDiagnostics = <T>(operation: string, tableName: string, task: () => Promise<T>): Promise<T> => {
+      const span = import.meta.env.DEV
+        ? beginStartupStage(operation === 'mutate' ? 'indexedDbWrite' : 'indexedDbRead', 'persistence', {
+            details: tableName,
+            once: `indexedDb:${operation === 'mutate' ? 'write' : 'read'}:${tableName}`
+          })
+        : undefined
       try {
-        return task().catch((error) => {
-          throw enrichIndexedDbError(error, buildContext(operation, stores))
+        return measureStartupWork(span, task, (result) => (
+          operation === 'mutate' && (result as DBCoreMutateResponse).numFailures > 0 ? 'failure' : 'success'
+        )).catch((error) => {
+          throw enrichIndexedDbError(error, buildContext(operation, [tableName]))
         })
       } catch (error) {
-        return Dexie.Promise.reject(enrichIndexedDbError(error, buildContext(operation, stores)))
+        return Dexie.Promise.reject(enrichIndexedDbError(error, buildContext(operation, [tableName])))
       }
     }
 
@@ -4150,12 +4159,12 @@ export class AtlasDatabase extends Dexie {
             const downTable = down.table(tableName)
             return {
               ...downTable,
-              mutate: (request) => withDiagnostics('mutate', [tableName], () => downTable.mutate(request)),
-              get: (request) => withDiagnostics('get', [tableName], () => downTable.get(request)),
-              getMany: (request) => withDiagnostics('getMany', [tableName], () => downTable.getMany(request)),
-              query: (request) => withDiagnostics('query', [tableName], () => downTable.query(request)),
-              openCursor: (request) => withDiagnostics('openCursor', [tableName], () => downTable.openCursor(request)),
-              count: (request) => withDiagnostics('count', [tableName], () => downTable.count(request)),
+              mutate: (request) => withDiagnostics('mutate', tableName, () => downTable.mutate(request)),
+              get: (request) => withDiagnostics('get', tableName, () => downTable.get(request)),
+              getMany: (request) => withDiagnostics('getMany', tableName, () => downTable.getMany(request)),
+              query: (request) => withDiagnostics('query', tableName, () => downTable.query(request)),
+              openCursor: (request) => withDiagnostics('openCursor', tableName, () => downTable.openCursor(request)),
+              count: (request) => withDiagnostics('count', tableName, () => downTable.count(request)),
             }
           },
         }

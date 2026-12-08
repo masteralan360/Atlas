@@ -7,6 +7,7 @@ import { isTauri } from '@/lib/platform'
 import { LAST_SYNC_KEY } from '@/sync/constants'
 import { runManagedFullSync } from '@/sync/syncCoordinator'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
+import { beginStartupStage, measureStartupWork } from '@/dev/crud-debugger/startup'
 
 const WARMUP_VERSION = 1
 const MODULE_PRELOAD_BATCH_SIZE = 4
@@ -36,10 +37,13 @@ function scheduleIdleTask(task: () => void) {
 }
 
 async function runInBatches(tasks: Array<() => Promise<unknown>>, batchSize: number) {
+    let succeeded = true
     for (let index = 0; index < tasks.length; index += batchSize) {
         const batch = tasks.slice(index, index + batchSize)
-        await Promise.allSettled(batch.map((task) => task()))
+        const results = await Promise.allSettled(batch.map((task) => task()))
+        if (results.some((result) => result.status === 'rejected')) succeeded = false
     }
+    return succeeded
 }
 
 export function WorkspaceWarmup() {
@@ -149,7 +153,7 @@ export function WorkspaceWarmup() {
         if (hasFeature('members')) tasks.push(() => import('@/ui/pages/Members'))
         if (user?.role === 'admin') tasks.push(() => import('@/ui/pages/CustomTemplates'))
 
-        await runInBatches(tasks, MODULE_PRELOAD_BATCH_SIZE)
+        return runInBatches(tasks, MODULE_PRELOAD_BATCH_SIZE)
     }, [features.allowed_currencies.length, hasCapability, hasFeature, user?.role])
 
     useEffect(() => {
@@ -172,7 +176,8 @@ export function WorkspaceWarmup() {
 
             if (!modulePreloadedWorkspacesRef.current.has(workspaceId)) {
                 modulePreloadedWorkspacesRef.current.add(workspaceId)
-                void preloadWorkspaceModules()
+                const span = import.meta.env.DEV ? beginStartupStage('modulePreload', 'application') : undefined
+                void measureStartupWork(span, preloadWorkspaceModules, (succeeded) => succeeded ? 'success' : 'failure')
             }
 
             if (!isOnline || warmedWorkspacesRef.current.has(workspaceId)) {
