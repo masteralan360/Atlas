@@ -683,6 +683,24 @@ function isDiscountEntity(entityType: string): entityType is 'product_discounts'
   return entityType === 'product_discounts' || entityType === 'category_discounts';
 }
 
+function discountInstant(value: unknown): number | null {
+  const timestamp = value instanceof Date
+    ? value.getTime()
+    : typeof value === 'string'
+      ? Date.parse(value)
+      : Number.NaN;
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+function discountInstantsMatch(remoteValue: unknown, payloadValue: unknown) {
+  if (remoteValue == null || payloadValue == null) {
+    return remoteValue == null && payloadValue == null;
+  }
+  const remoteInstant = discountInstant(remoteValue);
+  const payloadInstant = discountInstant(payloadValue);
+  return remoteInstant !== null && payloadInstant !== null && remoteInstant === payloadInstant;
+}
+
 function discountRemoteValuesMatch(
   remote: Record<string, unknown>,
   payload: Record<string, unknown>,
@@ -690,6 +708,9 @@ function discountRemoteValuesMatch(
   return Object.entries(payload).every(([key, value]) => {
     if (!DISCOUNT_REMOTE_FIELDS.has(key) || value === undefined) return true;
     const remoteValue = remote[key];
+    if (key === 'starts_at' || key === 'ends_at') {
+      return discountInstantsMatch(remoteValue, value);
+    }
     if (key === 'discount_value' || key === 'min_stock_threshold') {
       return value === null
         ? remoteValue === null

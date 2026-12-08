@@ -1999,7 +1999,7 @@
     "summary": {
       "total": "Total discounts",
       "visiblePageDescription": "Status counts cover the items shown on this page.",
-      "pageProductMemberships": "Product links on this page"
+      "pageProductMemberships": "Unique products covered on this page"
     },
     "dialog": {
       "productDescription": "Choose a product, type, threshold, and window for this rule.",

@@ -43,6 +43,7 @@ export interface DiscountPageItem {
 export interface DiscountPage {
   items: DiscountPageItem[]
   totalCount: number
+  coveredProductCount: number
 }
 
 const DISCOUNT_PAGE_TABLES = ['product_discounts', 'category_discounts', 'products', 'categories', 'product_categories', 'inventory'] as const
@@ -220,8 +221,10 @@ async function readLocalDiscountPage(
       }
     }
     const categoryDiscount = discount as CategoryDiscount
-    const relatedProducts = (assignmentsByCategory.get(categoryDiscount.categoryId) ?? [])
-      .map((assignment) => productsById.get(assignment.productId))
+    const relatedProductIds = new Set((assignmentsByCategory.get(categoryDiscount.categoryId) ?? [])
+      .map((assignment) => assignment.productId))
+    const relatedProducts = [...relatedProductIds]
+      .map((productId) => productsById.get(productId))
       .filter((product): product is Product => !!product)
     const threshold = categoryDiscount.minStockThreshold
     return {
@@ -233,7 +236,16 @@ async function readLocalDiscountPage(
     }
   })
 
-  return { items, totalCount }
+  const coveredProductIds = new Set<string>()
+  if (query.kind === 'categories') {
+    for (const assignments of assignmentsByCategory.values()) {
+      for (const assignment of assignments) {
+        if (productsById.has(assignment.productId)) coveredProductIds.add(assignment.productId)
+      }
+    }
+  }
+
+  return { items, totalCount, coveredProductCount: coveredProductIds.size }
 }
 
 async function readAndRecordLocalDiscountPage(
@@ -268,10 +280,13 @@ function asRecord(value: unknown): Record<string, unknown> {
 function normalizePage(rawValue: unknown, query: DiscountPageQuery): DiscountPage {
   const raw = toCamelCase(asRecord(rawValue))
   const totalCount = Number(raw.totalCount)
+  const coveredProductCount = Number(raw.coveredProductCount)
   if (
     !Array.isArray(raw.items)
     || !Number.isSafeInteger(totalCount)
     || totalCount < 0
+    || !Number.isSafeInteger(coveredProductCount)
+    || coveredProductCount < 0
     || raw.items.length > query.pageSize
   ) throw new Error('Invalid discount page response')
   const seenIds = new Set<string>()
@@ -313,7 +328,7 @@ function normalizePage(rawValue: unknown, query: DiscountPageQuery): DiscountPag
       hasEligibleStock: entry.hasEligibleStock,
     }
   })
-  return { items, totalCount }
+  return { items, totalCount, coveredProductCount }
 }
 
 async function cacheRemotePage(query: DiscountPageQuery, page: DiscountPage, fetchedAt: string) {

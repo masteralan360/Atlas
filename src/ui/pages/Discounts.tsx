@@ -936,8 +936,8 @@ export function Discounts() {
         active: categoryRows.filter((row) => row.status === 'active').length,
         scheduled: categoryRows.filter((row) => row.status === 'scheduled').length,
         stockPaused: categoryRows.filter((row) => row.status === 'stock_paused').length,
-        coveredProducts: categoryRows.reduce((total, row) => total + row.categoryProductCount, 0)
-    }), [categoryRows])
+        coveredProducts: categoryPage.data?.coveredProductCount ?? 0
+    }), [categoryPage.data?.coveredProductCount, categoryRows])
 
     const productDiscountTable = useReactTable({
         data: productRows,
