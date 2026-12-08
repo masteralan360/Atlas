@@ -16,14 +16,21 @@ It resolves the site configuration and then applies the requested mode:
 
 Orders persist the selected `storefront_mode`, price book, source domain, and
 idempotent checkout request id alongside the normal marketplace-order data.
+Packaging selection is stored separately as `packaging_type` and an immutable
+`packaging_fee` snapshot; it is not included in the marketplace order total.
+Set the optional Supabase Edge Function secret
+`JUMLA_KHALEEJ_VIP_PACKAGING_FEE_IQD` to change the VIP price. When unset, the
+initial price is 2,500 IQD.
 
 ## Deployment order
 
-1. Apply `20260808080824_add_jumla_khaleej_storefront.sql` to the Atlas
+1. Apply `20260808080824_add_jumla_khaleej_storefront.sql` and
+   `20261208194845_add_marketplace_order_packaging_snapshot.sql` to the Atlas
    Supabase project.
 2. Set a strong `WEBSITE_STOREFRONT_GATEWAY_SECRET` Supabase Edge Function
    secret. Do not put this value in frontend code.
-3. Deploy `get-bound-storefront-catalog` and
+3. Deploy `get-bound-storefront-catalog`,
+   `get-bound-storefront-packaging-options`, and
    `place-bound-storefront-order`.
 4. In the standalone Vercel project, set the matching
    `ATLAS_STOREFRONT_GATEWAY_SECRET`, plus `ATLAS_SUPABASE_URL`,

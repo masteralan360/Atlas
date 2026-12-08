@@ -5,6 +5,7 @@ import { createFreshStorefrontPdfAssetMode } from '@/lib/storefront-runtime'
 type InquirySnapshotRequest = {
   accessToken: string
   orderId: string
+  packagingFee?: number
 }
 
 export type JumlaKhaleejInquirySnapshot = {
@@ -16,6 +17,8 @@ export type JumlaKhaleejInquirySnapshot = {
   items: Array<CartItem & { line_total: number }>
   deliveryFee: number
   deliveryCurrency: string
+  packagingType?: 'normal' | 'vip' | null
+  packagingFee?: number | null
   promoCode?: string | null
   discountAmount?: number
   store: {
@@ -80,6 +83,8 @@ export function isJumlaKhaleejInquirySnapshot(value: unknown): value is JumlaKha
   if (value.mode !== 'retail' && value.mode !== 'wholesale') return false
   if (value.promoCode !== undefined && value.promoCode !== null && typeof value.promoCode !== 'string') return false
   if (value.discountAmount !== undefined && !isFiniteNumber(value.discountAmount)) return false
+  if (value.packagingType !== undefined && value.packagingType !== null && value.packagingType !== 'normal' && value.packagingType !== 'vip') return false
+  if (value.packagingFee !== undefined && value.packagingFee !== null && !isFiniteNumber(value.packagingFee)) return false
   if (!isCustomer(value.customer)) return false
   if (!Array.isArray(value.items) || value.items.length === 0 || !value.items.every(isItem)) return false
   if (!isFiniteNumber(value.deliveryFee) || typeof value.deliveryCurrency !== 'string') return false
@@ -134,6 +139,7 @@ export async function generateJumlaKhaleejInquiryPdf(request: InquirySnapshotReq
     mode: createFreshStorefrontPdfAssetMode(snapshot.mode),
     deliveryFee: snapshot.deliveryFee,
     deliveryCurrency: snapshot.deliveryCurrency,
+    packagingFee: request.packagingFee ?? snapshot.packagingFee ?? 0,
     promoCode: snapshot.promoCode ?? null,
     discountAmount: snapshot.discountAmount ?? 0,
     store: snapshot.store

@@ -24,6 +24,8 @@ type PrintInput = {
   /** Immutable delivery values are supplied when rendering an existing order. */
   deliveryFee?: number
   deliveryCurrency?: string
+  /** Historical packaging fee supplied by the saved inquiry snapshot. */
+  packagingFee?: number
   promoCode?: string | null
   discountAmount?: number
   customerCityLabel?: string
@@ -85,6 +87,7 @@ const ATLAS_STANDARD_LAYOUT = {
     'atlasStandard.financialSummary': [
       'atlasStandard.financialSummary.outstanding',
       'atlasStandard.financialSummary.deliveryFee',
+      'atlasStandard.financialSummary.packagingFee',
       'atlasStandard.financialSummary.discount',
       'atlasStandard.financialSummary.orderTotalWithDeliveryFee',
       'atlasStandard.financialSummary.amountInWords',
@@ -119,6 +122,7 @@ const ATLAS_STANDARD_LAYOUT = {
     'atlasStandard.invoiceDetails.invoiceDate': 'بەرواری پسوڵە',
     'atlasStandard.financialSummary.outstanding': 'کۆی گشتی داواکاری',
     'atlasStandard.financialSummary.deliveryFee': 'کرێی گەیاندن',
+    'atlasStandard.financialSummary.packagingFee': 'کرێی پاکێجینگ',
     'atlasStandard.financialSummary.orderTotalWithDeliveryFee': 'کۆی گشتی داواکاری لەگەڵ کرێی گەیاندن',
     'atlasStandard.invoiceDetails.documentNumber': 'ژمارەی بەڵگە',
     'atlasStandard.financialSummary.amountInWords': 'بڕ بە نووسین',
@@ -152,6 +156,7 @@ const ATLAS_STANDARD_LABELS = {
   invoiceDate: ATLAS_STANDARD_LAYOUT.fieldLabelOverrides['atlasStandard.invoiceDetails.invoiceDate'],
   outstanding: ATLAS_STANDARD_LAYOUT.fieldLabelOverrides['atlasStandard.financialSummary.outstanding'],
   deliveryFee: ATLAS_STANDARD_LAYOUT.fieldLabelOverrides['atlasStandard.financialSummary.deliveryFee'],
+  packagingFee: ATLAS_STANDARD_LAYOUT.fieldLabelOverrides['atlasStandard.financialSummary.packagingFee'],
   orderTotalWithDeliveryFee: ATLAS_STANDARD_LAYOUT.fieldLabelOverrides['atlasStandard.financialSummary.orderTotalWithDeliveryFee'],
   documentNumber: ATLAS_STANDARD_LAYOUT.fieldLabelOverrides['atlasStandard.invoiceDetails.documentNumber'],
   amountInWords: ATLAS_STANDARD_LAYOUT.fieldLabelOverrides['atlasStandard.financialSummary.amountInWords'],
@@ -175,12 +180,17 @@ function storefrontInquiryPdfLabels() {
   return {
     subtotal: t('storefrontInquiryPdf.subtotal'),
     deliveryFee: t('storefrontInquiryPdf.deliveryFee'),
+    packagingFee: t('storefrontInquiryPdf.packagingFee'),
     discount: t('storefrontInquiryPdf.discount'),
     promoCode: t('storefrontInquiryPdf.promoCode'),
     orderTotal: t('storefrontInquiryPdf.orderTotal'),
     orderTotalWithDeliveryFee: t('storefrontInquiryPdf.orderTotalWithDeliveryFee'),
     orderTotalAfterDiscount: t('storefrontInquiryPdf.orderTotalAfterDiscount'),
-    orderTotalWithDeliveryFeeAfterDiscount: t('storefrontInquiryPdf.orderTotalWithDeliveryFeeAfterDiscount')
+    orderTotalWithDeliveryFeeAfterDiscount: t('storefrontInquiryPdf.orderTotalWithDeliveryFeeAfterDiscount'),
+    orderTotalWithPackagingFee: t('storefrontInquiryPdf.orderTotalWithPackagingFee'),
+    orderTotalWithPackagingFeeAfterDiscount: t('storefrontInquiryPdf.orderTotalWithPackagingFeeAfterDiscount'),
+    orderTotalWithDeliveryAndPackagingFees: t('storefrontInquiryPdf.orderTotalWithDeliveryAndPackagingFees'),
+    orderTotalWithDeliveryAndPackagingFeesAfterDiscount: t('storefrontInquiryPdf.orderTotalWithDeliveryAndPackagingFeesAfterDiscount')
   }
 }
 
@@ -372,9 +382,12 @@ function StorefrontAtlasStandardTemplate({ input, createdAt, documentNumber }: {
   const deliveryCity = getJumlaKhaleejDeliveryCity(input.customer.city)
   const deliveryFeeValue = Number.isFinite(input.deliveryFee) ? Number(input.deliveryFee) : deliveryCity?.fee ?? 0
   const deliveryCurrency = (input.deliveryCurrency || 'iqd').toLowerCase()
+  const packagingFee = Number.isFinite(input.packagingFee) ? Math.max(0, Number(input.packagingFee)) : 0
   const summary = calculateStorefrontInquiryPdfSummary({
     subtotal: input.items.reduce((sum, item) => sum + item.price * item.quantity, 0),
     deliveryFee: deliveryFeeValue,
+    packagingFee,
+    packagingCurrency: 'iqd',
     discountAmount: input.discountAmount ?? 0,
     orderCurrency: currency,
     deliveryCurrency
@@ -396,6 +409,9 @@ function StorefrontAtlasStandardTemplate({ input, createdAt, documentNumber }: {
   const label = ATLAS_STANDARD_LABELS
   const namePosition = ATLAS_STANDARD_LAYOUT.componentPositions.atlasStandardWorkspaceName
   const logoPosition = ATLAS_STANDARD_LAYOUT.componentPositions.atlasStandardWorkspaceLogo
+  const packagingFields: PrintField[] = packagingFee > 0
+    ? [{ key: 'atlasStandard.financialSummary.packagingFee', label: summaryLabels.packagingFee, value: atlasMoney(packagingFee, 'iqd'), span: 2 }]
+    : []
   const invoiceDetailFields: PrintField[] = [
     { key: 'atlasStandard.invoiceDetails.partner', label: label.partner, value: input.customer.name, span: 2 },
     { key: 'atlasStandard.invoiceDetails.invoice', label: label.invoice, value: 'داواکاری فرۆشتن', span: 1 },
@@ -412,6 +428,7 @@ function StorefrontAtlasStandardTemplate({ input, createdAt, documentNumber }: {
     { key: 'atlasStandard.financialSummary.paidAmount', label: label.paidAmount, value: atlasMoney(0, currency), span: 4 },
     { key: 'atlasStandard.financialSummary.outstanding', label: summaryLabels.subtotal, value: atlasMoney(subtotal, currency), span: 2 },
     { key: 'atlasStandard.financialSummary.deliveryFee', label: summaryLabels.deliveryFee, value: atlasMoney(deliveryFee, deliveryCurrency), span: 2 },
+    ...packagingFields,
     { key: 'atlasStandard.financialSummary.orderTotalWithDeliveryFee', label: orderTotalLabel, value: atlasMoney(finalTotal, currency), span: 4 },
     { key: 'atlasStandard.financialSummary.currentBalance', label: 'باڵانسی ئێستای هاوبەش', value: '-', span: 4 },
     { key: 'atlasStandard.financialSummary.paymentMethod', label: label.paymentMethod, value: '-', span: 2 },
@@ -427,7 +444,8 @@ function StorefrontAtlasStandardTemplate({ input, createdAt, documentNumber }: {
       value: `−${atlasMoney(discountAmount, currency)}`,
       span: 2
     }
-    financialFields.splice(3, 0, discountField)
+    const totalFieldIndex = financialFields.findIndex((field) => field.key === 'atlasStandard.financialSummary.orderTotalWithDeliveryFee')
+    financialFields.splice(totalFieldIndex < 0 ? financialFields.length : totalFieldIndex, 0, discountField)
   }
 
   return (

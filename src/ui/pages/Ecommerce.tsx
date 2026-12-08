@@ -75,7 +75,8 @@ import {
 } from '@/ui/components/ecommerce/MarketplaceOrderAdvancementDialog'
 import {
     EcommerceStatusBadge,
-    MarketplaceDeliveryFeeBadge
+    MarketplaceDeliveryFeeBadge,
+    MarketplacePackagingBadge
 } from '@/ui/components/ecommerce/MarketplaceOrderPresentation'
 import { getMarketplaceDisplayItems } from '@/ui/components/ecommerce/MarketplaceOrderDisplayItems'
 import {
@@ -618,7 +619,12 @@ function EcommerceListView({
                                             <div className="truncate text-xs text-muted-foreground">
                                                 {getEcommerceOrderSummary(order.items)}
                                             </div>
-                                            {order.delivery_fee !== null ? <div className="mt-1"><MarketplaceDeliveryFeeBadge fee={order.delivery_fee} /></div> : null}
+                                            {order.delivery_fee !== null || order.packaging_type === 'vip' ? (
+                                                <div className="mt-1 flex flex-wrap gap-1">
+                                                    <MarketplaceDeliveryFeeBadge fee={order.delivery_fee} />
+                                                    {order.packaging_type === 'vip' ? <MarketplacePackagingBadge fee={order.packaging_fee} /> : null}
+                                                </div>
+                                            ) : null}
                                         </div>
                                     </div>
                                 </TableCell>
@@ -667,6 +673,7 @@ function EcommerceListView({
                                     <div className="flex flex-wrap items-center gap-2">
                                         <span className="text-sm font-bold text-primary">{order.order_number}</span>
                                         <MarketplaceDeliveryFeeBadge fee={order.delivery_fee} />
+                                        {order.packaging_type === 'vip' ? <MarketplacePackagingBadge fee={order.packaging_fee} /> : null}
                                     </div>
                                     <div className="text-base font-bold text-foreground">{order.customer_name}</div>
                                     <div className="text-xs text-muted-foreground truncate max-w-[200px]">

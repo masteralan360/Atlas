@@ -36,6 +36,7 @@ import {
     createJumlaKhaleejDeliveryMetadata,
     getJumlaKhaleejDeliveryCity,
 } from '../_shared/jumlaKhaleejDelivery.ts'
+import { getJumlaKhaleejVipPackagingFeeIqd } from '../_shared/jumlaKhaleejPackaging.ts'
 
 type PlaceStorefrontOrderRequest = {
     mode?: string
@@ -54,6 +55,8 @@ type PlaceStorefrontOrderRequest = {
     checkout_request_id?: string
     lang?: string
     promo_code?: string | null
+    packaging_type?: string
+    packaging_fee?: number
 }
 
 function countDigits(value: string) {
@@ -132,6 +135,10 @@ Deno.serve(async (req) => {
         }
 
         const language = normalizeMarketplaceLanguage(body.lang)
+        const packagingType = body.packaging_type === undefined ? 'normal' : body.packaging_type
+        if (packagingType !== 'normal' && packagingType !== 'vip') {
+            return errorResponse('A valid packaging type is required')
+        }
         const customerName = sanitizeMarketplaceText(body.customer?.name, 120)
         const customerPhone = sanitizeMarketplaceText(body.customer?.phone, 40)
         const customerEmail = sanitizeNullableMarketplaceText(body.customer?.email, 120)
@@ -164,7 +171,7 @@ Deno.serve(async (req) => {
 
         const { data: existingOrder, error: existingOrderError } = await adminClient
             .from('marketplace_orders')
-            .select('id, order_number, tracking_code')
+            .select('id, order_number, tracking_code, packaging_type, packaging_fee')
             .eq('workspace_id', context.workspace.id)
             .eq('checkout_request_id', checkoutRequestId)
             .maybeSingle()
@@ -175,7 +182,25 @@ Deno.serve(async (req) => {
                 id: (existingOrder as { id: string }).id,
                 order_number: (existingOrder as { order_number: string }).order_number,
                 tracking_code: (existingOrder as { tracking_code: string }).tracking_code,
+                packaging_type: (existingOrder as { packaging_type?: string }).packaging_type ?? 'normal',
+                packaging_fee: Number((existingOrder as { packaging_fee?: number | string | null }).packaging_fee ?? 0),
                 message: getLocalizedMarketplaceOrderMessage(language)
+            })
+        }
+
+        const packagingFee = packagingType === 'vip' ? getJumlaKhaleejVipPackagingFeeIqd() : 0
+        if (body.packaging_fee !== undefined && body.packaging_fee !== packagingFee) {
+            return errorResponse('The VIP packaging fee changed. Please select packaging again.', 409, {
+                code: 'VIP_PACKAGING_FEE_CHANGED',
+                packaging_fee_changed: true,
+                vip_packaging_fee: getJumlaKhaleejVipPackagingFeeIqd()
+            })
+        }
+        if (packagingType === 'vip' && body.packaging_fee === undefined) {
+            return errorResponse('The packaging fee must be confirmed before submitting a VIP packaging order', 409, {
+                code: 'VIP_PACKAGING_FEE_CHANGED',
+                packaging_fee_changed: true,
+                vip_packaging_fee: packagingFee
             })
         }
 
@@ -415,9 +440,11 @@ Deno.serve(async (req) => {
                 storefront_mode: mode,
                 price_book_id: mode === 'wholesale' ? context.config.wholesale_price_book_id : null,
                 source_domain: context.config.primary_domain,
-                checkout_request_id: checkoutRequestId
+                checkout_request_id: checkoutRequestId,
+                packaging_type: packagingType,
+                packaging_fee: packagingFee
             })
-            .select('id, order_number, tracking_code')
+            .select('id, order_number, tracking_code, packaging_type, packaging_fee')
             .single()
 
         if (insertError || !insertedOrder) {
@@ -427,7 +454,7 @@ Deno.serve(async (req) => {
             if (insertError?.code === '23505') {
                 const { data: duplicateOrder } = await adminClient
                     .from('marketplace_orders')
-                    .select('id, order_number, tracking_code')
+                    .select('id, order_number, tracking_code, packaging_type, packaging_fee')
                     .eq('workspace_id', context.workspace.id)
                     .eq('checkout_request_id', checkoutRequestId)
                     .maybeSingle()
@@ -436,6 +463,8 @@ Deno.serve(async (req) => {
                         id: (duplicateOrder as { id: string }).id,
                         order_number: (duplicateOrder as { order_number: string }).order_number,
                         tracking_code: (duplicateOrder as { tracking_code: string }).tracking_code,
+                        packaging_type: (duplicateOrder as { packaging_type?: string }).packaging_type ?? 'normal',
+                        packaging_fee: Number((duplicateOrder as { packaging_fee?: number | string | null }).packaging_fee ?? 0),
                         message: getLocalizedMarketplaceOrderMessage(language)
                     })
                 }
@@ -456,6 +485,8 @@ Deno.serve(async (req) => {
             id: insertedOrder.id,
             order_number: insertedOrder.order_number,
             tracking_code: insertedOrder.tracking_code,
+            packaging_type: insertedOrder.packaging_type,
+            packaging_fee: Number(insertedOrder.packaging_fee ?? packagingFee),
             message: getLocalizedMarketplaceOrderMessage(language)
         }, { status: 201 })
     } catch (error) {

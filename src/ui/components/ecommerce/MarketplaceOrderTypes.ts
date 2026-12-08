@@ -22,6 +22,8 @@ export type MarketplaceOrderRecord = {
     inquiry_pdf_document_number: string | null
     inquiry_pdf_uploaded_at: string | null
     website_storefront_key: string | null
+    packaging_type: 'normal' | 'vip'
+    packaging_fee: number
     items: MarketplaceOrderItemRecord[]
     delivery_fee: number | null
     subtotal: number

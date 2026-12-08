@@ -44,7 +44,8 @@ import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { EditMarketplaceOrderItemsDialog, type EditableMarketplaceOrderItem } from '@/ui/components/ecommerce/EditMarketplaceOrderItemsDialog'
 import {
     EcommerceStatusBadge,
-    MarketplaceDeliveryFeeBadge
+    MarketplaceDeliveryFeeBadge,
+    MarketplacePackagingBadge
 } from './MarketplaceOrderPresentation'
 import { getMarketplaceDisplayItems } from './MarketplaceOrderDisplayItems'
 import {
@@ -143,7 +144,8 @@ function MarketplaceInquiryPdfCard({ order }: { order: MarketplaceOrderRecord })
         setIsGenerating(true)
         void generateJumlaKhaleejInquiryPdf({
             accessToken: session.access_token,
-            orderId: order.id
+            orderId: order.id,
+            packagingFee: order.packaging_fee
         }).then((result) => {
             if (!cancelled) setPdfBytes(result.bytes)
         }).catch((error) => {
@@ -154,7 +156,7 @@ function MarketplaceInquiryPdfCard({ order }: { order: MarketplaceOrderRecord })
         })
 
         return () => { cancelled = true }
-    }, [documentNumber, isJumlaKhaleejInquiry, order.id, order.updated_at, session?.access_token])
+    }, [documentNumber, isJumlaKhaleejInquiry, order.id, order.packaging_fee, order.updated_at, session?.access_token])
 
     const handleView = async () => {
         if (!session?.access_token || isOpeningEditor) return
@@ -166,7 +168,8 @@ function MarketplaceInquiryPdfCard({ order }: { order: MarketplaceOrderRecord })
             // bytes, so the editor always receives the newest order/branding.
             const result = await generateJumlaKhaleejInquiryPdf({
                 accessToken: session.access_token,
-                orderId: order.id
+                orderId: order.id,
+                packagingFee: order.packaging_fee
             })
             setPdfBytes(result.bytes)
             setPDFPreviewSource({
@@ -552,8 +555,8 @@ export function EcommerceDetailView({
                         : 'bg-gradient-to-br from-sky-500/10 via-background to-primary/10'
             )}>
                 <CardContent className="p-6">
-                    <div className="flex flex-col gap-6 xl:flex-row xl:items-end xl:justify-between">
-                        <div className="flex items-start gap-4">
+                    <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_28rem]">
+                        <div className="order-1 flex items-start gap-4 xl:col-start-1 xl:row-start-1 xl:order-none">
                             <div className="hidden h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-sky-500/30 bg-sky-500/10 sm:flex">
                                 <ShoppingBag className="h-6 w-6 text-sky-700 dark:text-sky-300" aria-hidden="true" />
                             </div>
@@ -564,6 +567,7 @@ export function EcommerceDetailView({
                                     </span>
                                     <EcommerceStatusBadge status={displayStatus} />
                                     <MarketplaceDeliveryFeeBadge fee={order.delivery_fee} />
+                                    {order.packaging_type === 'vip' ? <MarketplacePackagingBadge fee={order.packaging_fee} /> : null}
                                     {inventoryDisplayStatus && (
                                         <span className={cn(
                                             'inline-flex items-center rounded-full px-3 py-1 text-[10px] font-black uppercase tracking-[0.2em]',
@@ -599,7 +603,7 @@ export function EcommerceDetailView({
                             </div>
                         </div>
 
-                        <div className="rounded-3xl border border-border/50 bg-background/80 p-5 shadow-sm">
+                        <div className="order-2 rounded-3xl border border-border/50 bg-background/80 p-5 shadow-sm xl:col-start-2 xl:row-span-2 xl:row-start-1 xl:self-start xl:order-none">
                             <div className="text-xs font-bold uppercase tracking-[0.18em] text-muted-foreground">{t('common.total', { defaultValue: 'Total' })}</div>
                             <div className="mt-2 text-4xl font-black tracking-tight">{formatCurrency(order.total, order.currency, features.iqd_display_preference)}</div>
                             <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
@@ -641,14 +645,22 @@ export function EcommerceDetailView({
                                     <MarketplaceDeliveryFeeBadge fee={order.delivery_fee} />
                                 </div>
                             ) : null}
+                            {order.packaging_type === 'vip' ? (
+                                <div className="mt-4 flex items-center justify-between gap-3 border-t border-amber-500/25 pt-3">
+                                    <div>
+                                        <div className="text-xs font-bold uppercase tracking-[0.14em] text-amber-800 dark:text-amber-200">{t('ecommerce.vipPackaging', { defaultValue: 'VIP Packaging' })}</div>
+                                        <div className="mt-1 text-xs text-muted-foreground">{t('ecommerce.packagingFeeExcluded', { defaultValue: 'Shown separately; not included in the order total.' })}</div>
+                                    </div>
+                                    <MarketplacePackagingBadge fee={order.packaging_fee} compact />
+                                </div>
+                            ) : null}
                         </div>
-                    </div>
-
-                    <div className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-                        {renderCustomerDetailCard('customer', t('ecommerce.customer', { defaultValue: 'Customer' }), order.customer_name)}
-                        {renderCustomerDetailCard('phone', t('ecommerce.customerPhone', { defaultValue: 'Phone' }), order.customer_phone)}
-                        {renderCustomerDetailCard('city', t('ecommerce.customerCity', { defaultValue: 'City' }), order.customer_city)}
-                        {renderCustomerDetailCard('address', t('ecommerce.customerAddress', { defaultValue: 'Delivery Address' }), order.customer_address)}
+                        <div className="order-3 grid grid-cols-1 gap-3 md:grid-cols-2 xl:col-start-1 xl:row-start-2 xl:order-none">
+                            {renderCustomerDetailCard('customer', t('ecommerce.customer', { defaultValue: 'Customer' }), order.customer_name)}
+                            {renderCustomerDetailCard('phone', t('ecommerce.customerPhone', { defaultValue: 'Phone' }), order.customer_phone)}
+                            {renderCustomerDetailCard('city', t('ecommerce.customerCity', { defaultValue: 'City' }), order.customer_city)}
+                            {renderCustomerDetailCard('address', t('ecommerce.customerAddress', { defaultValue: 'Delivery Address' }), order.customer_address)}
+                        </div>
                     </div>
 
                     <div className="mt-6 space-y-2">

@@ -84,7 +84,7 @@ Deno.serve(async (req) => {
 
         let orderQuery = adminClient
             .from('marketplace_orders')
-            .select('id, order_number, tracking_code, customer_name, customer_phone, customer_email, customer_address, customer_city, customer_notes, items, currency, storefront_mode, promo_code, discount_amount, created_at')
+            .select('id, order_number, tracking_code, customer_name, customer_phone, customer_email, customer_address, customer_city, customer_notes, items, currency, storefront_mode, promo_code, discount_amount, packaging_type, packaging_fee, created_at')
             .eq('workspace_id', context.workspace.id)
             .eq('website_storefront_key', JUMLA_KHALEEJ_SITE_KEY)
             .eq('source_domain', context.config.primary_domain)
@@ -186,6 +186,8 @@ Deno.serve(async (req) => {
                 notes: text(order.customer_notes, 500)
             },
             items: Array.from(groupedItems.values()),
+            packagingType: order.packaging_type === 'vip' ? 'vip' : 'normal',
+            packagingFee: finiteNumber(order.packaging_fee),
             promoCode: text(order.promo_code, 80) || null,
             discountAmount: Math.min(
                 Math.max(0, finiteNumber(order.discount_amount)),

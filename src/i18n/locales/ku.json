@@ -2140,6 +2140,9 @@
     "deliveryFeeBadge": "+{{amount}} گەیاندن",
     "deliveryFeeWaived": "پاداشی گەیاندنی بەخۆڕایی",
     "deliveryFeeExcluded": "بە جیاواز نیشان دەدرێت و لە کۆی داواکاری زیاد ناکرێت.",
+    "vipPackaging": "پاکێجینگی VIP",
+    "vipPackagingBadge": "پاکێجینگی VIP · {{amount}}",
+    "packagingFeeExcluded": "کرێی پاکێجینگ بە جیاواز نیشان دەدرێت و لە کۆی داواکاری زیاد ناکرێت.",
     "timeline": "هێڵی کاتی دۆخ",
     "timelineSubmitted": "نێردراوە",
     "inventoryDeducted": "کۆگا کەمکرایەوە",
@@ -12313,12 +12316,17 @@
   "storefrontInquiryPdf": {
     "subtotal": "کۆی لاوەکی",
     "deliveryFee": "کرێی گەیاندن",
+    "packagingFee": "کرێی پاکێجینگ",
     "discount": "داشکاندن",
     "promoCode": "کۆدی داشکاندن",
     "orderTotal": "کۆی گشتی داواکاری",
     "orderTotalWithDeliveryFee": "کۆی گشتی داواکاری لەگەڵ کرێی گەیاندن",
     "orderTotalAfterDiscount": "کۆی گشتی داواکاری دوای داشکاندن",
-    "orderTotalWithDeliveryFeeAfterDiscount": "کۆی گشتی داواکاری دوای داشکاندن و کرێی گەیاندن"
+    "orderTotalWithDeliveryFeeAfterDiscount": "کۆی گشتی داواکاری دوای داشکاندن و کرێی گەیاندن",
+    "orderTotalWithPackagingFee": "کۆی گشتی داواکاری لەگەڵ کرێی پاکێجینگ",
+    "orderTotalWithPackagingFeeAfterDiscount": "کۆی گشتی داواکاری دوای داشکاندن و کرێی پاکێجینگ",
+    "orderTotalWithDeliveryAndPackagingFees": "کۆی گشتی داواکاری لەگەڵ کرێی گەیاندن و پاکێجینگ",
+    "orderTotalWithDeliveryAndPackagingFeesAfterDiscount": "کۆی گشتی داواکاری دوای داشکاندن و کرێی گەیاندن و پاکێجینگ"
   },
   "stockReservations": {
     "baseUnits": "یەکەی بنەڕەتی کۆگا",

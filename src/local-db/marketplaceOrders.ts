@@ -29,6 +29,8 @@ const MARKETPLACE_ORDER_SELECT = `
     inquiry_pdf_document_number,
     inquiry_pdf_uploaded_at,
     website_storefront_key,
+    packaging_type,
+    packaging_fee,
     items,
     subtotal,
     promo_code,
@@ -51,8 +53,10 @@ const MARKETPLACE_ORDER_SELECT = `
     updated_at
 `
 
-type MarketplaceOrderDatabaseRecord = Omit<MarketplaceOrderRecord, 'delivery_fee' | 'sales_order_return_status' | 'sales_order_returned_at'> & {
+type MarketplaceOrderDatabaseRecord = Omit<MarketplaceOrderRecord, 'delivery_fee' | 'packaging_type' | 'packaging_fee' | 'sales_order_return_status' | 'sales_order_returned_at'> & {
     website_storefront_key: string | null
+    packaging_type?: 'normal' | 'vip' | null
+    packaging_fee?: number | string | null
 }
 
 type MarketplaceSalesOrderReturnRecord = {
@@ -137,6 +141,10 @@ function normalizeMarketplaceOrder(
         subtotal,
         promo_code: typeof order.promo_code === 'string' && order.promo_code.trim() ? order.promo_code : null,
         discount_amount: discountAmount,
+        packaging_type: order.packaging_type === 'vip' ? 'vip' : 'normal',
+        packaging_fee: Number.isSafeInteger(Number(order.packaging_fee)) && Number(order.packaging_fee) >= 0
+            ? Number(order.packaging_fee)
+            : 0,
         items: rawItems.filter(isMarketplaceOrderItem),
         delivery_fee: getJumlaKhaleejMarketplaceDeliveryFee(rawItems, order.website_storefront_key),
         sales_order_return_status: salesOrderReturn?.return_status ?? 'none',

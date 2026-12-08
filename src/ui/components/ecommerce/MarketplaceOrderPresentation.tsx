@@ -1,4 +1,4 @@
-import { Truck } from 'lucide-react'
+import { Package, Truck } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import type { MarketplaceOrderDisplayStatus } from '@/lib/marketplaceOrderPresentation'
@@ -40,6 +40,25 @@ export function MarketplaceDeliveryFeeBadge({ fee }: { fee: number | null }) {
                     amount: formatCurrency(fee, 'iqd', features.iqd_display_preference),
                     defaultValue: '+{{amount}} Delivery'
                 })}
+        </span>
+    )
+}
+
+export function MarketplacePackagingBadge({ fee, compact = false }: { fee: number; compact?: boolean }) {
+    const { t } = useTranslation()
+    const { features } = useWorkspace()
+    const amount = formatCurrency(fee, 'iqd', features.iqd_display_preference)
+    const label = compact
+        ? `${fee > 0 ? '+' : ''}${amount}`
+        : t('ecommerce.vipPackagingBadge', {
+            amount,
+            defaultValue: 'VIP Packaging · {{amount}}'
+        })
+
+    return (
+        <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[10px] font-black tracking-wide text-amber-800 dark:text-amber-200">
+            <Package className="h-3 w-3" aria-hidden="true" />
+            {label}
         </span>
     )
 }

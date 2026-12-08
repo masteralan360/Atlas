@@ -1,5 +1,7 @@
 Local workspace
 
+#Quick Print & Quick Loan Pay in Order Details page
+
 #Assistance
 
 #CRUD Performance debugger for app loading
