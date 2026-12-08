@@ -507,7 +507,13 @@ export function useRentalContracts(workspaceId?: string, recognizedDateStart?: s
     });
   }, [online, workspaceId]);
 
-  return [...(contracts ?? [])].sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  return useMemo(
+    () => toLiveCollection(
+      [...(contracts ?? [])].sort((left, right) => right.createdAt.localeCompare(left.createdAt)),
+      Boolean(workspaceId) && contracts === undefined,
+    ),
+    [contracts, workspaceId],
+  );
 }
 
 export async function createRentalVehicle(workspaceId: string, input: SaveRentalVehicleInput) {

@@ -1,4 +1,5 @@
 import { usePostalScope, usePostalAction } from '@/postal/usePostalAccess'
+import { LoginLandingProbe } from '@/dev/crud-debugger/LoginWorkspaceProbe'
 import { useAuth } from '@/auth'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'wouter'
@@ -1793,6 +1794,10 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   }
   return (
     <div className="w-full min-w-0 space-y-5 p-3 sm:p-6">
+      {import.meta.env.DEV && !accountStatement && !qrBatches && !locationCatalogQuery.isPending
+        && !query.isPending && !query.isFetching && (tab !== 'shipments' || (!summary.isPending && !summary.isFetching)) && (
+        <LoginLandingProbe page="postal" outcome={locationCatalogQuery.isError || query.isError || (tab === 'shipments' && summary.isError) ? 'failure' : 'success'} />
+      )}
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="flex items-center gap-2 text-2xl font-bold">

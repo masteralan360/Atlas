@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { beginStartupStage } from '@/dev/crud-debugger/startup'
+import { LoginLandingProbe } from '@/dev/crud-debugger/LoginWorkspaceProbe'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'wouter'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
@@ -337,6 +338,12 @@ export function Dashboard() {
     )
     const activityTransactions = useActivityTransactions(revenueWorkspaceId)
     const activityTransactionLines = useActivityTransactionLinesForWorkspace(revenueWorkspaceId)
+    const loginDataLoading = import.meta.env.DEV && (
+        [sales, paymentTransactions, loans, exchangeTransactions, rawOrders, orderReturnItems, partners, agents,
+            workspaceUsers, rentalContracts, rentalVehicles, clinicalAppointmentTransactions, realEstateCommissionTransactions,
+            travelBookingPayments, activityTransactions, activityTransactionLines].some((collection) => collection.isLoading)
+        || (Boolean(revenueWorkspaceId) && clinicalAppointments === undefined)
+    )
     const ledgerEntries = useMemo(
         () =>
             getLedgerCashMovementEntries({
@@ -464,6 +471,7 @@ export function Dashboard() {
 
     return (
         <div className="min-w-0 space-y-5 pb-12 md:space-y-6">
+            {import.meta.env.DEV && <LoginLandingProbe page="dashboard" outcome={loginDataLoading ? undefined : 'success'} />}
             <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
                 <div>
                     <p className="text-xs font-bold uppercase tracking-[0.22em] text-primary">{t('dashboard.title')}</p>

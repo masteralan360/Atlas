@@ -1,5 +1,7 @@
 {
   "crudDebugger": {
+    "minimizePanel": "تصغير المصحح مع استمرار التتبع",
+    "showPanel": "إظهار مصحح الأداء",
     "title": "مصحح أداء CRUD",
     "devOnly": "للتطوير فقط · العمليات الأخيرة",
     "debugToggle": "تصحيح",
@@ -29,11 +31,30 @@
     "downloadOperationJson": "تنزيل JSON لعملية {{action}} {{entity}}",
     "downloadOperationStarted": "بدأ تنزيل JSON.",
     "downloadOperationFailed": "تعذّر تنزيل العملية. حاول مرة أخرى.",
+    "stageStartOffset": "وقت بدء المرحلة من بداية التتبع",
+    "login": {
+      "timelineNote": "تنتهي المدة الإجمالية عند عرض البيانات الأولية لصفحة الدخول واكتمال التحقق من الوصول إلى مساحة العمل. قد تستمر العمليات المعلّقة في الخلفية.",
+      "stages": {
+        "credentials": "تسجيل الدخول وتهيئة الحساب",
+        "workspace": "تحديد مساحة العمل والخطة",
+        "permissions": "أذونات مساحة العمل",
+        "workspaceLocation": "موقع مساحة العمل المطلوب",
+        "entry": "انتظار الصفحة الأولى لمساحة العمل",
+        "dashboard": "لوحة التحكم جاهزة",
+        "modules": "قائمة الوحدات جاهزة",
+        "coach": "صفحة بيانات المدرب",
+        "postal": "صفحة الخدمة البريدية",
+        "locked": "مساحة العمل مقفلة",
+        "registration": "يلزم تسجيل مساحة العمل",
+        "configuration": "يلزم إعداد مساحة العمل",
+        "biometricEnrollment": "التحقق من إعداد المصادقة البيومترية",
+        "cashierShiftConfirmation": "تأكيد وردية أمين الصندوق"
+      }
+    },
     "startup": {
       "recordNext": "تسجيل بدء التشغيل التالي",
       "armed": "أعِد تحميل Atlas في علامة التبويب هذه لبدء التسجيل.",
       "storageError": "تعذّر حفظ إعداد تسجيل بدء التشغيل في علامة التبويب هذه.",
-      "fromNavigation": "البدء بعد التنقّل",
       "captureElapsed": "مدة التسجيل",
       "timeToWorkspace": "الوقت حتى تحديد الوصول إلى مساحة العمل",
       "timeToSession": "الوقت حتى تحديد حالة الجلسة",
@@ -64,6 +85,7 @@
       "bottomRight": "تغيير الحجم من الزاوية السفلية اليمنى"
     },
     "actions": {
+      "login": "تسجيل الدخول إلى",
       "load": "تحميل",
       "create": "إنشاء",
       "read": "قراءة",
@@ -71,6 +93,7 @@
       "delete": "حذف"
     },
     "entities": {
+      "workspace": "مساحة العمل",
       "atlasStartup": "بدء تشغيل Atlas",
       "product": "المنتج",
       "category": "الفئة",

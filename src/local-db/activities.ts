@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import Dexie from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
+import { useLiveCollection } from './liveCollection'
 
 import { generateId, toSnakeCase } from '@/lib/utils'
 import { isOnline } from '@/lib/network'
@@ -691,7 +692,7 @@ export function useActivityTransactions(workspaceId: string | undefined, startDa
         }
     }, [workspaceId])
 
-    return transactions ?? []
+    return useLiveCollection(transactions, Boolean(workspaceId) && transactions === undefined)
 }
 
 export function useActivityTransactionLines(transactionId: string | undefined, workspaceId?: string) {
@@ -736,7 +737,7 @@ export function useActivityTransactionLinesForWorkspace(workspaceId: string | un
         }
     }, [workspaceId])
 
-    return lines ?? []
+    return useLiveCollection(lines, Boolean(workspaceId) && lines === undefined)
 }
 
 export function toUISaleFromActivityTransaction(

@@ -27,6 +27,7 @@ import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/ui/components/select'
 import { formatCurrency } from '@/lib/utils'
 import { CoachRecentIntake } from '@/ui/components/commerce/CoachRecentIntake'
+import { LoginLandingProbe } from '@/dev/crud-debugger/LoginWorkspaceProbe'
 
 function formatCycleMonth(monthStart: string) {
   const date = new Date(`${monthStart}T12:00:00`)
@@ -91,6 +92,9 @@ export function CoachData() {
 
   return (
     <div className="w-full space-y-6 pb-8">
+      {import.meta.env.DEV && (!canAccessAsCoach || isLocalMode || !ownQuery.isPending) && (
+        <LoginLandingProbe page="coach" outcome={canAccessAsCoach && ownQuery.isError ? 'failure' : 'success'} />
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="flex flex-wrap items-center gap-2 text-2xl font-bold sm:text-3xl">
           <UsersRound className="h-7 w-7 text-primary" />

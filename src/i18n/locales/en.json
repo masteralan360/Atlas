@@ -1,5 +1,7 @@
 {
   "crudDebugger": {
+    "minimizePanel": "Minimize debugger and keep tracing",
+    "showPanel": "Show performance debugger",
     "title": "CRUD Performance Debugger",
     "devOnly": "Development only · recent operations",
     "debugToggle": "Debug",
@@ -29,11 +31,30 @@
     "downloadOperationJson": "Download JSON for {{action}} {{entity}}",
     "downloadOperationStarted": "JSON download started.",
     "downloadOperationFailed": "The operation could not be downloaded. Try again.",
+    "stageStartOffset": "Start offset",
+    "login": {
+      "timelineNote": "The total ends when the landing page has rendered its initial data and workspace access is ready. Pending work may continue in the background.",
+      "stages": {
+        "credentials": "Sign-in and account preparation",
+        "workspace": "Workspace and plan resolution",
+        "permissions": "Workspace permissions",
+        "workspaceLocation": "Required workspace location",
+        "entry": "Wait for the workspace landing page",
+        "dashboard": "Dashboard ready",
+        "modules": "Module launcher ready",
+        "coach": "Coach data page",
+        "postal": "Postal service page",
+        "locked": "Workspace entry blocked by a lock",
+        "registration": "Workspace registration required",
+        "configuration": "Workspace configuration required",
+        "biometricEnrollment": "Biometric enrollment check",
+        "cashierShiftConfirmation": "Cashier shift confirmation"
+      }
+    },
     "startup": {
       "recordNext": "Record next startup",
       "armed": "Reload Atlas in this tab to begin recording.",
       "storageError": "This tab could not save the startup recording setting.",
-      "fromNavigation": "Started after navigation",
       "captureElapsed": "Capture elapsed",
       "timeToWorkspace": "Time to workspace access",
       "timeToSession": "Time to session resolution",
@@ -64,6 +85,7 @@
       "bottomRight": "Resize from bottom right"
     },
     "actions": {
+      "login": "Log in to",
       "load": "Load",
       "create": "Create",
       "read": "Read",
@@ -71,6 +93,7 @@
       "delete": "Delete"
     },
     "entities": {
+      "workspace": "Workspace",
       "atlasStartup": "Atlas startup",
       "product": "Product",
       "category": "Category",

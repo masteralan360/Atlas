@@ -113,7 +113,7 @@ import { isRetriableWebRequestError, normalizeSupabaseActionError, runSupabaseAc
 import { getSupabaseClientForTable, getSupabaseRemoteTableName, getWorkspaceScopedPartnerReadRpc } from '@/lib/supabaseSchema'
 import { getWorkspaceDataMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { isCrudDebuggerEnabled, runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
-import { beginStartupStage } from '@/dev/crud-debugger/startup'
+import { beginWorkspaceLoadStage } from '@/dev/crud-debugger/workspaceLoadTrace'
 import { persistLoanAggregateRpcResult } from './loanTransactions'
 import {
     cancelWorkspaceDataHydration,
@@ -2619,7 +2619,7 @@ export function acquireTableHydrationFromSupabase<T extends { id: string, syncSt
 
             startWorkspaceDataHydration(workspaceId, 'supabase', tableName, operationId)
             const endHydration = import.meta.env.DEV
-                ? beginStartupStage('tableHydration', 'data', { details: tableName })
+                ? beginWorkspaceLoadStage('tableHydration', 'data', { details: tableName })
                 : undefined
             try {
                 const completed = await fetchTableFromSupabaseInternal<T>(
@@ -4588,7 +4588,7 @@ export function useWorkspaceUsers(workspaceId: string | undefined) {
         fetchFromSupabase()
     }, [isOnline, workspaceId])
 
-    return users ?? []
+    return useLiveCollection(users, Boolean(workspaceId) && users === undefined)
 }
 
 // ===================

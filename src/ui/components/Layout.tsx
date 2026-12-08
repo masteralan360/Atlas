@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { Link, useLocation } from 'wouter'
 import { cn } from '@/lib/utils'
 import { useAuth } from '@/auth/AuthContext'
+import { LoginEntryGate } from '@/dev/crud-debugger/LoginWorkspaceProbe'
 import { isSupabaseConfigured, supabase } from '@/auth/supabase'
 import { db } from '@/local-db/database'
 import {
@@ -3858,7 +3859,13 @@ export function Layout({ children }: LayoutProps) {
                   />
                 </div>
               )}
-              <Suspense fallback={<PageLoading />}>{children}</Suspense>
+              <Suspense fallback={<PageLoading />}>
+                {import.meta.env.DEV ? (
+                  <LoginEntryGate ready={!isModuleLockerLoading && !activeModuleLock && !activeModuleMaintenance}>
+                    {children}
+                  </LoginEntryGate>
+                ) : children}
+              </Suspense>
               <ModuleLockerOverlay
                 containerRef={pageContentRef}
                 isLoading={isModuleLockerLoading}

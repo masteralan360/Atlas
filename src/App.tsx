@@ -57,6 +57,7 @@ import { QueryScopeBoundary } from "@/query/QueryScopeBoundary";
 import { GlobalStockReservationConflict } from '@/ui/components/inventory/StockReservationInfo';
 
 import { StartupWorkspaceProbe } from "@/dev/crud-debugger/StartupWorkspaceProbe";
+import { LoginLandingProbe, LoginWorkspaceProbe } from "@/dev/crud-debugger/LoginWorkspaceProbe";
 
 // @ts-ignore
 const isTauri = !!window.__TAURI_INTERNALS__;
@@ -1468,6 +1469,7 @@ function App() {
         <QueryScopeBoundary />
         <ClinicalRegistryLocaleSync />
         <WorkspacePermissionsProvider>
+          {import.meta.env.DEV && <LoginWorkspaceProbe />}
           <MerchantNotificationPermissionGate />
           <FleetLocationSharingProvider>
             <UiAccessProvider>
@@ -1533,6 +1535,7 @@ function App() {
                       <Route path="/locked-workspace">
                         <ProtectedRoute>
                           <LockedWorkspace />
+                          {import.meta.env.DEV && <LoginLandingProbe page="locked" outcome="cancelled" />}
                         </ProtectedRoute>
                       </Route>
 
@@ -2641,6 +2644,7 @@ function App() {
                       <Route path="/workspace-registration">
                         <ProtectedRoute allowKicked={true}>
                           <WorkspaceRegistration />
+                          {import.meta.env.DEV && <LoginLandingProbe page="registration" outcome="cancelled" />}
                         </ProtectedRoute>
                       </Route>
                       <Route path="/settings">
@@ -2676,6 +2680,7 @@ function App() {
                       <Route path="/workspace-configuration">
                         <ProtectedRoute allowedRoles={["admin"]}>
                           <WorkspaceConfiguration />
+                          {import.meta.env.DEV && <LoginLandingProbe page="configuration" outcome="cancelled" />}
                         </ProtectedRoute>
                       </Route>
 

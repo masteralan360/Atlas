@@ -1,6 +1,6 @@
 import { getWorkspaceDataMode } from '@/workspace/workspaceMode'
 
-export type CrudAction = 'create' | 'read' | 'update' | 'delete' | 'load'
+export type CrudAction = 'create' | 'read' | 'update' | 'delete' | 'load' | 'login'
 export type CrudWorkspaceMode = 'cloud' | 'hybrid' | 'local' | 'demo' | 'unknown'
 export type CrudTraceStatus = 'pending' | 'success' | 'failure' | 'cancelled'
 export type CrudStageStatus = 'pending' | 'success' | 'failure' | 'cancelled'
@@ -81,7 +81,7 @@ function isTraceSnapshot(value: unknown): value is CrudTraceSnapshot {
   if (!value || typeof value !== 'object') return false
   const trace = value as Partial<CrudTraceSnapshot>
   return typeof trace.id === 'string'
-    && (trace.action === 'create' || trace.action === 'read' || trace.action === 'update' || trace.action === 'delete' || trace.action === 'load')
+    && (trace.action === 'create' || trace.action === 'read' || trace.action === 'update' || trace.action === 'delete' || trace.action === 'load' || trace.action === 'login')
     && typeof trace.entityKey === 'string'
     && typeof trace.startedAt === 'string'
     && (trace.status === 'success' || trace.status === 'failure' || trace.status === 'cancelled')
@@ -239,7 +239,9 @@ export function startCrudTrace(input: CrudTraceInput) {
   }
   activeTraces.set(id, initialTrace)
   activeStartedMonotonic.set(id, started)
-  if (currentTrace?.action !== 'load' || currentTrace.status !== 'pending') currentTrace = initialTrace
+  const foregroundTraceIsPending = currentTrace?.status === 'pending'
+    && (currentTrace.action === 'load' || currentTrace.action === 'login')
+  if (input.action === 'login' || !foregroundTraceIsPending) currentTrace = initialTrace
   publish()
 
   const startStage = (labelKey: string, layer: CrudStageLayer, options?: {
@@ -254,7 +256,7 @@ export function startCrudTrace(input: CrudTraceInput) {
       layer,
       status: 'pending',
       startedAt: new Date(options?.fromNavigation ? performance.timeOrigin : Date.now()).toISOString(),
-      offsetMs: input.navigationStart ? Math.max(0, stageStart - started) : undefined,
+      offsetMs: input.navigationStart || input.action === 'login' ? Math.max(0, stageStart - started) : undefined,
       detailsKey: options?.detailsKey,
       details: options?.details
     }

@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import Dexie from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
+import { useLiveCollection } from './liveCollection'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { isOnline } from '@/lib/network'
@@ -1454,7 +1455,7 @@ export function useExchangeTransactions(workspaceId: string | undefined, startDa
         }
     }, [online, workspaceId])
 
-    return transactions ?? []
+    return useLiveCollection(transactions, Boolean(workspaceId) && transactions === undefined)
 }
 
 export function useExchangeTransaction(transactionId: string | undefined) {

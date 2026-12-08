@@ -1,5 +1,6 @@
 import { RETIRED_ENTITY_TYPES } from './retiredEntities'
-import { beginStartupStage, measureStartupWork } from '@/dev/crud-debugger/startup'
+import { measureStartupWork } from '@/dev/crud-debugger/startup'
+import { beginWorkspaceLoadStage } from '@/dev/crud-debugger/workspaceLoadTrace'
 import type Dexie from "dexie";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -1698,7 +1699,7 @@ export async function hydrateLocalModeCacheFromSqlite(
     markLocalWorkspaceFetched(workspaceId);
   };
 
-  const span = import.meta.env.DEV ? beginStartupStage('sqliteHydration', 'persistence') : undefined;
+  const span = import.meta.env.DEV ? beginWorkspaceLoadStage('sqliteHydration', 'persistence') : undefined;
   const task = measureStartupWork(span, hydrate).finally(() => {
     hydrationTasks.delete(workspaceId);
   });

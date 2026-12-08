@@ -2,6 +2,7 @@ import { useState, useEffect, ReactNode } from 'react'
 import { isMobile } from '@/lib/platform'
 import { Fingerprint, AlertCircle } from 'lucide-react'
 import { Button } from './button'
+import { LoginEntryGate } from '@/dev/crud-debugger/LoginWorkspaceProbe'
 
 // @ts-ignore
 const isTauri = !!window.__TAURI_INTERNALS__
@@ -12,6 +13,7 @@ interface BiometricLockProps {
 
 export function BiometricLock({ children }: BiometricLockProps) {
     const [isLocked, setIsLocked] = useState(false)
+    const [lockChecked, setLockChecked] = useState(() => !isTauri || !isMobile())
     const [error, setError] = useState<string | null>(null)
 
     useEffect(() => {
@@ -34,7 +36,9 @@ export function BiometricLock({ children }: BiometricLockProps) {
                 }
             }
         }
-        checkLock()
+        void checkLock().then(() => {
+            if (import.meta.env.DEV) setLockChecked(true)
+        })
     }, [])
 
     const handleAuthenticate = async () => {
@@ -51,6 +55,7 @@ export function BiometricLock({ children }: BiometricLockProps) {
     }
 
     if (!isLocked) {
+        if (import.meta.env.DEV) return <LoginEntryGate ready={lockChecked}>{children}</LoginEntryGate>
         return <>{children}</>
     }
 

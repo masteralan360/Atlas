@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { Activity, Bug, Check, ChevronDown, CircleAlert, Clock3, Download, EyeOff, Grip, LoaderCircle, RotateCw, Trash2, X } from 'lucide-react'
+import { Activity, Bug, Check, ChevronDown, CircleAlert, Clock3, Download, EyeOff, Grip, LoaderCircle, Minus, RotateCw, Trash2, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import {
   ContextMenu,
@@ -23,6 +23,7 @@ import {
 } from './trace'
 import { finishStartupCapture, isStartupCaptureArmed, setStartupCaptureArmed } from './startup'
 import { downloadCrudTrace } from './downloadTrace'
+import { finishLoginTrace } from './login'
 
 type Position = { left: number; top: number }
 type Size = { width: number; height: number }
@@ -84,7 +85,7 @@ function StageRow({ stage, slowest }: { stage: CrudTraceStage; slowest: boolean 
         <div className="border-t border-slate-700/80 px-2.5 py-2 text-[10px] text-slate-300">
           <div className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1">
             {stage.offsetMs !== undefined && <>
-              <span className="text-slate-500">{t('crudDebugger.startup.fromNavigation')}</span>
+              <span className="text-slate-500">{t('crudDebugger.stageStartOffset')}</span>
               <span className="font-mono">+{durationLabel(stage.offsetMs)}</span>
             </>}
             <span className="text-slate-500">{t(stage.startedAt ? 'crudDebugger.started' : stage.queuedAt ? 'crudDebugger.queued' : 'crudDebugger.detected')}</span>
@@ -111,6 +112,7 @@ export default function CrudPerformanceDebugger() {
   const [size, setSize] = useState<Size | null>(null)
   const [historyOpen, setHistoryOpen] = useState(true)
   const [debugButtonHidden, setDebugButtonHidden] = useState(false)
+  const [panelMinimized, setPanelMinimized] = useState(false)
   const [startupArmed, setStartupArmed] = useState(isStartupCaptureArmed)
   const [startupArmFailed, setStartupArmFailed] = useState(false)
   const [exportFeedback, setExportFeedback] = useState<'success' | 'failure' | null>(null)
@@ -129,11 +131,13 @@ export default function CrudPerformanceDebugger() {
 
   const disableDebugger = () => {
     finishStartupCapture('cancelled')
+    finishLoginTrace('cancelled')
     setCrudDebuggerEnabled(false)
   }
 
   const clearHistory = () => {
     finishStartupCapture('cancelled')
+    finishLoginTrace('cancelled')
     clearCrudTrace()
   }
 
@@ -174,10 +178,10 @@ export default function CrudPerformanceDebugger() {
   }
 
   useEffect(() => {
-    if (!traceId || !isTracePending) return
+    if (!traceId || !isTracePending || panelMinimized) return
     const timer = window.setInterval(() => setElapsedTick((value) => value + 1), 100)
     return () => window.clearInterval(timer)
-  }, [isTracePending, traceId])
+  }, [isTracePending, panelMinimized, traceId])
 
   const handleDragStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     if ((event.target as HTMLElement).closest('button')) return
@@ -343,15 +347,15 @@ export default function CrudPerformanceDebugger() {
 
   return (
     <>
-      {!debugButtonHidden && (
+      {(!debugButtonHidden || panelMinimized) && (
         <ContextMenu>
           <ContextMenuTrigger asChild>
             <button
               type="button"
-              onClick={disableDebugger}
+              onClick={panelMinimized ? () => setPanelMinimized(false) : disableDebugger}
               className="fixed bottom-3 right-3 z-[10000] inline-flex items-center gap-2 rounded-full border border-sky-500/70 bg-slate-950/95 px-3 py-2 font-mono text-xs text-slate-100 shadow-xl hover:border-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-              aria-label={t('crudDebugger.disable')}
-              title={t('crudDebugger.disable')}
+              aria-label={t(panelMinimized ? 'crudDebugger.showPanel' : 'crudDebugger.disable')}
+              title={t(panelMinimized ? 'crudDebugger.showPanel' : 'crudDebugger.disable')}
             >
               <Activity className="h-4 w-4 text-sky-300" aria-hidden="true" />
               {t('crudDebugger.debugOn')}
@@ -366,7 +370,7 @@ export default function CrudPerformanceDebugger() {
         </ContextMenu>
       )}
 
-      <section
+      {!panelMinimized && <section
         role="dialog"
         aria-label={t('crudDebugger.title')}
         className="fixed z-[9999] flex w-[min(410px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-slate-700 bg-[#080d16] font-mono text-slate-100 shadow-2xl shadow-black/50"
@@ -386,6 +390,9 @@ export default function CrudPerformanceDebugger() {
           </div>
           <button type="button" onClick={clearHistory} disabled={!trace && history.length === 0} className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-40" aria-label={t('crudDebugger.clear')} title={t('crudDebugger.clear')}>
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+          <button type="button" onClick={() => setPanelMinimized(true)} className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white" aria-label={t('crudDebugger.minimizePanel')} title={t('crudDebugger.minimizePanel')}>
+            <Minus className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
           <button type="button" onClick={disableDebugger} className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white" aria-label={t('crudDebugger.disable')} title={t('crudDebugger.disable')}>
             <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -512,7 +519,7 @@ export default function CrudPerformanceDebugger() {
               <p className="mt-2 rounded border border-dashed border-slate-700 px-3 py-4 text-center text-[10px] text-slate-500">{t('crudDebugger.noStages')}</p>
             )}
             {trace.action !== 'load' && (
-              <p className="mt-3 border-t border-slate-800 pt-2 text-[9px] leading-relaxed text-slate-500">{t('crudDebugger.paintNote')}</p>
+              <p className="mt-3 border-t border-slate-800 pt-2 text-[9px] leading-relaxed text-slate-500">{t(trace.action === 'login' ? 'crudDebugger.login.timelineNote' : 'crudDebugger.paintNote')}</p>
             )}
           </div>
         )}
@@ -537,7 +544,7 @@ export default function CrudPerformanceDebugger() {
             </button>
           )
         })}
-      </section>
+      </section>}
     </>
   )
 }

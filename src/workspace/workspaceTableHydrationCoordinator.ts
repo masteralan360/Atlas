@@ -1,7 +1,7 @@
 import {
   readWorkspaceTableHydrationFetch,
 } from './workspaceDataFreshness'
-import { beginStartupStage } from '@/dev/crud-debugger/startup'
+import { beginWorkspaceLoadStage } from '@/dev/crud-debugger/workspaceLoadTrace'
 
 export type WorkspaceTableHydrationPriority = 'foreground' | 'background'
 
@@ -36,7 +36,7 @@ type HydrationJob = {
   promise: Promise<boolean>
   resolve: (value: boolean) => void
   run: (signal: AbortSignal, operationId: string) => Promise<boolean>
-  endQueueWait?: ReturnType<typeof beginStartupStage>
+  endQueueWait?: ReturnType<typeof beginWorkspaceLoadStage>
 }
 
 const MAX_CONCURRENT_REMOTE_TABLE_READS = 3
@@ -215,7 +215,7 @@ export function acquireWorkspaceTableHydration(
     resolve,
     run,
     endQueueWait: import.meta.env.DEV
-      ? beginStartupStage('hydrationQueue', 'data', { details: request.tableName })
+      ? beginWorkspaceLoadStage('hydrationQueue', 'data', { details: request.tableName })
       : undefined,
   }
   jobs.set(key, job)

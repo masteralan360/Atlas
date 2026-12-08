@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next'
 import { isMobile } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import { useFavicon } from '@/hooks/useFavicon'
+import { beginLoginStage, beginLoginTrace } from '@/dev/crud-debugger/login'
 
 const GeometricPattern = () => (
     <div className="absolute inset-0 overflow-hidden bg-[#042f2e]">
@@ -65,20 +66,25 @@ export function Login() {
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault()
+        if (isLoading) return
+        const trace = import.meta.env.DEV ? beginLoginTrace() : undefined
         setError('')
         setIsLoading(true)
 
         try {
             const { error } = await signIn(email, password)
             if (error) {
+                trace?.failed()
                 setError(error.message)
             } else {
+                trace?.credentialsAccepted()
                 // Biometric Enrollment Logic
                 // @ts-ignore
                 const isTauri = !!window.__TAURI_INTERNALS__
                 if (isTauri && isMobile()) {
                     const biometricChoice = localStorage.getItem('biometric_enabled')
                     if (biometricChoice === null) {
+                        const finishBiometrics = trace ? beginLoginStage('crudDebugger.login.stages.biometricEnrollment', 'interaction') : undefined
                         try {
                             const { checkStatus } = await import('@tauri-apps/plugin-biometric')
                             const support = await checkStatus()
@@ -103,15 +109,19 @@ export function Login() {
                                 // Mark as false if not supported to avoid checking again
                                 localStorage.setItem('biometric_enabled', 'false')
                             }
+                            finishBiometrics?.()
                         } catch (e) {
+                            finishBiometrics?.('failure')
                             console.error('Biometric support check failed:', e)
                         }
                     }
                 }
 
                 setLocation('/')
+                trace?.submitted()
             }
         } catch (err) {
+            trace?.failed()
             setError(t('common.error') || 'An unexpected error occurred')
         } finally {
             setIsLoading(false)

@@ -3,6 +3,7 @@ import { MapPin, Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '@/auth'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
+import { reportLoginLocation } from '@/dev/crud-debugger/login'
 import {
     formatCoordinates,
     isGeolocationSupported,
@@ -39,6 +40,16 @@ export function WorkspaceLocationPrompt() {
     useEffect(() => {
         const workspaceId = user?.workspaceId
         const hasCoordination = Boolean(features.coordination?.trim())
+        const canRequireLocation = user?.role === 'admin'
+            && features.is_configured
+            && features.data_mode !== 'demo'
+            && user.workspaceMode !== 'demo'
+
+        if (import.meta.env.DEV && workspaceId) {
+            const requiresLocation = canRequireLocation && !hasCoordination && loadedWorkspaceId === workspaceId
+                && (resolvedBranchInfoWorkspaceId !== workspaceId || !branchInfo?.isBranch)
+            reportLoginLocation(workspaceId, !requiresLocation && !open)
+        }
 
         if (
             isLoading
@@ -46,10 +57,7 @@ export function WorkspaceLocationPrompt() {
             || loadedWorkspaceId !== workspaceId
             || resolvedBranchInfoWorkspaceId !== workspaceId
             || branchInfo?.isBranch
-            || user?.role !== 'admin'
-            || !features.is_configured
-            || features.data_mode === 'demo'
-            || user?.workspaceMode === 'demo'
+            || !canRequireLocation
             || promptedWorkspaceIds.current.has(workspaceId)
         ) {
             if (
@@ -64,7 +72,7 @@ export function WorkspaceLocationPrompt() {
 
         promptedWorkspaceIds.current.add(workspaceId)
         setOpen(!hasCoordination)
-    }, [branchInfo?.isBranch, features.coordination, features.data_mode, features.is_configured, isLoading, loadedWorkspaceId, resolvedBranchInfoWorkspaceId, user?.role, user?.workspaceId, user?.workspaceMode])
+    }, [branchInfo?.isBranch, features.coordination, features.data_mode, features.is_configured, isLoading, loadedWorkspaceId, open, resolvedBranchInfoWorkspaceId, user?.role, user?.workspaceId, user?.workspaceMode])
 
     const getLocationErrorMessage = (error: GeolocationPositionError) => {
         if (error.code === error.PERMISSION_DENIED) {

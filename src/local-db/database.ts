@@ -1,5 +1,6 @@
 import { RETIRED_ENTITY_TYPES } from './retiredEntities'
-import { beginStartupStage, measureStartupWork } from '@/dev/crud-debugger/startup'
+import { measureStartupWork } from '@/dev/crud-debugger/startup'
+import { beginWorkspaceLoadStage } from '@/dev/crud-debugger/workspaceLoadTrace'
 import Dexie, {
   type DBCore,
   type DBCoreMutateRequest,
@@ -4125,7 +4126,7 @@ export class AtlasDatabase extends Dexie {
 
     const withDiagnostics = <T>(operation: string, tableName: string, task: () => Promise<T>): Promise<T> => {
       const span = import.meta.env.DEV
-        ? beginStartupStage(operation === 'mutate' ? 'indexedDbWrite' : 'indexedDbRead', 'persistence', {
+        ? beginWorkspaceLoadStage(operation === 'mutate' ? 'indexedDbWrite' : 'indexedDbRead', 'persistence', {
             details: tableName,
             once: `indexedDb:${operation === 'mutate' ? 'write' : 'read'}:${tableName}`
           })

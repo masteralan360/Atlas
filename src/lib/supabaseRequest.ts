@@ -2,7 +2,7 @@ import { isWeb } from '@/lib/platform'
 import { connectionManager } from '@/lib/connectionManager'
 import i18n from '@/i18n/config'
 import { normalizeStockReservationError } from '@/lib/stockReservationConflict'
-import { beginStartupStage } from '@/dev/crud-debugger/startup'
+import { beginWorkspaceLoadStage } from '@/dev/crud-debugger/workspaceLoadTrace'
 
 export const WEB_REQUEST_TIMEOUT_MS = 12000
 
@@ -206,13 +206,13 @@ export async function runSupabaseAction<T>(
     options: RunSupabaseActionOptions = {}
 ): Promise<T> {
     const startedAt = Date.now()
-    const endStartupRequest = import.meta.env.DEV && /^(auth|workspace|workspacePermissions|workspacePayments)\./.test(label)
-        ? beginStartupStage('supabaseRequest', 'network', { details: label })
+    const endLoadRequest = import.meta.env.DEV && /^(auth|workspace|workspacePermissions|workspacePayments)\./.test(label)
+        ? beginWorkspaceLoadStage('supabaseRequest', 'network', { details: label })
         : undefined
-    const recordStartupResult = (result: T) => {
-        if (!endStartupRequest) return
+    const recordLoadResult = (result: T) => {
+        if (!endLoadRequest) return
         const failed = result && typeof result === 'object' && 'error' in result && result.error
-        endStartupRequest(options.signal?.aborted ? 'cancelled' : failed ? 'failure' : 'success')
+        endLoadRequest(options.signal?.aborted ? 'cancelled' : failed ? 'failure' : 'success')
     }
     const timeoutMs = options.timeoutMs ?? WEB_REQUEST_TIMEOUT_MS
     const shouldApplyTimeout = options.platform === 'all' ? true : isWeb()
@@ -246,11 +246,11 @@ export async function runSupabaseAction<T>(
     if (!shouldApplyTimeout) {
         try {
             const result = await executeAction()
-            recordStartupResult(result)
+            recordLoadResult(result)
             logResult('ok')
             return result
         } catch (error) {
-            endStartupRequest?.(options.signal?.aborted ? 'cancelled' : 'failure')
+            endLoadRequest?.(options.signal?.aborted ? 'cancelled' : 'failure')
             if (options.signal?.aborted) throw options.signal.reason
             const normalized = normalizeSupabaseActionError(error)
             reportRetriableConnectionFailure(label, normalized)
@@ -276,12 +276,12 @@ export async function runSupabaseAction<T>(
                 }, timeoutMs)
             })
         ])
-        recordStartupResult(result)
+        recordLoadResult(result)
 
         logResult('ok')
         return result
     } catch (error) {
-        endStartupRequest?.(options.signal?.aborted ? 'cancelled' : 'failure')
+        endLoadRequest?.(options.signal?.aborted ? 'cancelled' : 'failure')
         if (options.signal?.aborted) throw options.signal.reason
         const normalized = normalizeSupabaseActionError(error)
         reportRetriableConnectionFailure(label, normalized)

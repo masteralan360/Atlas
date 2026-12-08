@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'wouter'
 import { useTranslation } from 'react-i18next'
+import { LoginLandingProbe } from '@/dev/crud-debugger/LoginWorkspaceProbe'
 import {
     ArrowUpRight,
     LayoutGrid,
@@ -121,6 +122,7 @@ export function ModuleLauncher() {
 
     return (
         <div className="relative min-h-full overflow-hidden pb-10">
+            {import.meta.env.DEV && <LoginLandingProbe page="modules" outcome="success" />}
             <div className="pointer-events-none absolute inset-0">
                 <div className="absolute left-[-8rem] top-[-7rem] h-72 w-72 rounded-full bg-emerald-400/12 blur-3xl" />
                 <div className="absolute right-[-6rem] top-20 h-80 w-80 rounded-full bg-sky-400/10 blur-3xl" />

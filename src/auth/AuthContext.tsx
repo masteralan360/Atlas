@@ -10,6 +10,7 @@ import {
 import { createClient } from '@supabase/supabase-js'
 import { isSupabaseRateLimitedError } from './sessionManager'
 import { isAuthenticatedState, resolveCachedWorkspaceAssignment } from './authenticationState'
+import { beginLoginStage } from '@/dev/crud-debugger/login'
 import type { User, Session } from '@supabase/supabase-js'
 import type { CashierShiftAssignment, CashierShiftOccurrence, UserRole, WorkspaceDataMode } from '@/local-db/models'
 import { connectionManager } from '@/lib/connectionManager'
@@ -980,13 +981,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await refreshCashierShiftAuthState(authUser)
     const { assignment, activeOccurrence } = await getCashierLoginLogoutShiftState(authUser.workspaceId, authUser.id)
     if (!assignment || activeOccurrence) return true
+    const endShiftConfirmation = import.meta.env.DEV
+      ? beginLoginStage('crudDebugger.login.stages.cashierShiftConfirmation', 'interaction')
+      : undefined
     return new Promise<boolean>((resolve) => {
       setCashierShiftAuthError(null)
       setCashierShiftAuthRequest({
         kind: 'start',
         user: authUser,
         assignment,
-        resolve
+        resolve: (confirmed) => {
+          endShiftConfirmation?.(confirmed ? 'success' : 'cancelled')
+          resolve(confirmed)
+        }
       })
     })
   }
