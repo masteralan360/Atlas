@@ -837,7 +837,7 @@
       "browser-workflow": "Module browser workflow",
       "cloud-database": "Cloud · real Supabase database and permissions",
       "cloud-database-broad": "Cloud · broader scenarios and permission roles",
-      "hybrid-native": "Hybrid · Supabase and native SQLite mirror",
+      "hybrid-native": "Hybrid · Supabase and IndexedDB on desktop",
       "local-native": "Local · native SQLite persistence and restart",
       "hardware": "Barcode scanner, camera and printer hardware",
       "voice-storage-hardware": "Microphone, actual voice recording and real private Storage",
@@ -1112,7 +1112,7 @@
         "payment-accounts": "Payment accounts",
         "financing": "Financing",
         "returns": "Returns and refunds",
-        "hybrid-native": "Hybrid native mirror",
+        "hybrid-native": "Desktop Hybrid",
         "sqlite": "SQLite",
         "restart-recovery": "Restart recovery"
       },
@@ -1124,7 +1124,7 @@
         "SO-HYB-005": "Service-only and mixed line orders",
         "SO-HYB-006": "Approval request and review",
         "SO-HYB-007": "Payment, refund, reversal, and financing",
-        "SO-HYB-008": "Native Hybrid mirror and restart recovery"
+        "SO-HYB-008": "Desktop Hybrid offline restart recovery"
       },
       "scenarioDescriptions": {
         "draftCreateReload": "Create a linked, unpaid product draft through the Sales Order form, then verify the same record after reload.",
@@ -1134,7 +1134,7 @@
         "serviceOrders": "Service-only and mixed service/product drafts require a dedicated real browser executor.",
         "approval": "Approval review requires separate authorized requester and approver credentials.",
         "financial": "Financial scenarios need discovered methods and an audit-preserving cleanup workflow.",
-        "nativeHybrid": "A desktop Hybrid runtime is required to inspect SQLite mirroring and restart recovery."
+        "nativeHybrid": "The desktop Hybrid app is required to verify that pending changes survive a restart and sync after reconnecting."
       },
       "reasons": {
         "liveConfigMissing": "Configure the dedicated .env.atlas-live-playwright-tests.local file with the test URL, publishable key, ordinary test-user credentials, and workspace ID.",
@@ -5459,6 +5459,12 @@
       }
     },
     "downloadMedia": "Download Workspace Media",
+    "invoicePdfExport": {
+      "title": "Invoice PDFs",
+      "description": "Download your saved invoice PDFs.",
+      "download": "Download PDF Invoices",
+      "preparing": "Preparing PDF Invoices…"
+    },
     "plan": "Subscription Plan",
     "updater": {
       "title": "Application Updates",
@@ -6006,6 +6012,7 @@
     "labelPlaceholder": "Enter template label",
     "savedTitle": "Template saved",
     "savedDescription": "The custom print layout was saved to Supabase.",
+    "savedHybridDescription": "The custom print layout was saved to Supabase and cached on this device.",
     "printLanguageLabel": "Print language: {{language}}",
     "languageMissingWarning": "No print language is saved in this template. Open and save it again before printing.",
     "languageMismatchWarning": "Saved for {{templateLanguage}}, but workspace printing is {{workspaceLanguage}}. Change the print language or save this template again.",
@@ -7975,7 +7982,7 @@
       "hybrid": "Hybrid Mode",
       "cloudHint": "Cloud Mode keeps business data in the cloud and uses the existing sync flow.",
       "localHint": "Local Mode keeps business data on the device and does not use cloud business-data sync.",
-      "hybridHint": "Hybrid Mode keeps business data in the cloud as the source of truth and also saves a local backup to the device for offline access."
+      "hybridHint": "Hybrid Mode uses the cloud as the source of truth. This device caches data for offline use and syncs pending changes when you reconnect."
     },
     "plan": {
       "title": "Workspace Plan",

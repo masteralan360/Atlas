@@ -10,6 +10,7 @@ import {
 import { useAuth } from "@/auth";
 import { isSupabaseConfigured, supabase } from "@/auth/supabase";
 import { useWorkspace } from "@/workspace";
+import { isHybridWorkspaceMode } from "@/workspace/workspaceMode";
 import {
   isSupportedWorkspacePermissionKey,
   type WorkspacePermissionKey,
@@ -35,7 +36,7 @@ export function WorkspacePermissionsProvider({
   children: ReactNode;
 }) {
   const { user, isAuthenticated } = useAuth();
-  const { hasCapability, hasFeature, isLocalMode } = useWorkspace();
+  const { hasCapability, hasFeature, isLocalMode: isLocalWorkspace } = useWorkspace();
   const [permissionKeys, setPermissionKeys] = useState<WorkspacePermissionKey[]>(
     [],
   );
@@ -43,6 +44,7 @@ export function WorkspacePermissionsProvider({
   const [loadedPermissionScope, setLoadedPermissionScope] = useState("");
 
   const workspaceId = user?.workspaceId ?? "";
+  const isLocalMode = isLocalWorkspace && user?.workspaceMode !== 'hybrid' && !isHybridWorkspaceMode(workspaceId);
   const userId = user?.id ?? "";
   const userRole = user?.role;
   const permissionsEnabled = hasCapability("workspaceManagementPermissions");

@@ -156,8 +156,7 @@ import { enrichIndexedDbError, type IndexedDbDiagnosticContext } from './indexed
 import {
   LOCAL_MODE_SQLITE_TABLES,
   commitLocalModeSqliteMutations,
-  queueLocalModeSqliteDelete,
-  queueLocalModeSqliteUpsert,
+  isAuthoritativeLocalSqliteMutation,
   type LocalModeSqliteMutation,
   type LocalModeSqliteTableName
 } from './localModeSqlite'
@@ -4196,6 +4195,7 @@ export class AtlasDatabase extends Dexie {
                   downTable.mutate(request).then((response) => {
                     const successfulRows = successfulMutationRows(request, response, rows)
                     const mutations = buildSqliteMutations(tableName, request, successfulRows)
+                      .filter(isAuthoritativeLocalSqliteMutation)
                     if (mutations.length === 0) {
                       return response
                     }
@@ -4345,7 +4345,6 @@ export class AtlasDatabase extends Dexie {
   }
 
   private registerLocalModeSyncHooks() {
-    const database = this
     const syncAwareTables = [
       'products',
       'product_storage_assignments',
@@ -4470,7 +4469,6 @@ export class AtlasDatabase extends Dexie {
         }
 
         this.onsuccess = () => {
-          queueLocalModeSqliteUpsert(database, tableName, obj as Record<string, unknown>)
           if (tableName === 'inventory_transactions' || tableName === 'products') {
             queueInventoryTransactionsChanged((obj as { workspaceId?: string }).workspaceId)
           }
@@ -4489,7 +4487,6 @@ export class AtlasDatabase extends Dexie {
         )
 
         this.onsuccess = (updatedObj) => {
-          queueLocalModeSqliteUpsert(database, tableName, updatedObj as Record<string, unknown>)
           if (tableName === 'inventory_transactions' || tableName === 'products') {
             queueInventoryTransactionsChanged((updatedObj as { workspaceId?: string }).workspaceId)
           }
@@ -4514,47 +4511,12 @@ export class AtlasDatabase extends Dexie {
         }
 
         this.onsuccess = () => {
-          queueLocalModeSqliteDelete(database, tableName, obj as Record<string, unknown>)
           if (tableName === 'inventory_transactions' || tableName === 'products') {
             queueInventoryTransactionsChanged((obj as { workspaceId?: string }).workspaceId)
           }
           if (tableName === 'stock_batches') {
             queueStockBatchesChanged((obj as { workspaceId?: string }).workspaceId)
           }
-        }
-      })
-    }
-
-    for (const tableName of LOCAL_MODE_SQLITE_TABLES) {
-      if (syncAwareTables.includes(tableName as (typeof syncAwareTables)[number])) {
-        continue
-      }
-
-      const table = this.table(tableName)
-
-      table.hook('creating', function (_primaryKey, obj) {
-        if (!obj || typeof obj !== 'object') {
-          return
-        }
-
-        this.onsuccess = () => {
-          queueLocalModeSqliteUpsert(database, tableName, obj as Record<string, unknown>)
-        }
-      })
-
-      table.hook('updating', function (_mods, _primaryKey, _obj) {
-        this.onsuccess = (updatedObj) => {
-          queueLocalModeSqliteUpsert(database, tableName, updatedObj as Record<string, unknown>)
-        }
-      })
-
-      table.hook('deleting', function (_primaryKey, obj) {
-        if (!obj || typeof obj !== 'object') {
-          return
-        }
-
-        this.onsuccess = () => {
-          queueLocalModeSqliteDelete(database, tableName, obj as Record<string, unknown>)
         }
       })
     }

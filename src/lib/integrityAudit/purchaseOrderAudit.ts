@@ -292,58 +292,6 @@ export async function runPurchaseOrderIntegrityAudit(
     throw new IntegrityAuditReadError(sourceOfTruth, error)
   }
   const { checks, expected } = auditPurchaseOrderGraph(actual, workspaceId, orderId, sourceOfTruth)
-  let mirrorStatus: AuditStatus | null = null
-  let mirrorActual: PurchaseOrderTransactionGraph | null = null
-  if (mode === 'hybrid') {
-    try {
-      const mirror = await resolvePurchaseOrderTransactionGraph(workspaceId, orderId, 'sqlite')
-      mirrorActual = mirror
-      const entityKeys: Array<keyof PurchaseOrderTransactionGraph> = [
-        'order', 'products', 'suppliers', 'partners', 'inventoryMovements', 'stockBatches', 'payments',
-        'accountMovements', 'paymentAccounts', 'loans', 'loanPayments', 'loanInstallments', 'orderInstallments'
-      ]
-      for (const key of entityKeys) {
-        const sourceRows = key === 'order' ? (actual.order ? [actual.order] : []) : actual[key] as Array<{ id: string }>
-        const mirrorRows = key === 'order' ? (mirror.order ? [mirror.order] : []) : mirror[key] as Array<{ id: string }>
-        const mirrorById = new Map(mirrorRows.map(row => [row.id, row]))
-        for (const row of sourceRows) {
-          const localRow = mirrorById.get(row.id)
-          if (!localRow) {
-            checks.push(buildCheck('mirror', 'SQLITE_MIRROR_RECORD_MISSING', false, key, row.id, 'present', 'missing', true))
-            continue
-          }
-          const fields: Record<string, string[]> = {
-            order: ['workspaceId', 'status', 'subtotal', 'discount', 'total', 'paidAmount', 'balanceAmount', 'linkedLoanId', 'items', 'paymentStatus'],
-            products: ['workspaceId', 'name', 'sku', 'currency', 'costPrice', 'isDeleted'],
-            suppliers: ['workspaceId', 'businessPartnerId', 'partnerName', 'isDeleted'],
-            partners: ['workspaceId', 'partnerName', 'role', 'isDeleted'],
-            inventoryMovements: ['workspaceId', 'referenceId', 'referenceType', 'productId', 'storageId', 'quantityDelta', 'transactionType'],
-            stockBatches: ['workspaceId', 'sourcePurchaseOrderId', 'sourcePurchaseOrderItemId', 'productId', 'storageId', 'quantity'],
-            payments: ['workspaceId', 'sourceType', 'sourceRecordId', 'sourceSubrecordId', 'amount', 'currency', 'direction', 'accountId', 'reversalOfTransactionId', 'isDeleted'],
-            loans: ['workspaceId', 'orderId', 'orderType', 'principalAmount', 'totalPaidAmount', 'balanceAmount', 'settlementCurrency', 'status'],
-            loanPayments: ['workspaceId', 'loanId', 'amount', 'paymentTransactionId', 'isDeleted', 'reversedAmount'],
-            accountMovements: ['workspaceId', 'paymentTransactionId', 'accountId', 'amount', 'deltaAmount', 'currency', 'isDeleted'],
-            orderInstallments: ['workspaceId', 'orderId', 'orderType', 'plannedAmount', 'paidAmount', 'balanceAmount', 'status', 'isDeleted'],
-            loanInstallments: ['workspaceId', 'loanId', 'plannedAmount', 'paidAmount', 'balanceAmount', 'status', 'isDeleted'],
-            paymentAccounts: ['workspaceId', 'name', 'accountType', 'isDeleted']
-          }
-          for (const field of fields[key] ?? ['workspaceId', 'isDeleted']) {
-            const expectedField = (row as any)[field] ?? null
-            const actualField = (localRow as any)[field] ?? null
-            checks.push(buildCheck('mirror', 'SQLITE_MIRROR_FIELD_MISMATCH', JSON.stringify(expectedField) === JSON.stringify(actualField), `${key}.${field}`, row.id, expectedField, actualField, true))
-          }
-        }
-        for (const row of mirrorRows) {
-          if (!sourceRows.some(sourceRow => sourceRow.id === row.id)) checks.push(buildCheck('mirror', 'SQLITE_MIRROR_ORPHAN', false, key, row.id, undefined, undefined, true))
-        }
-      }
-      mirrorStatus = statusOf(checks.filter(row => row.category === 'mirror'))
-    } catch (error) {
-      checks.push(buildCheck('mirror', 'SQLITE_MIRROR_UNAVAILABLE', false, 'sqlite', undefined, undefined, error instanceof Error ? error.message : String(error), true))
-      mirrorStatus = 'WARNING'
-    }
-  }
-  const transactionChecks = checks.filter(row => row.category !== 'mirror')
   return {
     transactionType: 'purchase_order',
     transactionId: orderId,
@@ -351,12 +299,12 @@ export async function runPurchaseOrderIntegrityAudit(
     workspaceId,
     auditedAt: new Date().toISOString(),
     sourceOfTruth,
-    integrityStatus: statusOf(transactionChecks),
-    mirrorStatus,
+    integrityStatus: statusOf(checks),
+    mirrorStatus: null,
     checks,
     summary: summarize(checks),
     expected,
     actual,
-    mirrorActual
+    mirrorActual: null
   }
 }

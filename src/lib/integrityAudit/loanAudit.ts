@@ -292,49 +292,6 @@ export async function runLoanIntegrityAudit(
   }
 
   const { checks, expected } = auditLoanGraph(actual, workspaceId, loanId)
-  let mirrorStatus: AuditStatus | null = null
-  let mirrorActual: LoanTransactionGraph | null = null
-  if (mode === 'hybrid') {
-    try {
-      const mirror = await resolveLoanTransactionGraph(workspaceId, loanId, 'sqlite')
-      mirrorActual = mirror
-      const fields: Array<keyof LoanTransactionGraph> = ['loan', 'installments', 'loanPayments', 'payments', 'accountMovements', 'paymentAccounts']
-      for (const key of fields) {
-        const sourceRows = key === 'loan' ? (actual.loan ? [actual.loan] : []) : actual[key] as Array<{ id: string }>
-        const mirrorRows = key === 'loan' ? (mirror.loan ? [mirror.loan] : []) : mirror[key] as Array<{ id: string }>
-        const byId = new Map(mirrorRows.map(row => [row.id, row]))
-        for (const row of sourceRows) {
-          const localRow = byId.get(row.id)
-          if (!localRow) {
-            checks.push(check('mirror', 'SQLITE_MIRROR_RECORD_MISSING', false, key, row.id, 'present', 'missing', true))
-            continue
-          }
-          const fieldsToCompare = key === 'loan'
-            ? ['workspaceId', 'principalAmount', 'totalPaidAmount', 'balanceAmount', 'settlementCurrency', 'status', 'isDeleted']
-            : key === 'loanPayments' ? ['workspaceId', 'loanId', 'amount', 'paymentTransactionId', 'reversedAmount', 'isDeleted']
-              : key === 'installments' ? ['workspaceId', 'loanId', 'plannedAmount', 'paidAmount', 'balanceAmount', 'status', 'isDeleted']
-                : key === 'payments' ? ['workspaceId', 'sourceType', 'sourceRecordId', 'sourceSubrecordId', 'direction', 'amount', 'currency', 'reversalOfTransactionId', 'voidId', 'isDeleted']
-                  : key === 'accountMovements' ? ['workspaceId', 'accountId', 'paymentTransactionId', 'amount', 'deltaAmount', 'currency', 'voidId']
-                    : ['workspaceId', 'currency', 'isDeleted']
-          for (const field of fieldsToCompare) {
-            const supabaseValue = (row as unknown as Record<string, unknown>)[field]
-            const sqliteValue = (localRow as unknown as Record<string, unknown>)[field]
-            if (supabaseValue !== sqliteValue) checks.push(check('mirror', 'SQLITE_MIRROR_FIELD_MISMATCH', false,
-              `${key}.${field}`, row.id, supabaseValue, sqliteValue, true))
-          }
-        }
-        for (const row of mirrorRows) if (!sourceRows.some(candidate => candidate.id === row.id)) {
-          checks.push(check('mirror', 'SQLITE_MIRROR_EXTRA_RECORD', false, key, row.id, 'absent', 'present', true))
-        }
-      }
-      mirrorStatus = statusOf(checks.filter(row => row.category === 'mirror'))
-    } catch {
-      mirrorStatus = 'WARNING'
-      checks.push(check('mirror', 'SQLITE_MIRROR_UNAVAILABLE', false, 'loan', loanId, 'readable SQLite mirror', null, true))
-    }
-  }
-
-  const transactionStatusChecks = checks.filter(row => row.category !== 'mirror')
   return {
     transactionType: 'loan',
     transactionId: loanId,
@@ -342,12 +299,12 @@ export async function runLoanIntegrityAudit(
     workspaceId,
     auditedAt: new Date().toISOString(),
     sourceOfTruth,
-    integrityStatus: statusOf(transactionStatusChecks),
-    mirrorStatus,
+    integrityStatus: statusOf(checks),
+    mirrorStatus: null,
     checks,
     summary: summarize(checks),
     expected,
     actual,
-    mirrorActual
+    mirrorActual: null
   }
 }

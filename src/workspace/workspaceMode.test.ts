@@ -42,6 +42,14 @@ describe('workspace data modes', () => {
     expect(normalizeWorkspaceDataMode('unexpected')).toBe('cloud')
   })
 
+  it('reserves SQLite workspace persistence for Local mode', () => {
+    writeWorkspaceModeSnapshot({ workspaceId: 'hybrid-workspace', dataMode: 'hybrid' })
+    writeWorkspaceModeSnapshot({ workspaceId: 'local-workspace', dataMode: 'local' })
+    expect(getWorkspaceDataMode('hybrid-workspace')).toBe('hybrid')
+    expect(shouldMirrorToSqlite('hybrid-workspace')).toBe(false)
+    expect(shouldMirrorToSqlite('local-workspace')).toBe(true)
+  })
+
   it('uses demo as local business storage without enabling SQLite mirroring', () => {
     writeWorkspaceModeSnapshot({
       workspaceId: 'demo-workspace',

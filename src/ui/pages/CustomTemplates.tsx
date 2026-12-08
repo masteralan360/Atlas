@@ -59,12 +59,11 @@ import { DeleteConfirmationModal } from '@/ui/components/DeleteConfirmationModal
 import {
     deleteLocalCustomTemplate,
     listLocalCustomTemplates,
-    replaceMirroredCustomTemplates,
     saveLocalCustomTemplate,
     updateLocalCustomTemplateStatus,
     type LocalCustomTemplateRow as CustomTemplateRow
 } from '@/local-db'
-import { fetchCachedCustomTemplates } from '@/lib/cachedCustomTemplates'
+import { fetchCachedCustomTemplates, removeCachedCustomTemplate } from '@/lib/cachedCustomTemplates'
 import { printPdfBlob } from '@/services/pdfPrintService'
 import { LABEL_PRINT_TEMPLATE_KEY } from '@/lib/labelPrint'
 
@@ -222,19 +221,11 @@ export function CustomTemplates() {
                 ? (err instanceof Error ? err.message : String(err))
                 : normalizeSupabaseActionError(err).message
             setError(message)
-            if (isHybridMode && workspaceId) {
-                try {
-                    setTemplates(await listLocalCustomTemplates(workspaceId))
-                } catch {
-                    setTemplates([])
-                }
-            } else {
-                setTemplates([])
-            }
+            setTemplates([])
         } finally {
             setIsLoading(false)
         }
-    }, [isHybridMode, isLocalMode, loadCloudTemplates, workspaceId])
+    }, [isLocalMode, loadCloudTemplates, workspaceId])
 
     useEffect(() => {
         void fetchTemplates()
@@ -343,9 +334,7 @@ export function CustomTemplates() {
                     defaultValue: 'The custom print layout was saved to atlas-local-mode.db.'
                 })
                 : isHybridMode
-                    ? t('customTemplates.savedHybridDescription', {
-                        defaultValue: 'The custom print layout was saved to Supabase and mirrored to atlas-local-mode.db.'
-                    })
+                    ? t('customTemplates.savedHybridDescription')
                 : t('customTemplates.savedDescription', {
                     defaultValue: 'The custom print layout was saved to Supabase.'
                 })
@@ -566,13 +555,9 @@ export function CustomTemplates() {
                         : template
                     )
                 setTemplates(remainingTemplates)
-                if (isHybridMode) {
-                    try {
-                        await replaceMirroredCustomTemplates(workspaceId, remainingTemplates)
-                    } catch (mirrorError) {
-                        console.error('[CustomTemplates] Failed to update the local template mirror after deletion:', mirrorError)
-                    }
-                }
+                await removeCachedCustomTemplate(workspaceId, deleteTarget.id).catch((cacheError) => {
+                    console.error('[CustomTemplates] Failed to remove the deleted template from the cache:', cacheError)
+                })
 
                 if (imagePathsToDelete.length > 0 && r2Service.isConfigured()) {
                     const deleteResults = await Promise.allSettled(
@@ -615,7 +600,6 @@ export function CustomTemplates() {
         canManageTemplates,
         deleteTarget,
         fetchTemplates,
-        isHybridMode,
         isDeleting,
         isLocalMode,
         t,

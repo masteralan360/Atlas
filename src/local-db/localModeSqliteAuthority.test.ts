@@ -19,6 +19,8 @@ import { AtlasDatabase } from "./database";
 import {
   checkpointLocalModeSqliteForBackup,
   hydrateLocalModeCacheFromSqlite,
+  readLocalProfileWorkspaceState,
+  seedWorkspaceFromDexie,
   setLocalModeSqliteConnectionForTests,
   type SqliteConnection,
 } from "./localModeSqlite";
@@ -337,7 +339,7 @@ describe("local-mode SQLite authority", () => {
     expect(await testDb.products.get("product-3")).toBeUndefined();
   });
 
-  it("mirrors Activity data for hybrid workspaces", async () => {
+  it("keeps Hybrid hydration and CRUD in IndexedDB and preserves legacy SQLite rows", async () => {
     (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
     writeWorkspaceModeSnapshot({
       workspaceId: WORKSPACE_ID,
@@ -345,17 +347,27 @@ describe("local-mode SQLite authority", () => {
     });
 
     try {
+      const legacy = { ...entity("activity", "activity-1"), defaultUnitPrice: 400 };
+      sqlite.rows.set("activity_catalog:activity-1", JSON.stringify(legacy));
       await testDb.activity_catalog.put({
         ...entity("activity", "activity-1"),
         isInfinite: true,
         isActive: true,
         availableQuantity: null,
-        price: 1000,
+        defaultUnitPrice: 1000,
         currency: "iqd",
       } as never);
 
-      await waitFor(() => sqlite.rows.has("activity_catalog:activity-1"));
-      expect(sqlite.rows.has("activity_catalog:activity-1")).toBe(true);
+      await hydrateLocalModeCacheFromSqlite(testDb, WORKSPACE_ID);
+      expect(await readLocalProfileWorkspaceState("hybrid-user", WORKSPACE_ID)).toBeNull();
+      expect(await testDb.activity_catalog.get("activity-1")).toMatchObject({ defaultUnitPrice: 1000 });
+      await testDb.activity_catalog.update("activity-1", { defaultUnitPrice: 1200 });
+      expect(await testDb.activity_catalog.get("activity-1")).toMatchObject({ defaultUnitPrice: 1200 });
+      await testDb.activity_catalog.delete("activity-1");
+      expect(await testDb.activity_catalog.get("activity-1")).toBeUndefined();
+      expect(sqlite.events).toEqual([]);
+      expect(sqlite.selectQueries).toEqual([]);
+      expect(sqlite.rows.get("activity_catalog:activity-1")).toBe(JSON.stringify(legacy));
     } finally {
       delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     }
@@ -464,38 +476,45 @@ describe("local-mode SQLite authority", () => {
       setLocalModeSqliteConnectionForTests(sqlite);
     }
   });
-  it("journals a Hybrid stock projection and its outbox before acknowledging", async () => {
+  it("preserves the Hybrid projection and pending outbox together across a Dexie restart", async () => {
     writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: "hybrid" });
-    const gate = deferred(); sqlite.commitGate = gate.promise;
-    let settled = false;
-    const write = testDb.transaction('rw', testDb.products, testDb.offline_mutations, testDb.app_settings, async () => {
+    sqlite.failEntityType = 'offline_mutations';
+    const aliasKey = `stock-alias:v2:${WORKSPACE_ID}:actor:old`;
+    await testDb.transaction('rw', testDb.products, testDb.offline_mutations, testDb.app_settings, async () => {
       await testDb.products.put(entity('products', 'hybrid-stock-product') as never);
-      await testDb.app_settings.put({key:`stock-alias:v2:${WORKSPACE_ID}:actor:old`,workspaceId:WORKSPACE_ID,value:'[]'});
+      await testDb.app_settings.put({ key: aliasKey, workspaceId: WORKSPACE_ID, value: '[]' });
       await testDb.offline_mutations.put({ id: 'hybrid-stock-command', workspaceId: WORKSPACE_ID,
         entityType: 'stock_operations', entityId: 'hybrid-stock-command', operation: 'create',
         payload: { version: 1, effects: [] }, createdAt: '2026-10-30T00:00:00Z', status: 'pending' });
-    }).then(() => { settled = true; });
-    await waitFor(() => sqlite.events.length > 0);
-    expect(settled).toBe(false); expect(sqlite.events).toEqual(['begin']);
-    gate.resolve(); await write;
-    expect(sqlite.events).toEqual(['begin', 'commit']);
-    expect(sqlite.rows.has('products:hybrid-stock-product')).toBe(true);
-    expect(sqlite.rows.has('offline_mutations:hybrid-stock-command')).toBe(true);
-    expect(sqlite.rows.has(`app_settings:stock-alias:v2:${WORKSPACE_ID}:actor:old`)).toBe(true);
-    testDb.close(); await testDb.open();
+    });
+    expect(sqlite.events).toEqual([]);
+    expect(sqlite.rows.size).toBe(0);
+    testDb.close();
+    await testDb.open();
     expect(await testDb.offline_mutations.get('hybrid-stock-command')).toMatchObject({ status: 'pending' });
+    expect(await testDb.products.get('hybrid-stock-product')).toBeDefined();
+    expect(await testDb.app_settings.get(aliasKey)).toMatchObject({ value: '[]' });
   });
-  it("rolls back a Hybrid projection if its durable outbox cannot be written", async () => {
+  it("rolls back the Hybrid projection and outbox together when the Dexie transaction aborts", async () => {
     writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: "hybrid" });
-    sqlite.failEntityType = 'offline_mutations';
     await expect(testDb.transaction('rw', testDb.products, testDb.offline_mutations, async () => {
       await testDb.products.put(entity('products', 'hybrid-rollback') as never);
       await testDb.offline_mutations.put({ id: 'hybrid-rejected', workspaceId: WORKSPACE_ID,
         entityType: 'stock_operations', entityId: 'hybrid-rejected', operation: 'create',
         payload: { version: 1, effects: [] }, createdAt: '2026-10-30T00:00:00Z', status: 'pending' });
-    })).rejects.toThrow('SQLite rejected offline_mutations');
+      throw new Error('Abort before committing the projection');
+    })).rejects.toThrow('Abort before committing the projection');
+    expect(sqlite.events).toEqual([]);
     expect(await testDb.products.get('hybrid-rollback')).toBeUndefined();
     expect(await testDb.offline_mutations.get('hybrid-rejected')).toBeUndefined();
+  });
+
+  it("retains the explicit SQLite snapshot utility for a Hybrid workspace", async () => {
+    writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: "hybrid" });
+    await testDb.products.put(entity('products', 'explicit-snapshot-product') as never);
+    expect(sqlite.rows.size).toBe(0);
+    await seedWorkspaceFromDexie(testDb, WORKSPACE_ID);
+    expect(sqlite.rows.has('products:explicit-snapshot-product')).toBe(true);
   });
 
 });

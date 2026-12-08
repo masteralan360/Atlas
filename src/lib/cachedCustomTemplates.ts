@@ -18,6 +18,10 @@ function getCacheKey(workspaceId: string, templateId: string) {
   return `${getCachePrefix(workspaceId)}${templateId}`
 }
 
+export function removeCachedCustomTemplate(workspaceId: string, templateId: string) {
+  return db.app_settings.delete(getCacheKey(workspaceId, templateId))
+}
+
 async function listDexieCachedTemplates(workspaceId: string) {
   const prefix = getCachePrefix(workspaceId)
   const settings = await db.app_settings

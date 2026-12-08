@@ -423,52 +423,7 @@ export async function runSalesOrderIntegrityAudit(
     throw new IntegrityAuditReadError(sourceOfTruth, error)
   }
   const { checks, expected } = auditSalesOrderGraph(actual, workspaceId, orderId, sourceOfTruth)
-  let mirrorStatus: AuditStatus | null = null
-  let mirrorActual: SalesOrderTransactionGraph | null = null
-  if (mode === 'hybrid') {
-    try {
-      const mirror = await resolveGraph('sqlite')
-      mirrorActual = mirror
-      const entityKeys: Array<keyof SalesOrderTransactionGraph> = [
-        'order', 'inventoryMovements', 'payments', 'accountMovements', 'paymentAccounts', 'loans', 'loanPayments',
-        'loanInstallments', 'orderInstallments', 'returns', 'returnItems', 'assignments', 'commissions', 'productCommissions'
-      ]
-      for (const key of entityKeys) {
-        const sourceRows = key === 'order' ? (actual.order ? [actual.order] : []) : actual[key] as Array<{ id: string }>
-        const mirrorRows = key === 'order' ? (mirror.order ? [mirror.order] : []) : mirror[key] as Array<{ id: string }>
-        const mirrorById = new Map(mirrorRows.map(row => [row.id, row]))
-        for (const row of sourceRows) {
-          const localRow = mirrorById.get(row.id)
-          if (!localRow) {
-            checks.push(buildCheck('mirror', 'SQLITE_MIRROR_RECORD_MISSING', false, key, row.id, 'present', 'missing', true))
-            continue
-          }
-          const fields = key === 'order' ? ['workspaceId', 'status', 'subtotal', 'discount', 'tax', 'total', 'currency', 'paymentMethod', 'paymentStatus', 'isPaid', 'paidAt', 'paidAmount', 'balanceAmount', 'initialPaymentAmount', 'linkedLoanId', 'items', 'returnStatus', 'returnedAmount']
-            : key === 'inventoryMovements' ? ['workspaceId', 'referenceId', 'referenceType', 'productId', 'storageId', 'quantityDelta', 'transactionType']
-              : key === 'payments' ? ['workspaceId', 'sourceType', 'sourceRecordId', 'sourceSubrecordId', 'amount', 'currency', 'direction', 'accountId', 'reversalOfTransactionId', 'isDeleted']
-                : key === 'loans' ? ['workspaceId', 'orderId', 'orderType', 'principalAmount', 'totalPaidAmount', 'balanceAmount', 'settlementCurrency', 'status']
-                  : key === 'loanPayments' ? ['workspaceId', 'loanId', 'amount', 'paymentTransactionId', 'isDeleted', 'reversedAmount']
-                    : key === 'accountMovements' ? ['workspaceId', 'paymentTransactionId', 'accountId', 'amount', 'deltaAmount', 'currency', 'isDeleted']
-                      : key === 'returnItems' ? ['workspaceId', 'returnId', 'orderId', 'orderItemId', 'quantity', 'inventoryQuantity', 'refundAmount', 'isDeleted']
-                        : key === 'returns' ? ['workspaceId', 'orderId', 'refundAmount', 'status', 'isDeleted']
-                          : key === 'loanInstallments' || key === 'orderInstallments' ? ['workspaceId', 'plannedAmount', 'paidAmount', 'balanceAmount', 'status', 'isDeleted']
-                            : ['workspaceId', 'isDeleted']
-          for (const field of fields) {
-            const expectedField = (row as any)[field] ?? null
-            const actualField = (localRow as any)[field] ?? null
-            checks.push(buildCheck('mirror', 'SQLITE_MIRROR_FIELD_MISMATCH', JSON.stringify(expectedField) === JSON.stringify(actualField), `${key}.${field}`, row.id, expectedField, actualField, true))
-          }
-        }
-        for (const row of mirrorRows) if (!sourceRows.some(source => source.id === row.id)) checks.push(buildCheck('mirror', 'SQLITE_MIRROR_ORPHAN', false, key, row.id, undefined, undefined, true))
-      }
-      mirrorStatus = statusOf(checks.filter(row => row.category === 'mirror'))
-    } catch (error) {
-      checks.push(buildCheck('mirror', 'SQLITE_MIRROR_UNAVAILABLE', false, 'sqlite', undefined, undefined, error instanceof Error ? error.message : String(error), true))
-      mirrorStatus = 'WARNING'
-    }
-  }
-  const transactionChecks = checks.filter(row => row.category !== 'mirror')
   return { transactionType: 'sales_order', transactionId: orderId, transactionNumber: actual.order?.orderNumber, workspaceId,
-    auditedAt: new Date().toISOString(), sourceOfTruth, integrityStatus: statusOf(transactionChecks), mirrorStatus,
-    checks, summary: summarize(checks), expected, actual, mirrorActual }
+    auditedAt: new Date().toISOString(), sourceOfTruth, integrityStatus: statusOf(checks), mirrorStatus: null,
+    checks, summary: summarize(checks), expected, actual, mirrorActual: null }
 }

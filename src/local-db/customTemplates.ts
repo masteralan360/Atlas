@@ -5,8 +5,9 @@ import {
 } from "./localModeSqlite";
 import {
   isDemoWorkspaceMode,
+  isHybridWorkspaceMode,
   isLocalWorkspaceMode,
-  shouldMirrorToSqlite,
+  isStrictLocalWorkspaceMode,
 } from "@/workspace/workspaceMode";
 import { db } from "./database";
 
@@ -71,7 +72,7 @@ function assertLocalWorkspace(workspaceId: string) {
 }
 
 function assertMirroredWorkspace(workspaceId: string) {
-  if (!shouldMirrorToSqlite(workspaceId)) {
+  if (!isStrictLocalWorkspaceMode(workspaceId) && !isHybridWorkspaceMode(workspaceId)) {
     throw new Error(
       "Custom templates are stored in SQLite only for local and hybrid workspaces.",
     );

@@ -1379,12 +1379,15 @@ function RestrictedStaffLandingRedirect({ children }: { children: ReactNode }) {
 }
 
 function UsbBackupStartupValidator() {
+  const { user } = useAuth();
+  const { features, loadedWorkspaceId } = useWorkspace();
+  const isLocalWorkspace = Boolean(loadedWorkspaceId && loadedWorkspaceId === user?.workspaceId && features.data_mode === 'local');
   const [modalOpen, setModalOpen] = useState(false);
   const [missingDest, setMissingDest] = useState<string | null>(null);
   const [isRetrying, setIsRetrying] = useState(false);
 
   useEffect(() => {
-    if (!isDesktop()) return;
+    if (!isDesktop() || !isLocalWorkspace) return;
 
     let cancelled = false;
 
@@ -1400,9 +1403,10 @@ function UsbBackupStartupValidator() {
 
     check();
     return () => { cancelled = true; };
-  }, []);
+  }, [isLocalWorkspace]);
 
   const handleRetry = async () => {
+    if (!isLocalWorkspace) return;
     setIsRetrying(true);
     const { validateUsbBackupOnStartup } = await import("@/local-db/usbBackup");
     const result = await validateUsbBackupOnStartup();
@@ -1414,6 +1418,7 @@ function UsbBackupStartupValidator() {
   };
 
   const handleChangeDestination = async () => {
+    if (!isLocalWorkspace) return;
     const { pickUsbBackupDestination, copyDbToUsb } = await import("@/local-db/usbBackup");
     const path = await pickUsbBackupDestination();
     if (path) {
@@ -1429,7 +1434,7 @@ function UsbBackupStartupValidator() {
     setMissingDest(null);
   };
 
-  return missingDest ? (
+  return isLocalWorkspace && missingDest ? (
     <UsbBackupWarningModal
       open={modalOpen}
       destination={missingDest}

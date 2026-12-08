@@ -384,18 +384,13 @@ describe('Sales Order integrity reconciliation', () => {
     expect(checks.filter(check => check.code === 'INVENTORY_MOVEMENT_MISSING').map(check => check.status)).toEqual(['WARNING', 'WARNING'])
   })
 
-  it('keeps authoritative integrity separate from Hybrid SQLite mirror discrepancies', async () => {
-    const source = graph()
-    const mirror = graph()
-    mirror.loans[0].balanceAmount = 60
-    vi.mocked(resolveSalesOrderTransactionGraph).mockImplementation(async (_workspace, _order, target) => target === 'supabase' ? source : mirror)
+  it('audits Hybrid orders against Supabase without opening SQLite', async () => {
+    vi.mocked(resolveSalesOrderTransactionGraph).mockResolvedValue(graph())
     const result = await runSalesOrderIntegrityAudit(workspaceId, orderId, 'hybrid')
     expect(result.integrityStatus).toBe('PASS')
-    expect(result.mirrorStatus).toBe('WARNING')
-    expect(buildIntegrityAuditModel(result).actual.sqliteMirror?.loans[0].balanceAmount).toBe(60)
-    expect(result.checks).toContainEqual(expect.objectContaining({ category: 'mirror', code: 'SQLITE_MIRROR_FIELD_MISMATCH', entityType: 'loans.balanceAmount', expected: 40, actual: 60, status: 'WARNING', severity: 'warning' }))
-    expect(resolveSalesOrderTransactionGraph).toHaveBeenNthCalledWith(1, workspaceId, orderId, 'supabase')
-    expect(resolveSalesOrderTransactionGraph).toHaveBeenNthCalledWith(2, workspaceId, orderId, 'sqlite')
+    expect(result.mirrorStatus).toBeNull()
+    expect(buildIntegrityAuditModel(result).actual.sqliteMirror).toBeNull()
+    expect(resolveSalesOrderTransactionGraph).toHaveBeenCalledExactlyOnceWith(workspaceId, orderId, 'supabase')
   })
 
   it('uses SQLite as the only source in Local mode', async () => {

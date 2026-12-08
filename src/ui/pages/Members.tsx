@@ -264,7 +264,7 @@ export function Members() {
 
         setPermissionsLoading(true)
         try {
-            if (isLocalMode) {
+            if (isLocalMode && user.workspaceMode !== 'hybrid') {
                 const connection = await getLocalModeSqliteConnection()
                 const rows: WorkspacePermission[] = []
                 if (connection) {

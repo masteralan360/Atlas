@@ -1,5 +1,5 @@
 import { isTauri } from '@/lib/platform'
-import { shouldMirrorToSqlite, isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { r2Service } from '@/services/r2Service'
 import { runPwaDailyBackupIfNeeded } from './pwaBackup'
 import { getPwaDbInstance } from './pwaSqlite'
@@ -71,15 +71,8 @@ async function pruneOldBackups() {
     }
 }
 
-function isBackupMirrorEnabled(workspaceId?: string | null) {
-    if (isTauri()) {
-        return shouldMirrorToSqlite(workspaceId);
-    }
-    return isStrictLocalWorkspaceMode(workspaceId);
-}
-
 export async function runDailyBackupIfNeeded(workspaceId?: string | null) {
-    if (!workspaceId || !isBackupMirrorEnabled(workspaceId)) return
+    if (!workspaceId || !isStrictLocalWorkspaceMode(workspaceId)) return
     if (isBackupAlreadyDoneToday()) return
 
     if (!isTauri()) {
@@ -138,7 +131,7 @@ export async function runDailyBackupIfNeeded(workspaceId?: string | null) {
 export async function createUpdateSafetyBackupIfNeeded(
     workspaceId?: string | null,
 ): Promise<UpdateSafetyBackupResult> {
-    if (!workspaceId || !isTauri() || !shouldMirrorToSqlite(workspaceId)) {
+    if (!workspaceId || !isTauri() || !isStrictLocalWorkspaceMode(workspaceId)) {
         return { created: false }
     }
 
@@ -185,7 +178,7 @@ function markR2BackupDone(): void {
 }
 
 export async function runR2BackupIfNeeded(workspaceId: string | undefined | null): Promise<void> {
-    if (!workspaceId || !isBackupMirrorEnabled(workspaceId)) return
+    if (!workspaceId || !isStrictLocalWorkspaceMode(workspaceId)) return
     if (!isR2BackupDue()) return
 
     if (isTauri()) {
@@ -235,10 +228,8 @@ export async function runR2BackupIfNeeded(workspaceId: string | undefined | null
 let r2BackupInterval: ReturnType<typeof setInterval> | null = null
 
 export function startR2BackupInterval(workspaceId: string | undefined | null): void {
-    if (r2BackupInterval) {
-        clearInterval(r2BackupInterval)
-        r2BackupInterval = null
-    }
+    stopR2BackupInterval()
+    if (!isStrictLocalWorkspaceMode(workspaceId)) return
 
     void runR2BackupIfNeeded(workspaceId)
 

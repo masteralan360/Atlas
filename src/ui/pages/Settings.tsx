@@ -1632,7 +1632,7 @@ export function Settings() {
 
     const handleInjectDatabase = async () => {
         const databaseUrl = databaseUrlToInject.trim()
-        if (!databaseFileToInject && !databaseUrl) return
+        if (isHybridMode || (!databaseFileToInject && !databaseUrl)) return
 
         setIsInjectingDatabase(true)
         setDatabaseInjectionError(null)
@@ -3966,24 +3966,26 @@ export function Settings() {
                                 </CardContent>
                             </Card>
 
-                            {/* Local Database Export (all platforms) */}
                               <Card>
                                 <CardHeader>
                                   <CardTitle className="flex items-center gap-2">
                                     <Database className="w-5 h-5" />
-                                    Local Database
+                                    {isHybridMode ? t('settings.invoicePdfExport.title') : 'Local Database'}
                                   </CardTitle>
                                   <CardDescription>
-                                    Download the atlas-local-mode.db SQLite file saved on this device.
-                                    This file contains all your local data and can be opened with any SQLite tool.
+                                    {isHybridMode
+                                      ? t('settings.invoicePdfExport.description')
+                                      : 'Download the atlas-local-mode.db SQLite file saved on this device. This file contains all your local data and can be opened with any SQLite tool.'}
                                   </CardDescription>
                                 </CardHeader>
                                 <CardContent>
                                   <div className="flex flex-col items-start gap-2">
-                                    <Button onClick={downloadDatabaseFile} variant="default" size="sm">
-                                      <Download className="mr-2 h-4 w-4" />
-                                      Download Database
-                                    </Button>
+                                    {!isHybridMode && (
+                                      <Button onClick={downloadDatabaseFile} variant="default" size="sm">
+                                        <Download className="mr-2 h-4 w-4" />
+                                        Download Database
+                                      </Button>
+                                    )}
                                     <Button
                                       onClick={handleDownloadInvoicePdfs}
                                       disabled={isInvoicePdfExporting}
@@ -3991,22 +3993,24 @@ export function Settings() {
                                       size="sm"
                                     >
                                       <Download className="mr-2 h-4 w-4" />
-                                      {isInvoicePdfExporting ? 'Preparing PDF Invoices...' : 'Download PDF Invoices'}
+                                      {t(isInvoicePdfExporting ? 'settings.invoicePdfExport.preparing' : 'settings.invoicePdfExport.download')}
                                     </Button>
-                                    <Button
-                                      onClick={() => setIsDatabaseInjectionDialogOpen(true)}
-                                      variant="destructive"
-                                      size="sm"
-                                    >
-                                      <Upload className="mr-2 h-4 w-4" />
-                                      Inject Database
-                                    </Button>
+                                    {!isHybridMode && (
+                                      <Button
+                                        onClick={() => setIsDatabaseInjectionDialogOpen(true)}
+                                        variant="destructive"
+                                        size="sm"
+                                      >
+                                        <Upload className="mr-2 h-4 w-4" />
+                                        Inject Database
+                                      </Button>
+                                    )}
                                   </div>
                                 </CardContent>
                               </Card>
 
                             <Dialog
-                              open={isDatabaseInjectionDialogOpen}
+                              open={!isHybridMode && isDatabaseInjectionDialogOpen}
                               onOpenChange={handleDatabaseInjectionDialogChange}
                             >
                               <DialogContent className="sm:max-w-md">
@@ -4091,8 +4095,8 @@ export function Settings() {
                               </DialogContent>
                             </Dialog>
 
-                            {/* USB Backup (Desktop + Local/Hybrid mode only) */}
-                            {usbBackup.isDesktopApp && (isLocalMode || isHybridMode) && (
+                            {/* USB Backup (Desktop + Local mode only) */}
+                            {usbBackup.isDesktopApp && features.data_mode === 'local' && (
                               <Card>
                                 <CardHeader>
                                   <CardTitle className="flex items-center gap-2">

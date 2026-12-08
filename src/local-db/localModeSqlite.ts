@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import i18n from "@/i18n/config";
 import { isTauri } from "@/lib/platform";
-import { shouldMirrorToSqlite, isStrictLocalWorkspaceMode, isHybridWorkspaceMode } from "@/workspace/workspaceMode";
+import { isStrictLocalWorkspaceMode, isHybridWorkspaceMode } from "@/workspace/workspaceMode";
 import { recordWorkspaceDataFetch } from "@/workspace/workspaceDataFreshness";
 import { isAllowedInventoryQuantityTransition } from "./inventoryDeficit";
 import { prepareSqliteReservationValidation } from './stockReservationsSqlite';
@@ -337,6 +337,18 @@ let sqliteWriteQueue: Promise<void> = Promise.resolve();
 let mirroringPauseDepth = 0;
 let testConnectionOverride: SqliteConnection | undefined;
 
+// A device can still hold archived Hybrid rows when it opens SQLite for Local mode.
+const activeSqliteEntityScope = `NOT EXISTS (
+  SELECT 1 FROM local_entities AS workspace
+  WHERE workspace.entity_type = 'workspaces'
+    AND workspace.entity_id = CASE WHEN local_entities.entity_type = 'workspaces'
+      THEN local_entities.entity_id ELSE local_entities.workspace_id END
+    AND CASE WHEN json_valid(workspace.payload) THEN COALESCE(
+      json_extract(workspace.payload, '$.data_mode'),
+      json_extract(workspace.payload, '$.dataMode')
+    ) END = 'hybrid'
+)`;
+
 async function ensureCurrentWorkspaceColumn(connection: SqliteConnection) {
   const columns = await connection.select<Array<{ name: string }>>(
     "PRAGMA table_info(local_entities)",
@@ -351,6 +363,7 @@ async function ensureCurrentWorkspaceColumn(connection: SqliteConnection) {
     SET current_workspace = workspace_id
     WHERE entity_type = 'profiles'
       AND current_workspace IS NULL
+      AND ${activeSqliteEntityScope}
   `);
   await connection.execute(`
     CREATE INDEX IF NOT EXISTS idx_local_entities_current_workspace
@@ -427,7 +440,7 @@ async function purgeRetiredModuleEntities(connection: SqliteConnection) {
       'payment_transactions',
       'payment_account_movements',
       'payment_account_balances'
-    )
+    ) AND ${activeSqliteEntityScope}
   `);
   const timestamp = new Date().toISOString();
   const parsePayload = (row: StoredEntityRow) => {
@@ -556,22 +569,25 @@ async function purgeRetiredModuleEntities(connection: SqliteConnection) {
     );
   }
   await connection.execute(
-    'DELETE FROM local_entities WHERE entity_type = $1',
+    `DELETE FROM local_entities WHERE entity_type = $1 AND ${activeSqliteEntityScope}`,
     ['travel_agency_sales'],
   );
 }
 
 async function purgeRetiredOperationalEntities(connection: SqliteConnection) {
   await connection.execute(
-    "UPDATE local_entities SET payload = json_remove(payload, '$.courierDeliveryFee', '$.courier_delivery_fee') WHERE entity_type = 'agents' AND (json_type(payload, '$.courierDeliveryFee') IS NOT NULL OR json_type(payload, '$.courier_delivery_fee') IS NOT NULL)",
+    `UPDATE local_entities SET payload = json_remove(payload, '$.courierDeliveryFee', '$.courier_delivery_fee')
+     WHERE entity_type = 'agents' AND ${activeSqliteEntityScope}
+       AND (json_type(payload, '$.courierDeliveryFee') IS NOT NULL OR json_type(payload, '$.courier_delivery_fee') IS NOT NULL)`,
   );
   for (const entityType of RETIRED_ENTITY_TYPES) {
     await connection.execute(
-      'DELETE FROM local_entities WHERE entity_type = $1',
+      `DELETE FROM local_entities WHERE entity_type = $1 AND ${activeSqliteEntityScope}`,
       [entityType],
     );
     await connection.execute(
-      "DELETE FROM local_entities WHERE entity_type IN ('offline_mutations', 'syncQueue') AND json_extract(payload, '$.entityType') = $1",
+      `DELETE FROM local_entities WHERE entity_type IN ('offline_mutations', 'syncQueue')
+       AND ${activeSqliteEntityScope} AND json_extract(payload, '$.entityType') = $1`,
       [entityType],
     );
   }
@@ -609,13 +625,6 @@ export function setLocalModeSqliteConnectionForTests(
   hydratedWorkspaces.clear();
   sqlitePromise = connection ? Promise.resolve(connection) : null;
   sqliteWriteQueue = Promise.resolve();
-}
-
-function isSqliteMirrorEnabled(workspaceId?: string | null) {
-  if (isTauri() || testConnectionOverride !== undefined) {
-    return shouldMirrorToSqlite(workspaceId);
-  }
-  return isStrictLocalWorkspaceMode(workspaceId);
 }
 
 function isMirroredTableName(
@@ -1040,6 +1049,7 @@ async function readCacheRowsForWorkspace(
 }
 
 export async function seedWorkspaceFromDexie(cacheDb: Dexie, workspaceId: string) {
+  if (!isStrictLocalWorkspaceMode(workspaceId) && !isHybridWorkspaceMode(workspaceId)) return;
   for (const tableName of LOCAL_MODE_SQLITE_TABLES) {
     const rows = await readCacheRowsForWorkspace(
       cacheDb,
@@ -1048,7 +1058,9 @@ export async function seedWorkspaceFromDexie(cacheDb: Dexie, workspaceId: string
     );
 
     for (const row of rows) {
-      await persistEntity(cacheDb, tableName, row as Record<string, unknown>);
+      await persistEntity(cacheDb, tableName, row as Record<string, unknown>, {
+        snapshotWorkspaceId: workspaceId,
+      });
     }
   }
 }
@@ -1090,7 +1102,7 @@ async function getStoredWorkspaceRowCount(
 
 /**
  * Preserve cache rows when a new table is added to the SQLite mirror after a
- * hybrid workspace already exists. Without this bridge, hydration would clear
+ * Local workspace already exists. Without this bridge, hydration would clear
  * that newly supported Dexie table before its first SQLite seed.
  */
 async function seedMissingMirrorTablesFromDexie(
@@ -1241,6 +1253,7 @@ async function persistEntity(
     connection?: SqliteConnection;
     authority?: boolean;
     workspaceId?: string | null;
+    snapshotWorkspaceId?: string;
   } = {},
 ) {
   const entityId = getEntityId(tableName, row);
@@ -1254,14 +1267,8 @@ async function persistEntity(
     && typeof row.currentWorkspaceId === "string"
     ? row.currentWorkspaceId
     : workspaceId;
-  const shouldPersist =
-    tableName === "workspaces"
-      ? row.data_mode === "local" ||
-        row.data_mode === "hybrid" ||
-        (workspaceId ? isSqliteMirrorEnabled(workspaceId) : false)
-      : mirrorWorkspaceId
-        ? isSqliteMirrorEnabled(mirrorWorkspaceId)
-        : false;
+  const shouldPersist = isAuthoritativeLocalSqliteMutation({ type: "upsert", tableName, row, workspaceId })
+    || (mirrorWorkspaceId === options.snapshotWorkspaceId && isHybridWorkspaceMode(options.snapshotWorkspaceId));
 
   if (!shouldPersist) {
     return;
@@ -1399,20 +1406,7 @@ async function deleteEntity(
 
   const workspaceId = options.workspaceId ??
     await resolveWorkspaceId(cacheDb, tableName, row);
-  const mirrorWorkspaceId = tableName === "profiles"
-    && typeof row.currentWorkspaceId === "string"
-    ? row.currentWorkspaceId
-    : workspaceId;
-  const shouldDelete =
-    tableName === "workspaces"
-      ? row.data_mode === "local" ||
-        row.data_mode === "hybrid" ||
-        (workspaceId ? isSqliteMirrorEnabled(workspaceId) : false)
-      : mirrorWorkspaceId
-        ? isSqliteMirrorEnabled(mirrorWorkspaceId)
-        : false;
-
-  if (!shouldDelete) {
+  if (!isAuthoritativeLocalSqliteMutation({ type: "delete", tableName, row, workspaceId })) {
     return;
   }
 
@@ -1448,14 +1442,15 @@ async function deleteEntity(
   }
 }
 
-function isAuthoritativeLocalMutation(
+export function isAuthoritativeLocalSqliteMutation(
   mutation: LocalModeSqliteMutation,
 ) {
   const { tableName, row } = mutation;
   if (tableName === "workspaces") {
     const workspaceId = getEntityId(tableName, row);
-    return row.data_mode === "local" ||
-      (workspaceId ? isStrictLocalWorkspaceMode(workspaceId) : false);
+    return typeof row.data_mode === "string"
+      ? row.data_mode === "local"
+      : isStrictLocalWorkspaceMode(workspaceId);
   }
 
   const workspaceId = tableName === "profiles" &&
@@ -1473,18 +1468,7 @@ export async function commitLocalModeSqliteMutations(
     return;
   }
 
-  const authoritativeMutations: LocalModeSqliteMutation[] = [];
-  // A Hybrid offline operation journals its outbox and complete projection in
-  // one SQLite transaction before Dexie reports success. Supabase authority is
-  // unchanged; startup hydration can recover a crash between the two stores.
-  const durableHybridScopes = new Set(mutations.filter(mutation => mutation.tableName === 'offline_mutations'
-    && mutation.row.entityType === 'stock_operations' && mutation.workspaceId && isHybridWorkspaceMode(mutation.workspaceId))
-    .map(mutation => mutation.workspaceId));
-  for (const mutation of mutations) {
-    if (isAuthoritativeLocalMutation(mutation) || durableHybridScopes.has(mutation.workspaceId)) {
-      authoritativeMutations.push(mutation);
-    }
-  }
+  const authoritativeMutations = mutations.filter(isAuthoritativeLocalSqliteMutation);
 
   if (authoritativeMutations.length === 0) {
     return;
@@ -1524,7 +1508,7 @@ export async function hydrateLocalModeCacheFromSqlite(
   cacheDb: Dexie,
   workspaceId?: string | null,
 ) {
-  if (!workspaceId || !isSqliteMirrorEnabled(workspaceId) || !isSupported()) {
+  if (!workspaceId || !isStrictLocalWorkspaceMode(workspaceId) || !isSupported()) {
     return;
   }
 
@@ -1708,8 +1692,8 @@ export async function hydrateLocalModeCacheFromSqlite(
   return task;
 }
 
-export async function readLocalProfileWorkspaceState(userId: string) {
-  if (!userId || !isSupported()) {
+export async function readLocalProfileWorkspaceState(userId: string, workspaceId: string) {
+  if (!userId || !isStrictLocalWorkspaceMode(workspaceId) || !isSupported()) {
     return null;
   }
 
@@ -1723,9 +1707,10 @@ export async function readLocalProfileWorkspaceState(userId: string) {
       SELECT entity_type, entity_id, workspace_id, current_workspace, payload, updated_at
       FROM local_entities
       WHERE entity_type = 'profiles' AND entity_id = $1
+        AND COALESCE(NULLIF(current_workspace, ''), json_extract(payload, '$.currentWorkspaceId'), workspace_id) = $2
       LIMIT 1
     `,
-    [userId],
+    [userId, workspaceId],
   );
   const row = rows[0];
   if (!row) {
@@ -1739,17 +1724,18 @@ export async function readLocalProfileWorkspaceState(userId: string) {
     || (typeof payload.currentWorkspaceId === "string" ? payload.currentWorkspaceId : null)
     || sourceWorkspaceId;
 
-  if (!sourceWorkspaceId || !currentWorkspaceId) {
+  if (!sourceWorkspaceId || currentWorkspaceId !== workspaceId) {
     return null;
   }
 
   return { sourceWorkspaceId, currentWorkspaceId };
 }
 
-export function queueLocalModeSqliteUpsert(
+function queueLocalModeSqliteMutation(
   cacheDb: Dexie,
   tableName: string,
   row: Record<string, unknown>,
+  type: LocalModeSqliteMutation["type"],
 ) {
   if (
     !isSupported() ||
@@ -1759,22 +1745,27 @@ export function queueLocalModeSqliteUpsert(
     return;
   }
 
-  void enqueueWrite(async () => {
-    const workspaceId = tableName === "profiles" &&
-        typeof row.currentWorkspaceId === "string"
-      ? row.currentWorkspaceId
-      : await resolveWorkspaceId(cacheDb, tableName, row);
+  void (async () => {
+    const workspaceId = await resolveWorkspaceId(cacheDb, tableName, row);
     const mutation: LocalModeSqliteMutation = {
-      type: "upsert",
+      type,
       tableName,
       row,
       workspaceId,
     };
-    if (isAuthoritativeLocalMutation(mutation)) {
+    if (!isAuthoritativeLocalSqliteMutation(mutation)) {
       return;
     }
-    await persistEntity(cacheDb, tableName, row);
+    await enqueueWrite(() => type === "upsert"
+      ? persistEntity(cacheDb, tableName, row, { workspaceId })
+      : deleteEntity(cacheDb, tableName, row, { workspaceId }));
+  })().catch((error) => {
+    console.error("[LocalModeSQLite] Failed to resolve mutation scope:", error);
   });
+}
+
+export function queueLocalModeSqliteUpsert(cacheDb: Dexie, tableName: string, row: Record<string, unknown>) {
+  queueLocalModeSqliteMutation(cacheDb, tableName, row, "upsert");
 }
 
 export function queueLocalModeSqliteDelete(
@@ -1782,30 +1773,7 @@ export function queueLocalModeSqliteDelete(
   tableName: string,
   row: Record<string, unknown>,
 ) {
-  if (
-    !isSupported() ||
-    mirroringPauseDepth > 0 ||
-    !isMirroredTableName(tableName)
-  ) {
-    return;
-  }
-
-  void enqueueWrite(async () => {
-    const workspaceId = tableName === "profiles" &&
-        typeof row.currentWorkspaceId === "string"
-      ? row.currentWorkspaceId
-      : await resolveWorkspaceId(cacheDb, tableName, row);
-    const mutation: LocalModeSqliteMutation = {
-      type: "delete",
-      tableName,
-      row,
-      workspaceId,
-    };
-    if (isAuthoritativeLocalMutation(mutation)) {
-      return;
-    }
-    await deleteEntity(cacheDb, tableName, row);
-  });
+  queueLocalModeSqliteMutation(cacheDb, tableName, row, "delete");
 }
 
 export async function clearWorkspaceSqliteData(workspaceId: string) {

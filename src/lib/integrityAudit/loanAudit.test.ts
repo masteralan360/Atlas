@@ -127,19 +127,16 @@ describe('Loan transaction integrity reconciliation', () => {
     expect(failures(value).map(row => row.code)).toContain('LOAN_ORIGINATION_AMOUNT_MISMATCH')
   })
 
-  it('keeps Hybrid mirror mismatches separate and exposes loan details in the JSON snapshot', async () => {
-    const source = graph()
-    const mirror = graph()
-    mirror.loan!.balanceAmount = 75
-    vi.mocked(resolveLoanTransactionGraph).mockImplementation(async (_workspace, _loan, target) => target === 'supabase' ? source : mirror)
+  it('audits Hybrid loans against Supabase and exposes the result in the JSON snapshot', async () => {
+    vi.mocked(resolveLoanTransactionGraph).mockResolvedValue(graph())
     const result = await runLoanIntegrityAudit(workspaceId, loanId, 'hybrid')
     expect(result.integrityStatus).toBe('PASS')
-    expect(result.mirrorStatus).toBe('WARNING')
-    expect(result.checks).toContainEqual(expect.objectContaining({ category: 'mirror', code: 'SQLITE_MIRROR_FIELD_MISMATCH', entityType: 'loan.balanceAmount', status: 'WARNING', severity: 'warning' }))
+    expect(result.mirrorStatus).toBeNull()
+    expect(resolveLoanTransactionGraph).toHaveBeenCalledExactlyOnceWith(workspaceId, loanId, 'supabase')
     expect(buildIntegrityAuditModel(result)).toMatchObject({
       transaction: { type: 'loan', id: loanId, number: 'LN-00001', status: 'active', currency: 'usd' },
       expected: { totalPaidAmount: 20, balanceAmount: 80 },
-      summary: { integrityStatus: 'PASS', mirrorStatus: 'WARNING' }
+      summary: { integrityStatus: 'PASS', mirrorStatus: null }
     })
   })
 

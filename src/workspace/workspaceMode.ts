@@ -152,6 +152,5 @@ export function isStrictLocalWorkspaceMode(workspaceId?: string | null) {
 }
 
 export function shouldMirrorToSqlite(workspaceId?: string | null) {
-    const mode = getWorkspaceDataMode(workspaceId)
-    return mode === 'local' || mode === 'hybrid'
+    return isStrictLocalWorkspaceMode(workspaceId)
 }

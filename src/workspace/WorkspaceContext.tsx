@@ -622,9 +622,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             updatedAt: timestamp
         })
 
-        // Important: If we are in local/hybrid mode, we MUST keep our local logo_url
-        // as the source of truth, even if fetchFeatures later tries to sync from Supabase.
-        if (nextFeatures.data_mode === 'local' || nextFeatures.data_mode === 'hybrid') {
+        if (nextFeatures.data_mode === 'local') {
             const { hydrateLocalModeCacheFromSqlite } = await import('@/local-db/localModeSqlite')
             await hydrateLocalModeCacheFromSqlite(db, workspaceId)
         }
@@ -1702,24 +1700,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             updateUser({ workspaceMode: newMode })
 
             if (newMode === 'hybrid') {
-                // Cloud → Hybrid: seed SQLite from Dexie cache, then hydrate
-                const { seedWorkspaceFromDexie, hydrateLocalModeCacheFromSqlite } = await import('@/local-db/localModeSqlite')
-                await seedWorkspaceFromDexie(db, workspaceId)
-                await hydrateLocalModeCacheFromSqlite(db, workspaceId)
-
                 try {
                     const { fetchCachedCustomTemplates } = await import('@/lib/cachedCustomTemplates')
                     await fetchCachedCustomTemplates(workspaceId)
-                } catch (customTemplateSeedError) {
-                    console.warn(
-                        '[Workspace] Custom templates will be mirrored on the next successful refresh:',
-                        customTemplateSeedError
-                    )
+                } catch (cacheError) {
+                    console.warn('[Workspace] Failed to refresh the offline template cache:', cacheError)
                 }
-            } else {
-                // Hybrid → Cloud: abandon SQLite data
-                const { clearWorkspaceSqliteData } = await import('@/local-db/localModeSqlite')
-                await clearWorkspaceSqliteData(workspaceId)
             }
 
             return { error: null }

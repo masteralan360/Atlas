@@ -737,7 +737,7 @@ export function Layout({ children }: LayoutProps) {
 
   useEffect(() => {
     const workspaceId = user?.workspaceId
-    if (!workspaceId) return
+    if (!workspaceId || loadedWorkspaceId !== workspaceId || features.data_mode !== 'local') return
 
     let isActive = true
     void import('@/local-db/sqliteBackup').then(({ startR2BackupInterval }) => {
@@ -750,7 +750,7 @@ export function Layout({ children }: LayoutProps) {
         stopR2BackupInterval()
       })
     }
-  }, [user?.workspaceId])
+  }, [features.data_mode, loadedWorkspaceId, user?.workspaceId])
 
   useEffect(() => {
     if (

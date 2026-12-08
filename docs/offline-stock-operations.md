@@ -1,6 +1,6 @@
 # Offline stock changes in Cloud and Hybrid
 
-Cloud and Hybrid stock workflows can save offline. Supabase remains authoritative. The client executes the existing local business workflow inside a transaction that also records one immutable `stock_operations` command. Hybrid additionally journals that transaction’s projection and outbox to SQLite before acknowledging success. Local mode retains its existing SQLite authority and creates no Cloud command.
+Cloud and Hybrid stock workflows can save offline. Supabase remains authoritative. The client uses a single Dexie transaction to persist the local business changes and one immutable `stock_operations` command. Local mode retains its existing SQLite authority and creates no Cloud command.
 
 The entry points cover POS and Instant POS checkout, stock adjustments and physical counts, transfers and selected batches, sales-order lifecycles and returns, purchase receipts, financed-order activation/cancellation, initial product stock and product/storage deletion, and batch maintenance. Existing storage access, service access, minimum prices, credit limits, payment/account selection, reservation protection, and stock constraints still apply.
 
@@ -39,7 +39,7 @@ Post-deployment checks confirmed receipt RLS, client read-only privileges, restr
 
 The focused suites exercise transaction rollback, reopen, relative replay on newer stock, lost responses and immutable IDs, actor/workspace isolation, receipt permissions and inventory RLS, hidden reservations with competing operations, canonical order/receipt/transfer routing, exact refund rollback, generated child IDs, dependent revision mapping, and count cancellation fencing. Cloud/Hybrid client cases cover checkout with selected accounts, financed Quick Orders, fractional batch transfers, and exchanges. Follow-up tests cover restart/retry and scope isolation.
 
-Hybrid journal tests use the existing SQLite connection test adapter to verify commit ordering and Dexie rollback; they do not simulate a native filesystem power failure. PostgreSQL tests run the new migration in PGlite with selected canonical RPC fixtures, and reservation tests use the actual reservation migration. They do not replace a hosted Supabase acceptance run against the entire production schema.
+Hybrid tests verify that Dexie restores pending stock changes and commands after reopening, rolls them back together on transaction failure, and never calls the SQLite test adapter. PostgreSQL tests run the migration in PGlite with selected canonical RPC fixtures, and reservation tests use the actual reservation migration. Hosted Supabase acceptance across the entire production schema requires a separate run.
 
 The actual review component was checked at desktop and 390px widths, including Kurdish RTL, immediate retry disabling, and prevention of closing while processing. Disposable browser fixtures and screenshots are under the ignored `.atlas-test-runs/offline-stock-ui/` folder.
 

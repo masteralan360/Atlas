@@ -18,6 +18,7 @@ import { setActiveBusinessUser, setActiveBusinessWorkspace } from '@/lib/network
 import { clearWorkspaceCache } from '@/workspace/workspaceCache'
 import {
   clearWorkspaceModeSnapshot,
+  isStrictLocalWorkspaceMode,
   normalizeWorkspaceDataMode,
   writeWorkspaceModeSnapshot
 } from '@/workspace/workspaceMode'
@@ -214,6 +215,17 @@ function getActiveLocalAccountKey(workspaceId: string) {
 
 function readActiveLocalAccountId(workspaceId: string) {
   return localStorage.getItem(getActiveLocalAccountKey(workspaceId))
+}
+
+function findBoundLocalWorkspace(userId: string) {
+  const workspaceIds: string[] = []
+  for (let index = 0; index < localStorage.length; index += 1) {
+    const key = localStorage.key(index)
+    if (!key?.startsWith(ACTIVE_LOCAL_ACCOUNT_PREFIX) || localStorage.getItem(key) !== userId) continue
+    const workspaceId = key.slice(ACTIVE_LOCAL_ACCOUNT_PREFIX.length)
+    if (isStrictLocalWorkspaceMode(workspaceId)) workspaceIds.push(workspaceId)
+  }
+  return workspaceIds.length === 1 ? workspaceIds[0] : null
 }
 
 function writeActiveLocalAccountId(workspaceId: string, userId: string) {
@@ -486,11 +498,14 @@ async function enrichUser(parsedUser: AuthUser): Promise<AuthUser> {
 
   if (!profileBootstrapCompleted && !canonicalWorkspaceId) {
     try {
-      const { readLocalProfileWorkspaceState } = await import('@/local-db/localModeSqlite')
-      const localWorkspaceState = await readLocalProfileWorkspaceState(parsedUser.id)
-      if (localWorkspaceState) {
-        sourceWorkspaceId = localWorkspaceState.sourceWorkspaceId
-        canonicalWorkspaceId = localWorkspaceState.currentWorkspaceId
+      const boundLocalWorkspace = findBoundLocalWorkspace(parsedUser.id)
+      if (boundLocalWorkspace) {
+        const { readLocalProfileWorkspaceState } = await import('@/local-db/localModeSqlite')
+        const localWorkspaceState = await readLocalProfileWorkspaceState(parsedUser.id, boundLocalWorkspace)
+        if (localWorkspaceState) {
+          sourceWorkspaceId = localWorkspaceState.sourceWorkspaceId
+          canonicalWorkspaceId = localWorkspaceState.currentWorkspaceId
+        }
       }
     } catch (error) {
       console.warn('[Auth] Failed to recover workspace state from local SQLite:', error)
@@ -556,7 +571,7 @@ async function enrichUser(parsedUser: AuthUser): Promise<AuthUser> {
         workspaceId: parsedUser.workspaceId,
         dataMode: parsedUser.workspaceMode
       })
-      if (parsedUser.workspaceMode === 'local' || parsedUser.workspaceMode === 'hybrid') {
+      if (parsedUser.workspaceMode === 'local') {
         const { hydrateLocalModeCacheFromSqlite } = await import('@/local-db/localModeSqlite')
         await hydrateLocalModeCacheFromSqlite(db, parsedUser.workspaceId)
         startLocalWorkspaceBackups(parsedUser.workspaceId)
@@ -578,7 +593,7 @@ async function enrichUser(parsedUser: AuthUser): Promise<AuthUser> {
       workspaceId: parsedUser.workspaceId,
       dataMode: parsedUser.workspaceMode
     })
-    if (parsedUser.workspaceMode === 'local' || parsedUser.workspaceMode === 'hybrid') {
+    if (parsedUser.workspaceMode === 'local') {
       const { hydrateLocalModeCacheFromSqlite } = await import('@/local-db/localModeSqlite')
       await hydrateLocalModeCacheFromSqlite(db, parsedUser.workspaceId)
       startLocalWorkspaceBackups(parsedUser.workspaceId)

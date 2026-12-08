@@ -122,17 +122,17 @@ export const SALES_ORDER_SCENARIO_CATALOG = Object.freeze([
   },
   {
     id: 'SO-HYB-008',
-    name: 'Native Hybrid mirror and restart recovery',
+    name: 'Desktop Hybrid offline restart recovery',
     titleKey: 'devTesting.salesOrderHybrid.scenarioNames.nativeHybrid',
     descriptionKey: 'devTesting.salesOrderHybrid.scenarioDescriptions.nativeHybrid',
     domain: 'sales-order',
-    coverage: ['hybrid-native', 'sqlite', 'restart-recovery'],
+    coverage: ['hybrid-native', 'indexeddb', 'restart-recovery'],
     requiredCapabilities: ['desktopHybridRuntime'],
-    prerequisites: ['Atlas desktop runtime with Hybrid SQLite mirror and restart controls'],
+    prerequisites: ['Atlas desktop runtime with an offline Hybrid workspace and restart controls'],
     dimensions: { actions: ['disconnect', 'sync', 'restart', 'reconcile'] },
     expectedUi: ['Exercise the desktop runtime and reopen the application after a controlled interruption'],
-    expectedEffects: ['Native SQLite, Dexie, and Supabase converge after recovery'],
-    assertions: ['Native mirror and restart recovery are independently inspected'],
+    expectedEffects: ['Dexie restores pending work after restart and reconciles it after Supabase accepts it'],
+    assertions: ['Pending changes survive a desktop restart and replay without SQLite calls'],
     execution: 'unsupported'
   }
 ])
@@ -232,7 +232,7 @@ export function buildSalesOrderHybridScenarioPlan(capabilities, { nativeDesktopV
         'customer-product-unlink', 'completion-fulfillment', 'approval-rejection', 'quantity-boundaries', 'discounts',
         'payment-account-optional', 'payment-reversals', 'role-restrictions', 'plan-entitlements',
         'alternate-uom', 'currency-conversion', 'payment-ledger', 'financing', 'returns-refunds',
-        'approval-roles', 'failed-request-retry', 'lost-response-recovery', 'native-sqlite', 'desktop-restart'
+        'approval-roles', 'failed-request-retry', 'lost-response-recovery', 'desktop-sqlite-isolation', 'desktop-restart'
       ]
     }
   }
