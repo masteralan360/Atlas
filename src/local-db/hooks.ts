@@ -4,7 +4,9 @@ import { hasPendingOfflineStockOperations, needsOfflineStockOperation, runOfflin
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Dexie from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
+import { useQuery } from '@tanstack/react-query'
 import { useViewOwnRecordScope, type ViewOwnRecordScope } from '@/permissions/useViewOwnRecordScope'
+import { useOptionalWorkspacePermissions } from '@/permissions/workspacePermissionsState'
 import i18n from '@/i18n/config'
 import { queryClient } from '@/query/queryClient'
 import { queryKeys } from '@/query/queryKeys'
@@ -98,6 +100,7 @@ import { fetchAccessibleServiceIds, useServiceAccessIds } from './serviceAccess'
 import { getPosServiceDisplayName } from '@/lib/posServiceName'
 import { generateId, toSnakeCase, toCamelCase } from '@/lib/utils'
 import { supabase } from '@/auth/supabase'
+import { useOptionalAuth } from '@/auth/AuthContext'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getActiveBusinessUserId, isOnline } from '@/lib/network'
 import {
@@ -6259,28 +6262,104 @@ export function useLoans(workspaceId: string | undefined, options: UseLoansOptio
     return useLiveCollection(loans, Boolean(workspaceId) && loans === undefined)
 }
 
-export function useLoan(loanId: string | undefined) {
+function useCachedLoan(loanId: string | undefined, workspaceId?: string, verifiedOnline = false) {
     const loansViewOwnScope = useViewOwnRecordScope('loans.view_own')
     const installmentsViewOwnScope = useViewOwnRecordScope('installments.view_own')
 
-    return useLiveQuery(async () => {
-        if (!loanId) return undefined
+    const loan = useLiveQuery(async () => {
+        if (!loanId) return null
         const loan = await db.loans.get(loanId)
-        if (!loan || !isLoanVisibleInLocalCache(loan, loansViewOwnScope, installmentsViewOwnScope)) {
-            return undefined
+        if (!loan || (workspaceId && loan.workspaceId !== workspaceId) || loan.isDeleted
+            || !isLoanVisibleInLocalCache(loan, loansViewOwnScope, installmentsViewOwnScope)) {
+            return null
         }
-        if (loan.linkedPartyType === 'business_partner'
+        if (!(verifiedOnline && loan.syncStatus === 'synced') && loan.linkedPartyType === 'business_partner'
             && !await canAccessBusinessPartnerInLocalCache(loan.workspaceId, loan.linkedPartyId, 'customer')) {
-            return undefined
+            return null
         }
         return loan
     }, [
+        workspaceId,
         loanId,
+        verifiedOnline,
         loansViewOwnScope.isRestricted,
         loansViewOwnScope.userId,
         installmentsViewOwnScope.isRestricted,
         installmentsViewOwnScope.userId,
     ])
+    if (loan && (loan.id !== loanId || (workspaceId && loan.workspaceId !== workspaceId)
+        || !isLoanVisibleInLocalCache(loan, loansViewOwnScope, installmentsViewOwnScope))) return undefined
+    return loan
+}
+
+export function useLoan(loanId: string | undefined, workspaceId?: string) {
+    return useLoanDetails(workspaceId ?? '', loanId ?? '').loan ?? undefined
+}
+
+async function refreshLoanDetails(workspaceId: string, loanId: string, signal: AbortSignal) {
+    const fetchStartedAt = new Date().toISOString()
+    const { data, error } = await runSupabaseAction('loans.details', () =>
+        getSupabaseClientForTable('loans').from(getSupabaseRemoteTableName('loans'))
+            .select('*')
+            .eq('workspace_id', workspaceId)
+            .eq('id', loanId)
+            .eq('is_deleted', false)
+            .maybeSingle(),
+        { signal, platform: 'all' },
+    )
+    signal.throwIfAborted()
+    if (error) throw normalizeSupabaseActionError(error)
+    if (!data) return false
+
+    const row = toCamelCase(data) as unknown as Loan
+    if (row.workspaceId !== workspaceId || row.id !== loanId || row.isDeleted || !Number.isFinite(row.balanceAmount)) {
+        throw new Error('Invalid loan details')
+    }
+    if (!await canReconcileCloudWorkspaceData(workspaceId)) return false
+
+    await db.transaction('rw', db.loans, async () => {
+        const cached = await db.loans.get(loanId)
+        signal.throwIfAborted()
+        if (cached && cached.workspaceId !== workspaceId) throw new Error('Loan belongs to another workspace')
+        if (!isLocalHydrationRowNewer(
+            cached as unknown as Record<string, unknown> | undefined,
+            row as unknown as Record<string, unknown>,
+            fetchStartedAt,
+        )) {
+            await db.loans.put({ ...row, syncStatus: 'synced', lastSyncedAt: new Date().toISOString() })
+        }
+    })
+    return true
+}
+
+export function useLoanDetails(workspaceId: string, loanId: string) {
+    const online = useNetworkStatus()
+    const auth = useOptionalAuth()
+    const permissions = useOptionalWorkspacePermissions()
+    const viewer = auth?.user
+    const usesCloudData = shouldUseCloudBusinessData(workspaceId)
+    const readOnline = Boolean(online && usesCloudData && loanId && viewer?.id && viewer.workspaceId === workspaceId)
+    const remote = useQuery({
+        queryKey: queryKeys.loans.detail(workspaceId, loanId, {
+            userId: viewer?.id,
+            role: viewer?.role,
+            permissions: permissions?.permissionKeys,
+        }),
+        queryFn: ({ signal }) => refreshLoanDetails(workspaceId, loanId, signal),
+        enabled: readOnline,
+    })
+    // The scoped server read also checks linked-partner visibility, including
+    // on direct links whose partner has not been cached on this device yet.
+    const cachedLoan = useCachedLoan(loanId, workspaceId, readOnline && remote.data === true && !remote.isError)
+    const pending = cachedLoan?.syncStatus === 'pending' || cachedLoan?.syncStatus === 'conflict'
+    const loan = readOnline && remote.data === false && !pending ? null : cachedLoan
+    return {
+        loan,
+        isLoading: !loan && (cachedLoan === undefined || (readOnline && remote.isFetching)),
+        isCached: Boolean(loan && usesCloudData && (!readOnline || remote.isFetching || remote.isError || remote.data !== true || pending)),
+        failed: readOnline && remote.isError,
+        retry: remote.refetch,
+    }
 }
 
 export function useLoanBySaleId(saleId: string | undefined, workspaceId?: string) {

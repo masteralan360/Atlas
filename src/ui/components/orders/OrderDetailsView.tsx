@@ -312,7 +312,7 @@ export function OrderDetailsView({ workspaceId, orderId }: { workspaceId: string
     const salesOrderReturns = useSalesOrderReturns(orderId, workspaceId)
     const salesOrderReturnItems = useSalesOrderReturnItems(orderId, workspaceId)
     const linkedLoanId = salesOrder?.linkedLoanId || purchaseOrder?.linkedLoanId || undefined
-    const linkedLoan = useLoan(linkedLoanId)
+    const linkedLoan = useLoan(linkedLoanId, workspaceId)
     const loanInstallments = useLoanInstallments(linkedLoanId, workspaceId)
     const legacyInstallments = useOrderInstallments(orderId, workspaceId)
     const installments = linkedLoanId

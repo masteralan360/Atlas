@@ -7569,6 +7569,9 @@
       "paymentReversed": "Repayment reversed successfully.",
       "paymentReverseFailed": "Unable to reverse this repayment. Refresh the loan and try again.",
       "loanNotFound": "Loan not found.",
+      "installmentNotFound": "This installment is no longer available.",
+      "detailsLoadFailed": "Could not load loan details. Try again.",
+      "cachedDetails": "Showing loan details saved on this device. They may be out of date.",
       "borrowerSavedAsPartner": "Borrower saved as business partner and linked to loan",
       "borrowerSavePartnerFailed": "Failed to save borrower as business partner"
     }

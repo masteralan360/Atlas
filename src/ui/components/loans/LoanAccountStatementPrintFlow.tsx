@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useState } from 'react'
+import { Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import type { Loan, LoanPayment } from '@/local-db'
@@ -16,6 +17,7 @@ import type { PartnerAccountStatementPeriod } from '@/lib/partnerAccountStatemen
 import type { TemplatePreview } from '@/lib/printPreviewEditorStore'
 import type { PrintFormat } from '@/services/pdfGenerator'
 import type { WorkspaceFeatures } from '@/workspace'
+import { AppDialog, AppDialogBody, AppDialogContent, AppDialogFooter, AppDialogHeader, AppDialogTitle, Button } from '@/ui/components'
 import { PrintFlow } from '@/ui/components/PrintFlow'
 import { LoanAccountStatementPaymentPickerDialog } from './LoanAccountStatementPaymentPickerDialog'
 
@@ -45,9 +47,15 @@ export function LoanAccountStatementPrintFlow({
 }: LoanAccountStatementPrintFlowProps) {
     const { t, i18n } = useTranslation()
     const linkedPartnerId = loan?.linkedPartyType === 'business_partner' ? loan.linkedPartyId || undefined : undefined
-    const { partner, statementData } = usePartnerAccountStatement(workspaceId, linkedPartnerId, ALL_TIME_PERIOD)
     const [selectedPaymentId, setSelectedPaymentId] = useState<string | null>(null)
     const [previewOpen, setPreviewOpen] = useState(false)
+    const statementRequested = Boolean(linkedPartnerId && (paymentPickerOpen || previewOpen))
+    const { partner, statementData, isStatementDataLoading, isRefreshing, refreshError, retryLiveRefresh } = usePartnerAccountStatement(
+        statementRequested ? workspaceId : undefined,
+        statementRequested ? linkedPartnerId : undefined,
+        ALL_TIME_PERIOD,
+    )
+    const statementLoading = !refreshError && (isStatementDataLoading || isRefreshing)
     const printLang = features.print_lang && features.print_lang !== 'auto' ? features.print_lang : i18n.language
     const activePayments = useMemo(() => payments.filter((payment) => !payment.isDeleted), [payments])
     const selectedPayment = useMemo(() => activePayments.find((payment) => payment.id === selectedPaymentId) || null, [activePayments, selectedPaymentId])
@@ -125,7 +133,26 @@ export function LoanAccountStatementPrintFlow({
                         label: t('loans.accountStatement.title')
                     }}
                 />
-            ) : null}
+            ) : previewOpen && (
+                <AppDialog open={previewOpen} onOpenChange={setPreviewOpen}>
+                    <AppDialogContent className="max-w-2xl">
+                        <AppDialogHeader>
+                            <AppDialogTitle>{t('loans.accountStatement.title')}</AppDialogTitle>
+                        </AppDialogHeader>
+                        <AppDialogBody>
+                            {statementLoading ? (
+                                <div role="status" className="flex items-center justify-center gap-2 py-6 text-muted-foreground">
+                                    <Loader2 className="size-4 animate-spin" aria-hidden="true" />{t('common.loading')}
+                                </div>
+                            ) : <p role="alert">{t('loans.accountStatement.notReady')}</p>}
+                        </AppDialogBody>
+                        <AppDialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setPreviewOpen(false)}>{t('common.cancel')}</Button>
+                            {refreshError && <Button type="button" onClick={retryLiveRefresh}>{t('common.retry')}</Button>}
+                        </AppDialogFooter>
+                    </AppDialogContent>
+                </AppDialog>
+            )}
         </>
     )
 }

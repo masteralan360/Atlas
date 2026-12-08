@@ -5636,6 +5636,9 @@
       "paymentReversed": "تم عكس السداد بنجاح.",
       "paymentReverseFailed": "تعذر عكس هذا السداد. حدّث القرض وحاول مرة أخرى.",
       "loanNotFound": "لم يتم العثور على القرض.",
+      "installmentNotFound": "هذا القسط لم يعد متاحًا.",
+      "detailsLoadFailed": "تعذّر تحميل تفاصيل القرض. حاول مرة أخرى.",
+      "cachedDetails": "تُعرض تفاصيل القرض المحفوظة على هذا الجهاز. قد تكون قديمة.",
       "borrowerSavedAsPartner": "تم حفظ المقترض كشريك أعمال وربطه بالقرض",
       "borrowerSavePartnerFailed": "فشل في حفظ المقترض كشريك أعمال"
     }

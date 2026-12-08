@@ -11,6 +11,12 @@ import type {
 } from '@/local-db/beauty3AppointmentReminders'
 
 export const queryKeys = {
+  loans: {
+    detail: (workspaceId: string, loanId: string, viewer: { userId?: string; role?: string; permissions?: readonly string[] }) => [
+      'atlas', 'workspace', workspaceId, 'loans', 'detail', loanId, viewer.userId ?? null, viewer.role ?? null,
+      [...(viewer.permissions ?? [])].sort(),
+    ] as const,
+  },
   sivaPublicVisit: {
     configuration: (workspaceId: string) => [
       'atlas', 'public', 'siva-visit', workspaceId, 'configuration',

@@ -8,7 +8,7 @@ import { useWorkspacePermissions } from '@/permissions'
 import { db } from '@/local-db/database'
 import {
     useLoans,
-    useLoan,
+    useLoanDetails,
     useLoanInstallments,
     useLoanPayments,
     useLoanSettlementTransactions,
@@ -82,7 +82,7 @@ import {
   TabsList,
   TabsTrigger,
 } from '@/ui/components'
-import { Search, Plus, ArrowLeft, Printer, Trash2, List, LayoutGrid, MessageCircle, Receipt, CircleDashed, CircleX, Clock3, CreditCard, BadgeCheck, ListFilter, Undo2, Wallet, type LucideIcon } from 'lucide-react'
+import { Search, Plus, ArrowLeft, Printer, Trash2, List, LayoutGrid, MessageCircle, Receipt, CircleDashed, CircleX, Clock3, CreditCard, BadgeCheck, ListFilter, Loader2, Undo2, Wallet, type LucideIcon } from 'lucide-react'
 import { CreateManualLoanModal } from '@/ui/components/loans/CreateManualLoanModal'
 import { LoanDetailsPrintTemplate, LoanListPrintTemplate } from '@/ui/components/loans/LoanPrintTemplates'
 import { LoanAccountStatementPrintFlow } from '@/ui/components/loans/LoanAccountStatementPrintFlow'
@@ -1016,7 +1016,7 @@ function LoanDetailsView({
     const { toast } = useToast()
     const isReadOnly = user?.role === 'viewer'
     const canUseWhatsApp = hasCapability('whatsappSharing')
-    const loan = useLoan(loanId)
+    const { loan, isLoading: isLoanLoading, isCached: isLoanCached, failed: loanDetailsFailed, retry: retryLoanDetails } = useLoanDetails(workspaceId, loanId)
     const installments = useLoanInstallments(loanId, workspaceId)
     const payments = useLoanPayments(loanId, workspaceId)
     const settlementTransactions = useLoanSettlementTransactions(loanId, workspaceId)
@@ -1263,8 +1263,17 @@ function LoanDetailsView({
     if (!loan) {
         return (
             <Card>
-                <CardContent className="py-10 text-center text-muted-foreground">
-                    {t('loans.messages.loanNotFound') || 'Loan not found'}
+                <CardContent className="flex flex-col items-center gap-4 py-10 text-muted-foreground">
+                    {isLoanLoading ? (
+                        <div role="status" className="flex items-center gap-2">
+                            <Loader2 className="size-4 animate-spin" aria-hidden="true" />{t('common.loading')}
+                        </div>
+                    ) : (
+                        <p role="alert">{t(loanDetailsFailed ? 'loans.messages.detailsLoadFailed' : 'loans.messages.loanNotFound')}</p>
+                    )}
+                    {loanDetailsFailed && !isLoanLoading && (
+                        <Button variant="outline" onClick={() => void retryLoanDetails()}>{t('common.retry')}</Button>
+                    )}
                 </CardContent>
             </Card>
         )
@@ -1402,6 +1411,7 @@ function LoanDetailsView({
 
     return (
         <div className="space-y-4">
+            {isLoanCached && <p role="status" className="text-sm text-muted-foreground">{t('loans.messages.cachedDetails')}</p>}
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
                     <Link href={modulePath} className="hover:text-foreground inline-flex items-center gap-1">

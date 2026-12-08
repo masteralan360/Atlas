@@ -28,6 +28,7 @@ interface RecordLoanPaymentModalProps {
     workspaceId: string
     loan: Loan | null
     selectedInstallment?: LoanInstallment | null
+    isCached?: boolean
     onSaved?: () => void
 }
 
@@ -75,6 +76,7 @@ export function RecordLoanPaymentModal({
     workspaceId,
     loan,
     selectedInstallment,
+    isCached,
     onSaved
 }: RecordLoanPaymentModalProps) {
     const { t } = useTranslation()
@@ -178,6 +180,7 @@ export function RecordLoanPaymentModal({
                 <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
                     <DialogBody>
                         <div className="grid gap-4">
+                            {isCached && <p role="status" className="text-sm text-muted-foreground">{t('loans.messages.cachedDetails')}</p>}
                             <div className="grid gap-3 sm:grid-cols-2">
                                 <div className="rounded-xl border bg-muted/20 p-3">
                                     <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
