@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Trash2, AlertTriangle, Loader2, Copy, Check, Zap } from 'lucide-react'
+import { Trash2, AlertTriangle, Loader2, Zap } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
     playHoldFeedbackComplete,
@@ -15,7 +15,6 @@ import {
     SmallDialog,
     SmallDialogContent,
     Button,
-    Input,
     Checkbox,
     Label
 } from '@/ui/components'
@@ -76,15 +75,12 @@ export function DeleteConfirmationModal({
     overlayClassName
 }: DeleteConfirmationModalProps) {
     const { t } = useTranslation()
-    const [typedText, setTypedText] = useState('')
-    const [copied, setCopied] = useState(false)
     const [enableQuickDelete, setEnableQuickDelete] = useState(false)
     const [holdProgress, setHoldProgress] = useState(0)
     const [isQuickDeleteActive, setIsQuickDeleteActive] = useState(false)
     const animationFrameRef = useRef<number | null>(null)
     const holdCompletedRef = useRef(false)
-    const isDeleteEnabled = typedText === 'delete'
-    const showSimpleConfirmation = simpleConfirmation || isQuickDeleteActive
+    const shouldHoldToDelete = !simpleConfirmation && !isQuickDeleteActive
 
     const cancelHold = useCallback(() => {
         if (animationFrameRef.current !== null) {
@@ -100,8 +96,6 @@ export function DeleteConfirmationModal({
     useEffect(() => {
         if (isOpen) {
             setIsQuickDeleteActive(getQuickDeleteActive())
-            setTypedText('')
-            setCopied(false)
             setEnableQuickDelete(false)
             holdCompletedRef.current = false
             cancelHold()
@@ -110,7 +104,7 @@ export function DeleteConfirmationModal({
     }, [cancelHold, isOpen])
 
     const beginHold = useCallback(() => {
-        if (!isDeleteEnabled || isLoading || animationFrameRef.current !== null) return
+        if (!shouldHoldToDelete || isLoading || animationFrameRef.current !== null) return
 
         startHoldFeedback()
         holdCompletedRef.current = false
@@ -137,25 +131,17 @@ export function DeleteConfirmationModal({
         }
 
         animationFrameRef.current = requestAnimationFrame(updateProgress)
-    }, [isDeleteEnabled, isLoading, onConfirm, enableQuickDelete])
+    }, [isLoading, onConfirm, shouldHoldToDelete, enableQuickDelete])
 
-    const handleSimpleDelete = () => {
+    const handleDelete = () => {
         if (isLoading) return
         onConfirm()
     }
 
-    const handleCopyDelete = async () => {
-        try {
-            await navigator.clipboard.writeText('delete')
-            setCopied(true)
-            setTimeout(() => setCopied(false), 1500)
-        } catch {
-            // clipboard not available
-        }
-    }
-
     return (
-        <SmallDialog open={isOpen} onOpenChange={onClose}>
+        <SmallDialog open={isOpen} onOpenChange={(open) => {
+            if (!open && !isLoading) onClose()
+        }}>
             <SmallDialogContent
                 overlayClassName={overlayClassName}
                 className={cn(
@@ -213,151 +199,91 @@ export function DeleteConfirmationModal({
                         </div>
                     )}
 
-                    {showSimpleConfirmation ? (
-                        <>
-                            {/* Quick delete badge */}
-                            {!simpleConfirmation && (
-                                <div className="w-full flex items-center justify-center gap-2 rounded-2xl bg-amber-500/10 border border-amber-500/20 px-4 py-3">
-                                    <Zap className="w-4 h-4 text-amber-500" />
-                                    <span className="text-xs font-bold text-amber-600 dark:text-amber-400">
-                                        {t('common.quickDeleteActive') || 'Quick delete is active for 24 hours'}
-                                    </span>
-                                </div>
-                            )}
-
-                            {/* Simple delete button */}
-                            <DialogFooter className="w-full grid grid-cols-2 gap-3 sm:gap-4 !flex-row sm:!flex-row">
-                                <Button
-                                    variant="ghost"
-                                    onClick={onClose}
-                                    disabled={isLoading}
-                                    className="h-12 rounded-2xl font-bold bg-secondary/30 hover:bg-secondary/50 border border-transparent hover:border-border/50 transition-all"
-                                >
-                                    {t('common.cancel') || 'Cancel'}
-                                </Button>
-                                <Button
-                                    variant="destructive"
-                                    onClick={handleSimpleDelete}
-                                    disabled={isLoading}
-                                    className="h-12 rounded-2xl font-black shadow-lg shadow-destructive/20 bg-destructive hover:bg-destructive/90 border-t border-white/10 flex gap-2 items-center justify-center transition-all"
-                                >
-                                    {isLoading ? (
-                                        <Loader2 className="w-5 h-5 animate-spin" />
-                                    ) : (
-                                        <span className="flex items-center justify-center gap-2">
-                                            <Trash2 className="w-4 h-4" />
-                                            {confirmLabel || t('common.delete') || 'Delete'}
-                                        </span>
-                                    )}
-                                </Button>
-                            </DialogFooter>
-                        </>
-                    ) : (
-                        <>
-                            {/* Type-to-delete confirmation */}
-                            <div className="w-full space-y-2">
-                                <label className="text-xs font-bold uppercase tracking-widest text-muted-foreground/60 flex items-center justify-center gap-1.5">
-                                    {t('common.typeToConfirm')}
-                                    <button
-                                        type="button"
-                                        onClick={handleCopyDelete}
-                                        className="inline-flex items-center gap-1 font-black text-foreground underline underline-offset-2 decoration-dashed decoration-muted-foreground/40 hover:decoration-foreground transition-all cursor-pointer"
-                                        title="Click to copy"
-                                    >
-                                        delete
-                                        {copied ? (
-                                            <Check className="w-3 h-3 text-green-500" />
-                                        ) : (
-                                            <Copy className="w-3 h-3 text-muted-foreground/60" />
-                                        )}
-                                    </button>
-                                    {t('common.toConfirm') || 'to confirm'}
-                                </label>
-                                <Input
-                                    value={typedText}
-                                    onChange={(e) => setTypedText(e.target.value)}
-                                    placeholder="delete"
-                                    disabled={isLoading}
-                                    className="h-12 rounded-2xl text-center text-base font-bold tracking-widest"
-                                />
-                            </div>
-
-                            {/* Quick-delete checkbox */}
-                            {isDeleteEnabled && (
-                                <div className="w-full flex items-center justify-center gap-2">
-                                    <Checkbox
-                                        id="quick-delete"
-                                        checked={enableQuickDelete}
-                                        onCheckedChange={(checked) => setEnableQuickDelete(checked === true)}
-                                    />
-                                    <Label
-                                        htmlFor="quick-delete"
-                                        className="text-xs font-bold text-muted-foreground/70 cursor-pointer select-none"
-                                    >
-                                        {t('common.quickDeleteEnable') || 'Enable quick delete for 24 hours'}
-                                    </Label>
-                                </div>
-                            )}
-
-                            {/* Actions */}
-                            <DialogFooter className="w-full grid grid-cols-2 gap-3 sm:gap-4 !flex-row sm:!flex-row">
-                                <Button
-                                    variant="ghost"
-                                    onClick={onClose}
-                                    disabled={isLoading}
-                                    className="h-12 rounded-2xl font-bold bg-secondary/30 hover:bg-secondary/50 border border-transparent hover:border-border/50 transition-all"
-                                >
-                                    {t('common.cancel') || 'Cancel'}
-                                </Button>
-                                <Button
-                                    variant="destructive"
-                                    onClick={(event) => {
-                                        event.preventDefault()
-                                    }}
-                                    onPointerDown={(event) => {
-                                        if (!isDeleteEnabled || event.button !== 0) return
-                                        event.preventDefault()
-                                        event.currentTarget.setPointerCapture(event.pointerId)
-                                        beginHold()
-                                    }}
-                                    onPointerUp={cancelHold}
-                                    onPointerCancel={cancelHold}
-                                    onPointerLeave={cancelHold}
-                                    onKeyDown={(event) => {
-                                        if (!isDeleteEnabled || event.repeat) return
-                                        if (event.key === 'Enter' || event.key === ' ') {
-                                            event.preventDefault()
-                                            beginHold()
-                                        }
-                                    }}
-                                    onKeyUp={(event) => {
-                                        if (event.key === 'Enter' || event.key === ' ') {
-                                            event.preventDefault()
-                                            cancelHold()
-                                        }
-                                    }}
-                                    disabled={isLoading || !isDeleteEnabled}
-                                    className="relative h-12 overflow-hidden rounded-2xl font-black shadow-lg shadow-destructive/20 bg-destructive hover:bg-destructive/90 disabled:opacity-40 disabled:pointer-events-none border-t border-white/10 flex gap-2 items-center justify-center transition-all active:scale-95"
-                                >
-                                    <span
-                                        aria-hidden="true"
-                                        className="absolute inset-y-0 left-0 bg-white/20 transition-[width] duration-75"
-                                        style={{ width: `${holdProgress}%` }}
-                                    />
-                                    {isLoading ? (
-                                        <Loader2 className="relative w-5 h-5 animate-spin" />
-                                    ) : (
-                                        <span className="relative flex items-center justify-center gap-2">
-                                            <Trash2 className="w-4 h-4" />
-                                            {holdProgress > 0 && holdProgress < 100
-                                                ? t('common.holdToDelete') || 'Hold To Delete'
-                                                : confirmLabel || t('common.delete') || 'Delete'}
-                                        </span>
-                                    )}
-                                </Button>
-                            </DialogFooter>
-                        </>
+                    {!simpleConfirmation && isQuickDeleteActive && (
+                        <div className="w-full flex items-center justify-center gap-2 rounded-2xl bg-amber-500/10 border border-amber-500/20 px-4 py-3">
+                            <Zap className="w-4 h-4 text-amber-500" />
+                            <span className="text-xs font-bold text-amber-600 dark:text-amber-400">
+                                {t('common.quickDeleteActive') || 'Quick delete is active for 24 hours'}
+                            </span>
+                        </div>
                     )}
+
+                    {!simpleConfirmation && !isQuickDeleteActive && (
+                        <div className="w-full flex items-center justify-center gap-2">
+                            <Checkbox
+                                id="quick-delete"
+                                checked={enableQuickDelete}
+                                onCheckedChange={(checked) => setEnableQuickDelete(checked === true)}
+                            />
+                            <Label
+                                htmlFor="quick-delete"
+                                className="text-xs font-bold text-muted-foreground/70 cursor-pointer select-none"
+                            >
+                                {t('common.quickDeleteEnable') || 'Enable quick delete for 24 hours'}
+                            </Label>
+                        </div>
+                    )}
+
+                    <DialogFooter className="w-full grid grid-cols-2 gap-3 sm:gap-4 !flex-row sm:!flex-row">
+                        <Button
+                            variant="ghost"
+                            onClick={onClose}
+                            disabled={isLoading}
+                            className="h-12 rounded-2xl font-bold bg-secondary/30 hover:bg-secondary/50 border border-transparent hover:border-border/50 transition-all"
+                        >
+                            {t('common.cancel') || 'Cancel'}
+                        </Button>
+                        <Button
+                            variant="destructive"
+                            onClick={(event) => {
+                                if (shouldHoldToDelete) {
+                                    event.preventDefault()
+                                    return
+                                }
+                                handleDelete()
+                            }}
+                            onPointerDown={(event) => {
+                                if (!shouldHoldToDelete || event.button !== 0) return
+                                event.preventDefault()
+                                event.currentTarget.setPointerCapture(event.pointerId)
+                                beginHold()
+                            }}
+                            onPointerUp={cancelHold}
+                            onPointerCancel={cancelHold}
+                            onPointerLeave={cancelHold}
+                            onKeyDown={(event) => {
+                                if (!shouldHoldToDelete || event.repeat) return
+                                if (event.key === 'Enter' || event.key === ' ') {
+                                    event.preventDefault()
+                                    beginHold()
+                                }
+                            }}
+                            onKeyUp={(event) => {
+                                if (shouldHoldToDelete && (event.key === 'Enter' || event.key === ' ')) {
+                                    event.preventDefault()
+                                    cancelHold()
+                                }
+                            }}
+                            disabled={isLoading}
+                            className="relative h-12 overflow-hidden rounded-2xl font-black shadow-lg shadow-destructive/20 bg-destructive hover:bg-destructive/90 disabled:opacity-40 disabled:pointer-events-none border-t border-white/10 flex gap-2 items-center justify-center transition-all active:scale-95"
+                        >
+                            <span
+                                aria-hidden="true"
+                                className="absolute inset-y-0 left-0 bg-white/20 transition-[width] duration-75"
+                                style={{ width: `${holdProgress}%` }}
+                            />
+                            {isLoading ? (
+                                <Loader2 className="relative w-5 h-5 animate-spin" />
+                            ) : (
+                                <span className="relative flex items-center justify-center gap-2">
+                                    <Trash2 className="w-4 h-4" />
+                                    {shouldHoldToDelete && holdProgress > 0 && holdProgress < 100
+                                        ? t('common.holdToDelete') || 'Hold To Delete'
+                                        : confirmLabel || t('common.delete') || 'Delete'}
+                                </span>
+                            )}
+                        </Button>
+                    </DialogFooter>
                 </div>
             </SmallDialogContent>
         </SmallDialog>

@@ -2034,6 +2034,57 @@ function invalidateDiscountPages(workspaceId: string) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.discounts.all(workspaceId) })
 }
 
+async function refreshDiscountAfterVersionConflict(
+    tableName: DiscountEntityTableName,
+    table: any,
+    id: string,
+    workspaceId: string
+) {
+    try {
+        const { data, error } = await runMutation(`${tableName}.refreshAfterConflict`, () =>
+            supabase.from(tableName).select('*')
+                .eq('id', id)
+                .eq('workspace_id', workspaceId)
+                .maybeSingle()
+        )
+        if (error) return
+
+        const cached = await table.get(id) as DiscountEntity | undefined
+        if (!data) {
+            if (cached && cached.syncStatus !== 'pending' && cached.syncStatus !== 'conflict') {
+                await table.delete(id)
+            }
+            return
+        }
+
+        const latest = toCamelCase(data as unknown as Record<string, unknown>) as unknown as DiscountEntity
+        if (
+            latest.id !== id
+            || latest.workspaceId !== workspaceId
+            || !Number.isSafeInteger(latest.version)
+        ) return
+
+        if (
+            cached
+            && (
+                cached.syncStatus === 'pending'
+                || cached.syncStatus === 'conflict'
+                || cached.version > latest.version
+            )
+        ) return
+
+        await table.put({
+            ...latest,
+            syncStatus: 'synced',
+            lastSyncedAt: new Date().toISOString()
+        })
+    } catch {
+        // Keep the original version conflict visible if the refresh itself fails.
+    } finally {
+        invalidateDiscountPages(workspaceId)
+    }
+}
+
 function useDiscountTable<T extends DiscountEntity>(
     workspaceId: string | undefined,
     tableName: DiscountEntityTableName,
@@ -2176,7 +2227,10 @@ async function updateDiscountEntity<T extends DiscountEntity>(
             if (!shouldUseOfflineMutationFallback(error)) throw normalizeSupabaseActionError(error)
             shouldQueueOffline = true
         } else {
-            if (!acceptedData) throw new Error('discount_version_conflict')
+            if (!acceptedData) {
+                await refreshDiscountAfterVersionConflict(tableName, table, id, existing.workspaceId)
+                throw new Error('discount_version_conflict')
+            }
             const acceptedEntity = {
                 ...(toCamelCase(acceptedData as unknown as Record<string, unknown>) as unknown as T),
                 syncStatus: 'synced',
@@ -2250,7 +2304,10 @@ async function deleteDiscountEntity(
             if (!shouldUseOfflineMutationFallback(error)) throw normalizeSupabaseActionError(error)
             shouldQueueOffline = true
         } else {
-            if (!acceptedData) throw new Error('discount_version_conflict')
+            if (!acceptedData) {
+                await refreshDiscountAfterVersionConflict(tableName, table, id, existing.workspaceId)
+                throw new Error('discount_version_conflict')
+            }
             const acceptedEntity: DiscountEntity = {
                 ...(toCamelCase(acceptedData as unknown as Record<string, unknown>) as unknown as DiscountEntity),
                 syncStatus: 'synced',

@@ -741,6 +741,13 @@ export function Discounts() {
             const isScopeConflict = error?.message?.includes('active_product_discount_scope_conflict')
             const isVersionConflict = error?.message === 'discount_version_conflict'
             const isCategoryConflict = activeTab === 'categories' && error?.code === '23505'
+            if (isVersionConflict) {
+                setDialogOpen(false)
+                setEditingDiscount(null)
+                setForm(buildDefaultForm())
+                setTargetSearch('')
+                setProductSearch('')
+            }
             toast({
                 title: t('common.error'),
                 description: isScopeConflict
@@ -778,9 +785,11 @@ export function Discounts() {
             })
             setDeleteTarget(null)
         } catch (error: any) {
+            const isVersionConflict = error?.message === 'discount_version_conflict'
+            if (isVersionConflict) setDeleteTarget(null)
             toast({
                 title: t('common.error'),
-                description: error?.message === 'discount_version_conflict'
+                description: isVersionConflict
                     ? t('discounts.validation.versionConflict')
                     : t('discounts.messages.deleteError'),
                 variant: 'destructive'
