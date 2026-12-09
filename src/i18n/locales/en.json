@@ -4978,6 +4978,7 @@
         "noSuppliers": "Add suppliers before creating purchase orders.",
         "paymentMethodRequired": "Select an actual payment method for paid orders.",
         "productNotFound": "Selected product was not found.",
+        "productNotFoundWithName": "Product \"{{productName}}\" was not found in this workspace's product catalog.",
         "sourceStorageRequired": "Select a source storage for {{productName}}.",
         "targetStorageRequired": "Select a target storage for {{productName}}.",
         "atLeastOneItem": "Add at least one item.",

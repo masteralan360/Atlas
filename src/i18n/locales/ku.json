@@ -3353,6 +3353,7 @@
         "noSuppliers": "پێش دروستکردنی داواکاری کڕین، دابینکەر زیاد بکە.",
         "paymentMethodRequired": "بۆ داواکارییە پارەدراوەکان شێوازی پارەدانی ڕاستەقینە هەڵبژێرە.",
         "productNotFound": "بەرهەمی هەڵبژێردراو نەدۆزرایەوە.",
+        "productNotFoundWithName": "بەرهەمی «{{productName}}» لە لیستی بەرهەمەکانی ئەم شوێنی کارەدا نەدۆزرایەوە.",
         "sourceStorageRequired": "کۆگای سەرچاوە بۆ {{productName}} هەڵبژێرە.",
         "targetStorageRequired": "کۆگای مەبەست بۆ {{productName}} هەڵبژێرە.",
         "atLeastOneItem": "لانیکەم یەک بڕگە زیاد بکە.",

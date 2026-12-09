@@ -5080,7 +5080,11 @@ async function updateSalesOrderStatusOnce(
     let completionCatalog: ReadonlyMap<string, Product> | undefined
     if (status === 'completed' && shouldUseCloudBusinessData(existing.workspaceId)) {
         assertInventoryMutationConnectivity(existing.workspaceId)
-        completionCatalog = await readOrderCatalogProducts(existing.workspaceId, existing.items.map((item) => item.productId))
+        completionCatalog = await readOrderCatalogProducts(
+            existing.workspaceId,
+            existing.items.map((item) => item.productId),
+            new Map(existing.items.map((item) => [item.productId, item.productName]))
+        )
     }
     if (status === 'pending' || status === 'completed') {
         await measureSalesOrderStage(options?.trace, 'crudDebugger.stages.salesOrderMinimumPrices', 'application', () => assertSalesOrderMinimumPrices(existing, options, completionCatalog))
@@ -5633,7 +5637,11 @@ async function restoreInventoryForSalesOrderReturn(
     timestamp: string,
     returnId: string
 ): Promise<RestoredOrderReturnLine[]> {
-    const stockProductIds = await readOrderReturnStockProductIds(order.workspaceId, lines.map(line => line.item.productId))
+    const stockProductIds = await readOrderReturnStockProductIds(
+        order.workspaceId,
+        lines.map(line => line.item.productId),
+        new Map(lines.map(({ item }) => [item.productId, item.productName]))
+    )
     const plans = await Promise.all(lines.map(async (line) => {
         if (!stockProductIds.has(line.item.productId)) {
             // Services retain return quantities and refund evidence, but have

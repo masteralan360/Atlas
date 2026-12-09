@@ -7,7 +7,11 @@ import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { db } from './database'
 import type { Product } from './models'
 
-export async function readOrderCatalogProducts(workspaceId: string, productIds: readonly string[]) {
+export async function readOrderCatalogProducts(
+  workspaceId: string,
+  productIds: readonly string[],
+  productNamesById?: ReadonlyMap<string, string>
+) {
   const ids = [...new Set(productIds)]
   const products = new Map<string, Product>()
   if (!ids.length) return products
@@ -33,12 +37,22 @@ export async function readOrderCatalogProducts(workspaceId: string, productIds: 
       }
     }
   }
-  if (ids.some(id => !products.has(id))) throw new Error(i18n.t('orders.form.errors.productNotFound'))
+  const missingProductIds = ids.filter(id => !products.has(id))
+  if (missingProductIds.length > 0) {
+    const productNames = missingProductIds
+      .map(id => productNamesById?.get(id)?.trim() || id)
+      .join(', ')
+    throw new Error(i18n.t('orders.form.errors.productNotFoundWithName', { productName: productNames }))
+  }
   return products
 }
 
 /** Classify only the selected return lines. */
-export async function readOrderReturnStockProductIds(workspaceId: string, productIds: readonly string[]) {
-  const products = await readOrderCatalogProducts(workspaceId, productIds)
+export async function readOrderReturnStockProductIds(
+  workspaceId: string,
+  productIds: readonly string[],
+  productNamesById?: ReadonlyMap<string, string>
+) {
+  const products = await readOrderCatalogProducts(workspaceId, productIds, productNamesById)
   return new Set([...products].filter(([, product]) => !isService(product)).map(([id]) => id))
 }

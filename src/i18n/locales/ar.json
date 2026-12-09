@@ -3353,6 +3353,7 @@
         "noSuppliers": "أضف موردين قبل إنشاء طلبات الشراء.",
         "paymentMethodRequired": "اختر طريقة دفع فعلية للطلبات المدفوعة.",
         "productNotFound": "لم يتم العثور على المنتج المحدد.",
+        "productNotFoundWithName": "لم يتم العثور على المنتج «{{productName}}» في قائمة منتجات مساحة العمل هذه.",
         "sourceStorageRequired": "اختر مخزن المصدر للمنتج {{productName}}.",
         "targetStorageRequired": "اختر المخزن المستهدف للمنتج {{productName}}.",
         "atLeastOneItem": "أضف بنداً واحداً على الأقل.",
