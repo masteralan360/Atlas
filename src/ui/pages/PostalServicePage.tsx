@@ -1977,7 +1977,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
               </Button>
             </>
           )}
-          {tab === 'shipments' && (
+          {tab === 'shipments' && user?.role !== 'staff' && (
             <Select value={status} onValueChange={setStatus}>
               <SelectTrigger className="w-48">
                 <SelectValue />
