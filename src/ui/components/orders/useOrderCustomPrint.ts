@@ -29,8 +29,10 @@ import type { WorkspaceFeatures } from '@/workspace'
 
 import type { ProductPrintImageUrls } from '@/ui/components/print/ProductPrintImage'
 import { createAtlasStandardPartnerBalancePrintState } from '@/lib/atlasStandardPartnerBalancePrintState'
+import type { PrintSelectionTemplateOption } from '@/ui/components/PrintSelectionModal'
 
 type OrderKind = 'sales' | 'purchase'
+type WorkspaceCustomTemplate = StoredCustomTemplateRow & { workspace_id: string }
 type OrderNativeTemplateKey = typeof ORDER_ATLAS_STANDARD_TEMPLATE_KEY
     | typeof ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY
     | typeof ORDER_DETAILS_TEMPLATE_KEY
@@ -130,6 +132,22 @@ export function useOrderCustomPrint({
         ),
         [hasReturnPrintData, templates]
     )
+    const isQuickPrintTemplateCompatible = useCallback((template: StoredCustomTemplateRow) => (
+        (template.module_type_key === ORDER_ATLAS_STANDARD_TEMPLATE_KEY
+            || template.module_type_key === ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY
+            || template.module_type_key === ORDER_DETAILS_TEMPLATE_KEY
+            || template.module_type_key === ORDER_RECEIPT_TEMPLATE_KEY)
+        && (template.module_type_key !== ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY || hasReturnPrintData)
+        && Boolean(readCustomTemplateLayout(template))
+        && isCustomTemplatePrintLanguageCompatible(template, currentPrintLanguage)
+    ), [currentPrintLanguage, hasReturnPrintData])
+    const loadQuickPrintTemplates = useCallback(async (): Promise<WorkspaceCustomTemplate[]> => {
+        if (!isLocalMode && !isSupabaseConfigured) return []
+        return await fetchCachedCustomTemplates(workspaceId, {
+            activeOnly: true,
+            primaryOnly: true
+        }) as WorkspaceCustomTemplate[]
+    }, [isLocalMode, workspaceId])
     const selectedTemplateTarget = useMemo(
         () => selectedTemplate ? getCustomTemplateTarget(selectedTemplate.module_type_key) : undefined,
         [selectedTemplate]
@@ -173,21 +191,30 @@ export function useOrderCustomPrint({
         })
     }, [bizPartner, currentPrintLanguage, features, installments, isCustomSelected, order, orderKind, partnerAccountStatementBalances, printedBy, productImageUrls, productUnits, returnPrintData, selectedPrintVersion, selectedTemplateTarget, workspaceId, workspaceName, counterpartyPhone, counterpartyAddress])
 
-    const buildPdf = useCallback(async ({
+    const buildTemplatePdf = useCallback(async ({
+        template,
+        printVersion,
         effectiveId,
         printLangOverride
     }: {
-        format: PrintFormat
+        template: StoredCustomTemplateRow
+        printVersion: OrderPrintVersion
         effectiveId: string
         printLangOverride?: string
     }) => {
-        if (!selectedTemplateTarget || !selectedLayout || !order || !orderKind) {
+        const target = getCustomTemplateTarget(template.module_type_key)
+        const layout = readCustomTemplateLayout(template)
+        if (!target || !layout || !order || !orderKind || !isQuickPrintTemplateCompatible(template)) {
             throw new Error('Custom order template is not available.')
         }
 
+        const effectivePrintVersion = template.module_type_key === ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY && hasReturnPrintData
+            ? 'returned'
+            : printVersion === 'returned' ? 'adjusted' : printVersion
+
         return buildCustomTemplateLayoutPdf({
-            target: selectedTemplateTarget,
-            layout: selectedLayout,
+            target,
+            layout,
             values: {},
             options: {
                 workspaceId,
@@ -196,7 +223,7 @@ export function useOrderCustomPrint({
                 order,
                 orderKind,
                 orderReturnPrintData: returnPrintData,
-                orderPrintVersion: selectedPrintVersion,
+                orderPrintVersion: effectivePrintVersion,
                 orderInstallments: installments,
                 businessPartner: bizPartner,
                 partnerAccountStatementBalances,
@@ -211,7 +238,46 @@ export function useOrderCustomPrint({
             effectiveId,
             fieldMode: 'layoutOverrides'
         })
-    }, [bizPartner, counterpartyAddress, counterpartyPhone, currentPrintLanguage, features, installments, order, orderKind, partnerAccountStatementBalances, printedBy, productImageUrls, productUnits, returnPrintData, selectedLayout, selectedPrintVersion, selectedTemplateTarget, workspaceId, workspaceName])
+    }, [bizPartner, counterpartyAddress, counterpartyPhone, currentPrintLanguage, features, hasReturnPrintData, installments, isQuickPrintTemplateCompatible, order, orderKind, partnerAccountStatementBalances, printedBy, productImageUrls, productUnits, returnPrintData, workspaceId, workspaceName])
+
+    const buildPdf = useCallback(async ({
+        effectiveId,
+        printLangOverride
+    }: {
+        format: PrintFormat
+        effectiveId: string
+        printLangOverride?: string
+    }) => {
+        if (!selectedTemplate) throw new Error('Custom order template is not available.')
+        return buildTemplatePdf({
+            template: selectedTemplate,
+            printVersion: selectedPrintVersion,
+            effectiveId,
+            printLangOverride
+        })
+    }, [buildTemplatePdf, selectedPrintVersion, selectedTemplate])
+
+    const getQuickPrintTemplateOptions = useCallback((primaryTemplates: StoredCustomTemplateRow[]): PrintSelectionTemplateOption[] => (
+        primaryTemplates.map((template) => ({
+            format: template.module_type_key === ORDER_RECEIPT_TEMPLATE_KEY ? 'receipt' : 'a4',
+            template,
+            label: getStoredCustomTemplateLabel(template),
+            description: template.module_type_key === ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY
+                ? t('orders.print.customReturnTemplateDescription', {
+                    defaultValue: 'Use this saved layout for partial and fully returned orders.'
+                })
+                : template.module_type_key === ORDER_RECEIPT_TEMPLATE_KEY
+                    ? t('orders.print.customReceiptTemplateDescription', {
+                        defaultValue: 'Use this saved custom order receipt layout.'
+                    })
+                    : t('orders.print.customA4TemplateDescription', {
+                        defaultValue: 'Use this saved custom order details layout.'
+                    }),
+            primary: true,
+            returned: template.module_type_key === ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY,
+            returnsReflected: hasReturnPrintData && template.module_type_key !== ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY
+        }))
+    ), [hasReturnPrintData, t])
 
     const buildEditablePdf = useCallback(async (
         layout: CustomTemplateLayout,
@@ -340,7 +406,11 @@ export function useOrderCustomPrint({
         selectedPrintVersion,
         preview,
         buildPdf,
+        buildTemplatePdf,
         buildEditablePdf,
+        loadQuickPrintTemplates,
+        isQuickPrintTemplateCompatible,
+        getQuickPrintTemplateOptions,
         initialLayout: isCustomSelected ? selectedLayout : undefined,
         customTemplate: isCustomSelected && selectedTemplate && selectedTemplateTarget ? {
             moduleTypeKey: selectedTemplateTarget.moduleTypeKey,

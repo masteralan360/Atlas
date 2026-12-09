@@ -212,6 +212,38 @@ describe('PrintSelectionModal', () => {
         expect(html.match(/Returned/g) || []).toHaveLength(4)
     })
 
+    it('shows every eligible template together for Quick Print selection', () => {
+        const html = renderToStaticMarkup(
+            <PrintSelectionModal
+                isOpen
+                onClose={() => undefined}
+                onSelect={() => undefined}
+                nativeOptions={[]}
+                showAllTemplateOptions
+                templateOptions={[
+                    {
+                        format: 'a4',
+                        template: { id: 'order-layout', module_type_key: 'orders.AtlasStandard', layout_json: {} },
+                        label: 'Primary A4',
+                        primary: true,
+                        returnsReflected: true,
+                    },
+                    {
+                        format: 'a4',
+                        template: { id: 'return-layout', module_type_key: 'orders.AtlasStandardReturn', layout_json: {} },
+                        label: 'Primary Return',
+                        primary: true,
+                        returned: true,
+                    },
+                ]}
+            />
+        )
+
+        expect(html).toContain('Primary A4')
+        expect(html).toContain('Primary Return')
+        expect(html).not.toContain('Print version')
+    })
+
     it('offers return-template creation when no saved return template is available', () => {
         const html = renderToStaticMarkup(
             <PrintSelectionModal

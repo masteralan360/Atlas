@@ -1,6 +1,6 @@
 #[cfg(target_os = "windows")]
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use std::io::Cursor;
 #[cfg(debug_assertions)]
@@ -15,6 +15,14 @@ pub struct AutoScanPrinterInfo {
     name: String,
     identifier: String,
     interface_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoScanPdfPage {
+    png_base64: String,
+    page_width_mm: f64,
+    page_height_mm: f64,
 }
 
 #[tauri::command]
@@ -77,6 +85,42 @@ pub async fn print_auto_scan_label(
             page_height_mm,
             title,
         );
+        Err("auto_scan_native_printing_unavailable".into())
+    }
+}
+
+#[tauri::command]
+pub async fn print_auto_scan_pdf_pages(
+    printer_name: String,
+    pages: Vec<AutoScanPdfPage>,
+    title: String,
+) -> Result<(), String> {
+    if pages.is_empty() || pages.len() > 100 {
+        return Err("auto_scan_invalid_pdf_page_count".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let decoded = pages
+                .into_iter()
+                .map(|page| {
+                    Ok((
+                        page.page_width_mm,
+                        page.page_height_mm,
+                        decode_png(&page.png_base64)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            windows::print_png_pages(&printer_name, &title, &decoded)
+        })
+        .await
+        .map_err(|error| format!("auto_scan_native_error:{error}"))?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (printer_name, pages, title);
         Err("auto_scan_native_printing_unavailable".into())
     }
 }
@@ -394,6 +438,151 @@ mod windows {
         let result = print_bitmap(hdc, title, page_width_mm, page_height_mm, image);
         unsafe { DeleteDC(hdc) };
         result
+    }
+
+    pub fn print_png_pages(
+        printer_name: &str,
+        title: &str,
+        pages: &[(f64, f64, DecodedPng)],
+    ) -> Result<(), String> {
+        let Some((page_width_mm, page_height_mm, _)) = pages.first() else {
+            return Err("auto_scan_invalid_pdf_page_count".into());
+        };
+        validate_page_size(*page_width_mm, *page_height_mm)?;
+        if pages.iter().any(|(width, height, _)| {
+            (width - page_width_mm).abs() > 0.1 || (height - page_height_mm).abs() > 0.1
+        }) {
+            return Err("auto_scan_pdf_page_size_mismatch".into());
+        }
+        if !is_printer_available(printer_name)? {
+            return Err("auto_scan_printer_unavailable".into());
+        }
+
+        let name = wide(printer_name);
+        let handle = open_printer(&name)?;
+        let mode = match custom_devmode(handle, &name, *page_width_mm, *page_height_mm) {
+            Ok(mode) => mode,
+            Err(error) => {
+                unsafe { ClosePrinter(handle) };
+                return Err(error);
+            }
+        };
+        let driver = wide("WINSPOOL");
+        let hdc =
+            unsafe { CreateDCW(driver.as_ptr(), name.as_ptr(), null(), mode.as_ptr().cast()) };
+        unsafe { ClosePrinter(handle) };
+        if hdc.is_null() {
+            return Err(last_error("auto_scan_printer_open_failed"));
+        }
+
+        let result = print_bitmap_pages(hdc, title, pages);
+        unsafe { DeleteDC(hdc) };
+        result
+    }
+
+    fn validate_page_size(page_width_mm: f64, page_height_mm: f64) -> Result<(), String> {
+        if !page_width_mm.is_finite()
+            || !page_height_mm.is_finite()
+            || page_width_mm <= 0.0
+            || page_height_mm <= 0.0
+            || page_width_mm * 10.0 > MAX_CUSTOM_PAPER_TENTHS_MM
+            || page_height_mm * 10.0 > MAX_CUSTOM_PAPER_TENTHS_MM
+        {
+            return Err("auto_scan_invalid_label_size".into());
+        }
+        Ok(())
+    }
+
+    fn print_bitmap_pages(
+        hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+        title: &str,
+        pages: &[(f64, f64, DecodedPng)],
+    ) -> Result<(), String> {
+        let x_dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSX as i32) };
+        let y_dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) };
+        let physical_width = unsafe { GetDeviceCaps(hdc, PHYSICALWIDTH as i32) };
+        let physical_height = unsafe { GetDeviceCaps(hdc, PHYSICALHEIGHT as i32) };
+        let offset_x = unsafe { GetDeviceCaps(hdc, PHYSICALOFFSETX as i32) };
+        let offset_y = unsafe { GetDeviceCaps(hdc, PHYSICALOFFSETY as i32) };
+        let printable_width = unsafe { GetDeviceCaps(hdc, HORZRES as i32) };
+        let printable_height = unsafe { GetDeviceCaps(hdc, VERTRES as i32) };
+        if x_dpi <= 0 || y_dpi <= 0 || physical_width <= 0 || physical_height <= 0 {
+            return Err("auto_scan_printer_setup_failed".into());
+        }
+
+        let title_wide = wide(title);
+        let mut document = DOCINFOW {
+            cbSize: size_of::<DOCINFOW>() as i32,
+            lpszDocName: title_wide.as_ptr(),
+            ..Default::default()
+        };
+        if unsafe { StartDocW(hdc, &mut document) } <= 0 {
+            return Err(last_error("auto_scan_print_job_failed"));
+        }
+
+        let left = if printable_width > 0 { -offset_x } else { 0 };
+        let top = if printable_height > 0 { -offset_y } else { 0 };
+        for (page_width_mm, page_height_mm, image) in pages {
+            let page_width_px = (page_width_mm * x_dpi as f64 / 25.4).round() as i32;
+            let page_height_px = (page_height_mm * y_dpi as f64 / 25.4).round() as i32;
+            if page_width_px > physical_width || page_height_px > physical_height {
+                unsafe { AbortDoc(hdc) };
+                return Err("auto_scan_printer_paper_size_unsupported".into());
+            }
+
+            let mut pixels = Vec::with_capacity(image.rgba.len());
+            for pixel in image.rgba.chunks_exact(4) {
+                pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: image.width as i32,
+                    biHeight: -(image.height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: pixels.len().min(u32::MAX as usize) as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            if unsafe { StartPage(hdc) } <= 0 {
+                unsafe { AbortDoc(hdc) };
+                return Err(last_error("auto_scan_print_job_failed"));
+            }
+            let dib_result = unsafe {
+                StretchDIBits(
+                    hdc,
+                    left,
+                    top,
+                    page_width_px,
+                    page_height_px,
+                    0,
+                    0,
+                    image.width as i32,
+                    image.height as i32,
+                    pixels.as_ptr().cast(),
+                    &mut info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
+            };
+            if dib_result == 0 || dib_result == -1 {
+                unsafe { AbortDoc(hdc) };
+                return Err(last_error("auto_scan_print_job_failed"));
+            }
+            if unsafe { EndPage(hdc) } <= 0 {
+                unsafe { AbortDoc(hdc) };
+                return Err(last_error("auto_scan_print_job_failed"));
+            }
+        }
+
+        if unsafe { EndDoc(hdc) } <= 0 {
+            return Err(last_error("auto_scan_print_job_failed"));
+        }
+        Ok(())
     }
 
     fn print_bitmap(

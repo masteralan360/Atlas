@@ -1,7 +1,7 @@
 import { StockReservationInfo, StockDemandNotice } from '@/ui/components/inventory/StockReservationInfo'
 import { useStockDemandGuard } from '@/local-db/stockReservations'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
-import { Archive, ArrowLeft, BadgeCheck, BadgeDollarSign, CalendarDays, CircleAlert, CircleCheck, Clock3, CreditCard, Eye, LayoutGrid, List, Loader2, Lock, Package, PackageCheck, Pencil, Plus, Printer, Receipt, RotateCcw, ShoppingCart, Trash2, TrendingUp, Truck, UsersRound, Warehouse, XCircle } from 'lucide-react'
+import { Archive, ArrowLeft, BadgeCheck, BadgeDollarSign, CalendarDays, CircleAlert, CircleCheck, Clock3, CreditCard, Eye, LayoutGrid, List, Loader2, Lock, Package, PackageCheck, Pencil, Plus, Printer, Receipt, RotateCcw, ShoppingCart, Trash2, TrendingUp, Truck, UsersRound, Warehouse, XCircle, Zap } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { getLocalizedOrderError } from '@/lib/orderErrors'
 import { isOrderArchiveEligible } from '@/lib/orderArchiving'
@@ -27,18 +27,21 @@ import {
     isPostReturnOrderAdjustment,
     normalizeOrderAdjustments
 } from '@/lib/orderAdjustments'
-import { getOrderPrintOriginalTotal, getOrderPrintReturnState } from '@/lib/orderPrintReturnState'
+import { getOrderPrintOriginalTotal, getOrderPrintReturnState, type OrderPrintVersion } from '@/lib/orderPrintReturnState'
 import { convertCurrencyAmountWithAvailableSnapshot } from '@/lib/orderCurrency'
 import {
     ATLAS_STANDARD_HEADER_DIVIDER_OFFSET_MAX_MM,
     ATLAS_STANDARD_HEADER_DIVIDER_OFFSET_MIN_MM
 } from '@/lib/atlasStandardOrderTablePagination'
 import { createSalesOrderReturnPrintData } from '@/lib/orderReturnPrintData'
+import { ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY, ORDER_RECEIPT_TEMPLATE_KEY } from '@/lib/customTemplates'
 import { isPositiveQuantity } from '@/lib/quantity'
 import { cn, formatCurrency, formatDate, formatDateTime, formatSnapshotTime } from '@/lib/utils'
 import { normalizeUnitCode } from '@/local-db/models'
 import { buildWorkflowGradientFill } from '@/lib/workflowProgressGradient'
 import { generateTemplatePdf, type PrintFormat } from '@/services/pdfGenerator'
+import { persistPrintDocument, type InvoiceSnapshotInput } from '@/services/printDocumentPersistence'
+import { quickPrintService, QuickPrintError, type QuickPrintFlow } from '@/services/quickPrintService'
 import { type TemplatePreview, type TemplatePreviewRenderOptions } from '@/lib/printPreviewEditorStore'
 import { setPDFPreviewSource } from '@/lib/pdfPreviewStore'
 import {
@@ -92,6 +95,7 @@ import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { canReturnSalesOrder, hasEffectiveSalesAgentCommissionPermission, useHideCosts, useSalesOrderHidePermissions, useViewOwnRecordScope, useWorkspacePermissions } from '@/permissions'
 import { DeleteConfirmationModal } from '@/ui/components/DeleteConfirmationModal'
 import { PrintFlow } from '@/ui/components/PrintFlow'
+import { PrintSelectionModal, type PrintSelectionTemplateOption } from '@/ui/components/PrintSelectionModal'
 import { ReturnConfirmationModal } from '@/ui/components/ReturnConfirmationModal'
 import { SettlementDialog } from '@/ui/components/payments/SettlementDialog'
 import {
@@ -122,6 +126,7 @@ import {
 
 import { useLiveQuery } from 'dexie-react-hooks'
 import { PaymentReversalDialog, type PaymentReversalDialogInput } from '@/ui/components/payments/PaymentReversalDialog'
+import { isWindowsTauri } from '@/lib/platform'
 import { platformService } from '@/services/platformService'
 import { getStoredLocalInvoicePdfPath } from '@/services/localInvoiceStorage'
 import { r2Service } from '@/services/r2Service'
@@ -283,7 +288,7 @@ export function OrderDetailsView({ workspaceId, orderId }: { workspaceId: string
     const salesOrderHidePermissions = useSalesOrderHidePermissions()
     const hideCosts = useHideCosts()
     const invoiceViewOwnScope = useViewOwnRecordScope('invoice_history.view_own')
-    const { features, workspaceName, isLocalMode, hasFeature } = useWorkspace()
+    const { features, workspaceName, isLocalMode, hasFeature, hasCapability } = useWorkspace()
     const [, navigate] = useLocation()
     const hash = window.location.hash
     const queryIndex = hash.indexOf('?')
@@ -362,6 +367,10 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
     const advanceHoldTipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const [showPrintPreview, setShowPrintPreview] = useState(false)
     const [isRefreshingOrderForPrint, setIsRefreshingOrderForPrint] = useState(false)
+    const [quickPrintTemplates, setQuickPrintTemplates] = useState<PrintSelectionTemplateOption[]>([])
+    const [isQuickPrintSelectionOpen, setIsQuickPrintSelectionOpen] = useState(false)
+    const [isQuickPrinting, setIsQuickPrinting] = useState(false)
+    const quickPrintActionRef = useRef(false)
     const [pendingPrintRefresh, setPendingPrintRefresh] = useState<{
         orderId: string
         kind: 'sales' | 'purchase'
@@ -734,6 +743,167 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
             })
         }
     }, [customOrderPrint.resetSelection, isLocalMode, isOnline, isRefreshingOrderForPrint, resolved, t, toast, workspaceId])
+
+    const createQuickPrintFlow = useCallback((): QuickPrintFlow<Awaited<ReturnType<typeof customOrderPrint.loadQuickPrintTemplates>>[number]> | null => {
+        if (!resolved) return null
+        const printOrder = resolved.order
+        const orderKind = resolved.kind
+
+        return {
+            workspaceId,
+            flowKey: 'orders',
+            documentId: printOrder.id,
+            loadTemplates: customOrderPrint.loadQuickPrintTemplates,
+            isCompatible: (template) => customOrderPrint.isQuickPrintTemplateCompatible(template)
+                && (template.module_type_key === ORDER_RECEIPT_TEMPLATE_KEY
+                    || hasCapability('a4PdfInvoices')),
+            renderDocument: async (template, selection) => {
+                const selectedVersion = (selection as { printVersion?: OrderPrintVersion } | undefined)?.printVersion || 'adjusted'
+                const format = template.module_type_key === ORDER_RECEIPT_TEMPLATE_KEY ? 'receipt' as const : 'a4' as const
+                const blob = await customOrderPrint.buildTemplatePdf({
+                    template,
+                    printVersion: selectedVersion,
+                    effectiveId: printOrder.id,
+                })
+                const templateOption = customOrderPrint.getQuickPrintTemplateOptions([template])[0]
+                return {
+                    blob,
+                    format,
+                    title: templateOption?.label || template.label || printOrder.orderNumber,
+                }
+            },
+            persistDocument: async (template, document, selection) => {
+                const selectedVersion = (selection as { printVersion?: OrderPrintVersion } | undefined)?.printVersion || 'adjusted'
+                const printVersion = template.module_type_key === ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY
+                    && Boolean(returnPrintData?.lines.length)
+                    ? 'returned'
+                    : selectedVersion === 'returned' ? 'adjusted' : selectedVersion
+                const totalAmount = printVersion === 'returned'
+                    ? returnPrintData?.totalRefundAmount || 0
+                    : printVersion === 'original'
+                        ? getOrderPrintOriginalTotal(printOrder)
+                        : printOrder.total
+                const templateOption = customOrderPrint.getQuickPrintTemplateOptions([template])[0]
+                const invoiceData: InvoiceSnapshotInput = {
+                    invoiceid: printOrder.orderNumber,
+                    totalAmount,
+                    settlementCurrency: printOrder.currency,
+                    origin: orderKind === 'sales' ? 'sales_order' : 'purchase_order',
+                    createdBy: user?.id,
+                    createdByName: creatorName || 'Unknown',
+                    cashierName: creatorName || 'Unknown',
+                    printFormat: document.format,
+                    orderId: printOrder.id,
+                }
+                const saved = await persistPrintDocument({
+                    workspaceId,
+                    invoiceData,
+                    effectiveId: printOrder.id,
+                    blob: document.blob,
+                    format: document.format,
+                    author: { id: user?.id, name: user?.name || creatorName || 'Unknown' },
+                    metadata: {
+                        module: 'orders',
+                        title: document.title,
+                        templateId: template.id,
+                        templateLabel: templateOption?.label || template.label || null,
+                    },
+                })
+                return { storagePending: saved.version.syncStatus === 'pending' }
+            },
+        }
+    }, [creatorName, customOrderPrint.buildTemplatePdf, customOrderPrint.getQuickPrintTemplateOptions, customOrderPrint.isQuickPrintTemplateCompatible, customOrderPrint.loadQuickPrintTemplates, hasCapability, resolved, returnPrintData, user?.id, user?.name, workspaceId])
+
+    const notifyQuickPrintError = useCallback((error: unknown) => {
+        const reason = error instanceof QuickPrintError ? error.reason : null
+        const messages = {
+            disabled: ['orders.quickPrint.disabledTitle', 'orders.quickPrint.disabledDescription'],
+            'printer-unconfigured': ['orders.quickPrint.printerRequiredTitle', 'orders.quickPrint.printerRequiredDescription'],
+            'printer-unavailable': ['orders.quickPrint.printerUnavailableTitle', 'orders.quickPrint.printerUnavailableDescription'],
+            'no-primary-template': ['orders.quickPrint.noTemplateTitle', 'orders.quickPrint.noTemplateDescription'],
+            'template-unavailable': ['orders.quickPrint.templateUnavailableTitle', 'orders.quickPrint.templateUnavailableDescription'],
+            'unsupported-platform': ['orders.quickPrint.errorTitle', 'orders.quickPrint.errorDescription'],
+        } as const
+        const [titleKey, descriptionKey] = reason
+            ? messages[reason]
+            : ['orders.quickPrint.errorTitle', 'orders.quickPrint.errorDescription'] as const
+        toast({
+            title: t(titleKey, { defaultValue: 'Quick Print could not continue' }),
+            description: t(descriptionKey, { defaultValue: 'Check Quick Print settings and try again.' }),
+            variant: 'destructive',
+        })
+    }, [t, toast])
+
+    const showQuickPrintSuccess = useCallback((storagePending?: boolean) => {
+        toast({
+            title: storagePending
+                ? t('orders.quickPrint.printedPendingTitle', { defaultValue: 'Printed; document save is queued' })
+                : t('orders.quickPrint.successTitle', { defaultValue: 'Document sent to the Quick Print printer' }),
+            description: storagePending
+                ? t('orders.quickPrint.printedPendingDescription', { defaultValue: 'The print was sent. The saved document will upload when the connection is available.' })
+                : t('orders.quickPrint.successDescription', { defaultValue: 'The document was sent directly to your configured printer.' }),
+        })
+    }, [t, toast])
+
+    const handleQuickPrint = useCallback(async () => {
+        if (quickPrintActionRef.current || !resolved) return
+        if (!hasPermission('orders.print' as any)) {
+            toast({
+                title: t('orders.quickPrint.errorTitle', { defaultValue: 'Quick Print could not continue' }),
+                description: t('orders.quickPrint.permissionDescription', { defaultValue: 'You do not have permission to print this order.' }),
+                variant: 'destructive',
+            })
+            return
+        }
+
+        quickPrintActionRef.current = true
+        setIsQuickPrinting(true)
+        try {
+            const flow = createQuickPrintFlow()
+            if (!flow) return
+            const result = await quickPrintService.start(flow)
+            if (result.status === 'selection-required') {
+                setQuickPrintTemplates(customOrderPrint.getQuickPrintTemplateOptions(result.templates))
+                setIsQuickPrintSelectionOpen(true)
+            } else if (result.status === 'printed') {
+                showQuickPrintSuccess(result.storagePending)
+            }
+        } catch (error) {
+            console.error('[Orders] Quick Print failed:', error)
+            notifyQuickPrintError(error)
+        } finally {
+            quickPrintActionRef.current = false
+            setIsQuickPrinting(false)
+        }
+    }, [createQuickPrintFlow, customOrderPrint.getQuickPrintTemplateOptions, hasPermission, notifyQuickPrintError, resolved, showQuickPrintSuccess, t, toast])
+
+    const handleQuickPrintTemplateSelection = useCallback((
+        _format: PrintFormat,
+        template?: PrintSelectionTemplateOption['template'],
+        _nativeTemplateKey?: string,
+        printVersion?: OrderPrintVersion,
+    ) => {
+        if (!template || quickPrintActionRef.current) return
+        quickPrintActionRef.current = true
+        setIsQuickPrinting(true)
+        void (async () => {
+            try {
+                const flow = createQuickPrintFlow()
+                if (!flow) return
+                const result = await quickPrintService.printSelected(flow, template.id, { printVersion })
+                if (result.status === 'printed') {
+                    setIsQuickPrintSelectionOpen(false)
+                    showQuickPrintSuccess(result.storagePending)
+                }
+            } catch (error) {
+                console.error('[Orders] Quick Print template selection failed:', error)
+                notifyQuickPrintError(error)
+            } finally {
+                quickPrintActionRef.current = false
+                setIsQuickPrinting(false)
+            }
+        })()
+    }, [createQuickPrintFlow, notifyQuickPrintError, showQuickPrintSuccess])
 
     useEffect(() => {
         if (!pendingPrintRefresh || pendingPrintRefresh.orderId !== orderId) return
@@ -1856,19 +2026,41 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                 : (t('orders.actions.showPrintedInvoice') || 'Show Printed Invoice (PDF)')}
                         </Button>
                     )}
-                    <Button
-                        variant="outline"
-                        onClick={() => { void openPrintPreview() }}
-                        disabled={isRefreshingOrderForPrint}
-                        className="gap-2 print:hidden bg-background"
-                    >
-                        {isRefreshingOrderForPrint
-                            ? <Loader2 className="h-4 w-4 animate-spin" />
-                            : <Printer className="h-4 w-4" />}
-                        {isRefreshingOrderForPrint
-                            ? (t('common.loading') || 'Loading...')
-                            : (t('common.print') || 'Print')}
-                    </Button>
+                    <div className="inline-flex print:hidden">
+                        <Button
+                            variant="outline"
+                            onClick={() => { void openPrintPreview() }}
+                            disabled={isRefreshingOrderForPrint}
+                            className="gap-2 rounded-r-none bg-background"
+                        >
+                            {isRefreshingOrderForPrint
+                                ? <Loader2 className="h-4 w-4 animate-spin" />
+                                : <Printer className="h-4 w-4" />}
+                            {isRefreshingOrderForPrint
+                                ? (t('common.loading') || 'Loading...')
+                                : (t('common.print') || 'Print')}
+                        </Button>
+                        {isWindowsTauri() && (
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="icon"
+                            aria-label={t('orders.quickPrint.action', { defaultValue: 'Quick Print' })}
+                            title={t('orders.quickPrint.action', { defaultValue: 'Quick Print' })}
+                            onClick={(event) => {
+                                event.preventDefault()
+                                event.stopPropagation()
+                                void handleQuickPrint()
+                            }}
+                            disabled={isQuickPrinting || isRefreshingOrderForPrint || !hasPermission('orders.print' as any)}
+                            className="rounded-l-none border-l-0 bg-background"
+                        >
+                            {isQuickPrinting
+                                ? <Loader2 className="h-4 w-4 animate-spin" />
+                                : <Zap className="h-4 w-4" />}
+                        </Button>
+                        )}
+                    </div>
                     </>}
                 </div>
             </div>
@@ -3103,6 +3295,19 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                     navigate('/custom-templates?new=return')
                 } : undefined}
             />
+            {isWindowsTauri() && (
+            <PrintSelectionModal
+                isOpen={isQuickPrintSelectionOpen}
+                onClose={() => {
+                    if (!isQuickPrinting) setIsQuickPrintSelectionOpen(false)
+                }}
+                onSelect={handleQuickPrintTemplateSelection}
+                nativeOptions={[]}
+                templateOptions={quickPrintTemplates}
+                isLoading={isQuickPrinting}
+                showAllTemplateOptions
+            />
+            )}
         </div>
     )
 }

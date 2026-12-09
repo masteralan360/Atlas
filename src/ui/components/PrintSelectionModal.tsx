@@ -58,6 +58,8 @@ interface PrintSelectionModalProps {
     /** Temporarily disables format choices while their printable data is loading. */
     isLoading?: boolean
     loadingMessage?: string
+    /** Shows every supplied template together for flows that select a concrete saved layout. */
+    showAllTemplateOptions?: boolean
 }
 
 function PrintOptionIcon({ format, custom = false }: { format: PrintFormat; custom?: boolean }) {
@@ -121,12 +123,14 @@ export function PrintSelectionModal({
     allowA4Document = false,
     isLoading = false,
     loadingMessage,
+    showAllTemplateOptions = false,
 }: PrintSelectionModalProps) {
     const { t } = useTranslation()
     const { hasCapability } = useWorkspace()
     const canUseA4Invoices = allowA4Document || hasCapability('a4PdfInvoices')
-    const hasPrintVersionSelector = nativeOptions.some((option) => option.returned)
+    const hasPrintVersionSelector = !showAllTemplateOptions && (nativeOptions.some((option) => option.returned)
         || templateOptions.some((option) => option.returned)
+    )
     const hasNormalPrintOptions = nativeOptions.some((option) => !option.returned)
         || templateOptions.some((option) => !option.returned)
     const [printVersion, setPrintVersion] = useState<OrderPrintVersion>(() =>
@@ -144,7 +148,7 @@ export function PrintSelectionModal({
     )
     const visibleTemplateOptions = templateOptions.filter((option) =>
         (option.format !== 'a4' || canUseA4Invoices || option.allowA4Document)
-        && (isReturnedVersion ? option.returned : !option.returned)
+        && (showAllTemplateOptions || (isReturnedVersion ? option.returned : !option.returned))
     )
     // A saved return layout is the destination of the creation action, so do not
     // offer to create another one once the workspace already has one available.

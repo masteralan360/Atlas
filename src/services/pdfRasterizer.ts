@@ -131,29 +131,59 @@ export async function renderPdfPageForNativePrinting(
 
     try {
         const pdf = await loadingTask.promise
-        const safePageNumber = Math.min(Math.max(1, pageNumber), pdf.numPages)
-        const page = await pdf.getPage(safePageNumber)
-        const baseViewport = page.getViewport({ scale: 1 })
-        const widthMm = baseViewport.width * 25.4 / 72
-        const heightMm = baseViewport.height * 25.4 / 72
-        const scale = resolvePdfRenderScale(baseViewport.width, maxWidthPx)
-        const viewport = page.getViewport({ scale })
-        const canvas = document.createElement('canvas')
-        canvas.width = Math.ceil(viewport.width)
-        canvas.height = Math.ceil(viewport.height)
-        const context = canvas.getContext('2d', { alpha: false })
-        if (!context) throw new Error('Unable to create an image for native label printing.')
-
-        context.fillStyle = '#ffffff'
-        context.fillRect(0, 0, canvas.width, canvas.height)
-        await page.render({ canvas, viewport, background: '#ffffff', intent: 'print' }).promise
-
-        return {
-            pngDataUrl: canvas.toDataURL('image/png'),
-            widthMm,
-            heightMm,
-        }
+        return await renderPdfDocumentPageForNativePrinting(pdf, pageNumber, maxWidthPx)
     } finally {
         await loadingTask.destroy()
+    }
+}
+
+export async function renderPdfPagesForNativePrinting(
+    pdfBlob: Blob,
+    { maxWidthPx = 2048 }: Pick<NativePdfRenderOptions, 'maxWidthPx'> = {},
+): Promise<NativePdfPageImage[]> {
+    const pdfjsLib = await import('pdfjs-dist')
+    ensurePdfWorkerConfigured(pdfjsLib)
+
+    const pdfData = new Uint8Array(await pdfBlob.arrayBuffer())
+    const loadingTask = pdfjsLib.getDocument({ data: pdfData })
+
+    try {
+        const pdf = await loadingTask.promise
+        const pages: NativePdfPageImage[] = []
+        for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+            pages.push(await renderPdfDocumentPageForNativePrinting(pdf, pageNumber, maxWidthPx))
+        }
+        return pages
+    } finally {
+        await loadingTask.destroy()
+    }
+}
+
+async function renderPdfDocumentPageForNativePrinting(
+    pdf: import('pdfjs-dist').PDFDocumentProxy,
+    pageNumber: number,
+    maxWidthPx: number,
+): Promise<NativePdfPageImage> {
+    const safePageNumber = Math.min(Math.max(1, pageNumber), pdf.numPages)
+    const page = await pdf.getPage(safePageNumber)
+    const baseViewport = page.getViewport({ scale: 1 })
+    const widthMm = baseViewport.width * 25.4 / 72
+    const heightMm = baseViewport.height * 25.4 / 72
+    const scale = resolvePdfRenderScale(baseViewport.width, maxWidthPx)
+    const viewport = page.getViewport({ scale })
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.ceil(viewport.width)
+    canvas.height = Math.ceil(viewport.height)
+    const context = canvas.getContext('2d', { alpha: false })
+    if (!context) throw new Error('Unable to create an image for native printing.')
+
+    context.fillStyle = '#ffffff'
+    context.fillRect(0, 0, canvas.width, canvas.height)
+    await page.render({ canvas, viewport, background: '#ffffff', intent: 'print' }).promise
+
+    return {
+        pngDataUrl: canvas.toDataURL('image/png'),
+        widthMm,
+        heightMm,
     }
 }

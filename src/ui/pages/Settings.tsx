@@ -47,12 +47,12 @@ import { AdditionalStorefrontsManager } from '@/ui/components/marketplace/Additi
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { Coins } from 'lucide-react'
 import type { IQDDisplayPreference, CurrencyCode, UserSelectableClinicalRegistryType } from '@/local-db/models'
-import { Settings as SettingsIcon, Database, Cloud, Trash2, RefreshCw, User, Copy, Check, CreditCard, Globe, Download, Upload, AlertCircle, Printer, Contact, Fingerprint, Store, ExternalLink, Usb, Bluetooth, Camera, CalendarClock, Menu, Table2, Crown, Loader2, PanelLeftOpen, PanelRightOpen, PanelLeftClose, CircleOff } from 'lucide-react'
+import { Settings as SettingsIcon, Database, Cloud, Trash2, RefreshCw, User, Copy, Check, CreditCard, Globe, Download, Upload, AlertCircle, Printer, Contact, Fingerprint, Store, ExternalLink, Usb, Bluetooth, Camera, CalendarClock, Menu, Table2, Crown, Loader2, PanelLeftOpen, PanelRightOpen, PanelLeftClose, CircleOff, Settings2 } from 'lucide-react'
 import { formatDate, formatDateTime, formatTime, cn, generateId, getHourDisplayPreference, setHourDisplayPreference, type HourDisplayPreference } from '@/lib/utils'
 import { useTheme } from '@/ui/components/theme-provider'
 import { Moon, Sun, Monitor, Unlock, Server, MessageSquare, Bell, MonitorPlay, Wifi } from 'lucide-react'
 import { lazy, Suspense, useState, useEffect, useRef, type ChangeEvent } from 'react'
-import { isAndroidPwa, isMobile, isDesktop, isTauri, isTauriAndroid } from '@/lib/platform'
+import { isAndroidPwa, isMobile, isDesktop, isTauri, isTauriAndroid, isWindowsTauri } from '@/lib/platform'
 import { useExchangeRate } from '@/context/ExchangeRateContext'
 import { getAppSettingSync, setAppSetting } from '@/local-db/settings'
 import { decrypt } from '@/lib/encryption'
@@ -72,6 +72,8 @@ import { getManualRateSource, getManualRateValue, setExchangeRateSource as setSt
 import type { ExchangeRateSource } from '@/lib/exchangeRate'
 import { getRetriableActionToast, isRetriableWebRequestError, normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
 import { DEFAULT_THERMAL_ROLL_WIDTH, THERMAL_ROLL_WIDTHS, isLikelyThermalPrinter, isVirtualPrinter, printService, type StoredThermalPrinter, type ThermalPrinterInfo, type ThermalRollWidth } from '@/services/printService'
+import { quickPrintService, type QuickPrintSettings } from '@/services/quickPrintService'
+import type { SystemPrinterInfo } from '@/services/printService'
 import type { PosReceiptPrintQuality } from '@/services/posReceiptPrintQuality'
 // Notification imports moved to dynamic imports for cross-platform support
 import { registerDeviceTokenIfNeeded } from '@/services/notificationDevice'
@@ -303,6 +305,7 @@ export function Settings() {
     const [mediaDownloadProgress, setMediaDownloadProgress] = useState<{ total: number, current: number, fileName: string } | null>(null)
     const [localMediaCount, setLocalMediaCount] = useState<number | null>(null)
     const [isThermalDialogOpen, setIsThermalDialogOpen] = useState(false)
+    const [isQuickPrintDialogOpen, setIsQuickPrintDialogOpen] = useState(false)
 
     const endAppliedBilling = async () => {
         if (isEndingAppliedBilling || !paygSummary?.pendingBillingMode || paygSummary.pendingBillingTermination || paygSummary.isInherited) return
@@ -361,6 +364,11 @@ export function Settings() {
     const databaseInjectionInputRef = useRef<HTMLInputElement>(null)
     const profilePictureCameraInputRef = useRef<HTMLInputElement>(null)
     const [thermalPrinterMessage, setThermalPrinterMessage] = useState<string | null>(null)
+    const [quickPrintSettings, setQuickPrintSettings] = useState<QuickPrintSettings>({ enabled: false, printer: null })
+    const [quickPrintPrinters, setQuickPrintPrinters] = useState<SystemPrinterInfo[]>([])
+    const [quickPrintMessage, setQuickPrintMessage] = useState<string | null>(null)
+    const [isScanningQuickPrintPrinters, setIsScanningQuickPrintPrinters] = useState(false)
+    const [isQuickPrintActionPending, setIsQuickPrintActionPending] = useState(false)
     const [showAllDetectedPrinters, setShowAllDetectedPrinters] = useState(false)
     const [marketplaceVisibility, setMarketplaceVisibility] = useState<'private' | 'public' | 'link_only'>(features.visibility || 'private')
     const [marketplaceSlug, setMarketplaceSlug] = useState(features.store_slug || '')
@@ -371,6 +379,7 @@ export function Settings() {
     const canUseThermalPrinter = hasCapability('thermalPrinter')
     const isAndroidDirectThermalPwa = isAndroidPwa()
     const isTauriAndroidApp = isTauriAndroid()
+    const quickPrintSupported = isWindowsTauri()
     const directMobileThermalCapabilities = printService.getDirectMobileThermalCapabilities()
     const canUseA4Invoices = hasCapability('a4PdfInvoices')
     const canUseReceiptPrinting = hasCapability('receiptPrinting')
@@ -430,6 +439,96 @@ export function Settings() {
             variant: 'destructive'
         })
     }
+
+    const loadQuickPrintSettings = async () => {
+        if (!quickPrintSupported || !user?.workspaceId) {
+            setQuickPrintSettings({ enabled: false, printer: null })
+            return
+        }
+        try {
+            setQuickPrintSettings(await quickPrintService.getSettings(user.workspaceId))
+        } catch (error) {
+            console.error('[Settings] Failed to load Quick Print preferences:', error)
+            setQuickPrintSettings({ enabled: false, printer: null })
+        }
+    }
+
+    const scanQuickPrintPrinters = async () => {
+        if (!quickPrintSupported) return
+        setQuickPrintMessage(null)
+        setIsScanningQuickPrintPrinters(true)
+        try {
+            const printers = await quickPrintService.listPrinters()
+            setQuickPrintPrinters(printers)
+            if (printers.length === 0) {
+                setQuickPrintMessage(t('settings.printing.quickPrintNoPrinters', {
+                    defaultValue: 'No system printers were detected on this device.'
+                }))
+            }
+        } catch (error) {
+            console.error('[Settings] Failed to scan Quick Print system printers:', error)
+            setQuickPrintPrinters([])
+            setQuickPrintMessage(isMobile()
+                ? t('settings.printing.quickPrintMobileUnsupported', {
+                    defaultValue: 'Quick Print system printers are not available on this mobile device.'
+                })
+                : t('settings.printing.quickPrintScanError', {
+                    defaultValue: isDesktop()
+                        ? 'Could not read the system printer list. Refresh and try again.'
+                        : 'Connect QZ Tray on this device, then refresh the system printer list.'
+                }))
+        } finally {
+            setIsScanningQuickPrintPrinters(false)
+        }
+    }
+
+    const handleQuickPrintEnabledChange = async (enabled: boolean) => {
+        if (!user?.workspaceId || isQuickPrintActionPending) return
+        const previous = quickPrintSettings
+        setQuickPrintSettings({ ...previous, enabled })
+        setIsQuickPrintActionPending(true)
+        try {
+            setQuickPrintSettings(await quickPrintService.setEnabled(user.workspaceId, enabled))
+        } catch (error) {
+            setQuickPrintSettings(previous)
+            showActionError(error, t('settings.printing.quickPrintSaveError', {
+                defaultValue: 'Could not update the Quick Print setting.'
+            }))
+        } finally {
+            setIsQuickPrintActionPending(false)
+        }
+    }
+
+    const handleSetQuickPrintPrinter = async (printer: SystemPrinterInfo) => {
+        if (!user?.workspaceId || isQuickPrintActionPending) return
+        setIsQuickPrintActionPending(true)
+        try {
+            setQuickPrintSettings(await quickPrintService.setPrinter(user.workspaceId, printer))
+            toast({
+                title: t('settings.printing.quickPrintPrinterSavedTitle', { defaultValue: 'Quick Print printer saved' }),
+                description: t('settings.printing.quickPrintPrinterSavedDescription', {
+                    defaultValue: '{{printer}} is now the default printer for Quick Print.',
+                    printer: printer.name
+                })
+            })
+        } catch (error) {
+            showActionError(error, t('settings.printing.quickPrintSaveError', {
+                defaultValue: 'Could not update the Quick Print setting.'
+            }))
+        } finally {
+            setIsQuickPrintActionPending(false)
+        }
+    }
+
+    useEffect(() => {
+        void loadQuickPrintSettings()
+    }, [user?.workspaceId])
+
+    useEffect(() => {
+        if (!isQuickPrintDialogOpen) return
+        void loadQuickPrintSettings()
+        void scanQuickPrintPrinters()
+    }, [isQuickPrintDialogOpen, user?.workspaceId])
 
     useEffect(() => {
         setAutoPrintUponCheckout(printService.isAutoPrintUponCheckoutEnabled(user?.workspaceId || ''))
@@ -3343,6 +3442,51 @@ export function Settings() {
                                         />
                                     </div>
                                     )}
+                                    {quickPrintSupported && (
+                                    <div className="flex flex-col gap-3 p-4 bg-muted/50 rounded-lg border border-border">
+                                        <div className="flex min-w-0 items-center justify-between gap-3">
+                                            <Label className="min-w-0 text-sm font-medium">
+                                                {t('settings.printing.quickPrintTitle', { defaultValue: 'Quick Print' })}
+                                            </Label>
+                                            <div className="flex shrink-0 items-center gap-3">
+                                                <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    size="sm"
+                                                    onClick={() => setIsQuickPrintDialogOpen(true)}
+                                                    disabled={!user?.workspaceId}
+                                                    className="gap-2"
+                                                >
+                                                    <Settings2 className="h-4 w-4" />
+                                                    {t('settings.printing.quickPrintConfigure', { defaultValue: 'Configure' })}
+                                                </Button>
+                                                <Switch
+                                                    checked={quickPrintSettings.enabled}
+                                                    onCheckedChange={(enabled) => void handleQuickPrintEnabledChange(enabled)}
+                                                    disabled={isQuickPrintActionPending || !user?.workspaceId}
+                                                    aria-label={t('settings.printing.quickPrintTitle', { defaultValue: 'Quick Print' })}
+                                                />
+                                            </div>
+                                        </div>
+                                        <p className="break-words text-xs text-muted-foreground">
+                                            {quickPrintSettings.printer
+                                                ? t('settings.printing.quickPrintPrinterSummary', {
+                                                    defaultValue: '{{status}} · {{printer}}',
+                                                    status: quickPrintSettings.enabled
+                                                        ? t('settings.printing.quickPrintEnabled', { defaultValue: 'Enabled' })
+                                                        : t('settings.printing.quickPrintDisabled', { defaultValue: 'Disabled' }),
+                                                    printer: quickPrintSettings.printer.name
+                                                })
+                                                : quickPrintSettings.enabled
+                                                    ? t('settings.printing.quickPrintMissingPrinter', {
+                                                        defaultValue: 'Enabled, but no printer is configured on this device.'
+                                                    })
+                                                    : t('settings.printing.quickPrintDescription', {
+                                                        defaultValue: 'Send eligible primary templates directly to a saved system printer.'
+                                                    })}
+                                        </p>
+                                    </div>
+                                    )}
                                     {canUseThermalPrinter && (<>
                                     <div className="flex items-center justify-between p-4 bg-muted/50 rounded-lg border border-border">
                                         <div className="space-y-0.5 pr-4">
@@ -4645,6 +4789,136 @@ export function Settings() {
                         </AppDialogFooter>
                     </AppDialogContent>
                 </AppDialog>
+
+                {quickPrintSupported && (
+                <AppDialog
+                    open={isQuickPrintDialogOpen}
+                    onOpenChange={(open) => {
+                        if (!open && (isQuickPrintActionPending || isScanningQuickPrintPrinters)) return
+                        setIsQuickPrintDialogOpen(open)
+                    }}
+                >
+                    <AppDialogContent
+                        className="max-w-2xl"
+                        showCloseButton={!isQuickPrintActionPending && !isScanningQuickPrintPrinters}
+                    >
+                        <AppDialogHeader>
+                            <AppDialogTitle className="flex items-center gap-2">
+                                <Printer className="h-5 w-5 text-primary" />
+                                {t('settings.printing.quickPrintDialogTitle', { defaultValue: 'Quick Print System Printer' })}
+                            </AppDialogTitle>
+                            <AppDialogDescription>
+                                {t('settings.printing.quickPrintDialogDescription', {
+                                    defaultValue: 'Choose the device printer that Quick Print should use. This preference is stored on this device and is separate from Thermal Printing.'
+                                })}
+                            </AppDialogDescription>
+                        </AppDialogHeader>
+
+                        <AppDialogBody className="space-y-4">
+                            <div className="flex items-center justify-between gap-3 rounded-xl border bg-muted/30 p-3">
+                                <div className="min-w-0 space-y-1">
+                                    <p className="text-sm font-semibold">
+                                        {t('settings.printing.quickPrintCurrentPrinter', { defaultValue: 'Default Quick Print printer' })}
+                                    </p>
+                                    {quickPrintSettings.printer ? (
+                                        <>
+                                            <p className="truncate text-sm">{quickPrintSettings.printer.name}</p>
+                                            <p className="text-xs text-muted-foreground">
+                                                {quickPrintSettings.printer.interface_type}
+                                            </p>
+                                            {!isScanningQuickPrintPrinters && !quickPrintPrinters.some((printer) =>
+                                                printer.name === quickPrintSettings.printer?.name
+                                                || printer.identifier === quickPrintSettings.printer?.identifier
+                                            ) ? (
+                                                <p className="text-xs text-amber-700 dark:text-amber-300">
+                                                    {t('settings.printing.quickPrintSavedPrinterUnavailable', {
+                                                        defaultValue: 'This saved printer is not currently detected. Your preference is still saved.'
+                                                    })}
+                                                </p>
+                                            ) : null}
+                                        </>
+                                    ) : (
+                                        <p className="text-xs text-muted-foreground">
+                                            {t('settings.printing.quickPrintNoPrinterSelected', { defaultValue: 'No printer is selected yet.' })}
+                                        </p>
+                                    )}
+                                </div>
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => void scanQuickPrintPrinters()}
+                                    disabled={isScanningQuickPrintPrinters || isQuickPrintActionPending}
+                                    className="shrink-0 gap-2"
+                                >
+                                    <RefreshCw className={cn('h-4 w-4', isScanningQuickPrintPrinters && 'animate-spin')} />
+                                    {t('settings.printing.quickPrintRefresh', { defaultValue: 'Refresh' })}
+                                </Button>
+                            </div>
+
+                            {quickPrintMessage ? (
+                                <div className="rounded-xl border border-dashed p-4 text-sm text-muted-foreground" role="status">
+                                    {quickPrintMessage}
+                                </div>
+                            ) : null}
+
+                            {isScanningQuickPrintPrinters && quickPrintPrinters.length === 0 ? (
+                                <div className="flex items-center justify-center gap-2 py-5 text-sm text-muted-foreground" role="status">
+                                    <Loader2 className="h-4 w-4 animate-spin" />
+                                    {t('settings.printing.quickPrintScanning', { defaultValue: 'Scanning system printers…' })}
+                                </div>
+                            ) : null}
+
+                            <div className="space-y-2">
+                                {quickPrintPrinters.map((printer) => {
+                                    const selected = quickPrintSettings.printer?.identifier === printer.identifier
+                                        || quickPrintSettings.printer?.name === printer.name
+                                    return (
+                                        <div
+                                            key={`${printer.name}-${printer.identifier}`}
+                                            className={cn(
+                                                'flex flex-col gap-3 rounded-xl border p-4 transition-colors sm:flex-row sm:items-center sm:justify-between',
+                                                selected && 'border-primary bg-primary/5'
+                                            )}
+                                        >
+                                            <div className="min-w-0 space-y-1">
+                                                <p className="break-words font-semibold">{printer.displayName || printer.name}</p>
+                                                <p className="text-xs text-muted-foreground">{printer.interface_type}</p>
+                                                <p className="break-all font-mono text-[11px] text-muted-foreground">{printer.identifier}</p>
+                                            </div>
+                                            <Button
+                                                type="button"
+                                                variant={selected ? 'secondary' : 'default'}
+                                                size="sm"
+                                                onClick={() => void handleSetQuickPrintPrinter(printer)}
+                                                disabled={selected || isQuickPrintActionPending || isScanningQuickPrintPrinters}
+                                                className="shrink-0 gap-2"
+                                            >
+                                                {selected ? <Check className="h-4 w-4" /> : <Printer className="h-4 w-4" />}
+                                                {selected
+                                                    ? t('settings.printing.quickPrintSelected', { defaultValue: 'Default printer' })
+                                                    : t('settings.printing.quickPrintSelectPrinter', { defaultValue: 'Use for Quick Print' })}
+                                            </Button>
+                                        </div>
+                                    )
+                                })}
+                            </div>
+                        </AppDialogBody>
+
+                        <AppDialogFooter>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                onClick={() => setIsQuickPrintDialogOpen(false)}
+                                disabled={isQuickPrintActionPending || isScanningQuickPrintPrinters}
+                                className="w-full sm:w-auto"
+                            >
+                                {t('common.close', { defaultValue: 'Close' })}
+                            </Button>
+                        </AppDialogFooter>
+                    </AppDialogContent>
+                </AppDialog>
+                )}
 
                 <Dialog
                     open={isPasswordChangeModalOpen}

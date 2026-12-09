@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
     isDesktop: vi.fn(),
     isAndroidPwa: vi.fn(),
     isTauriAndroid: vi.fn(),
+    isWindowsTauri: vi.fn(),
     invoke: vi.fn(),
     listNativePrinters: vi.fn(),
     printNative: vi.fn(),
@@ -23,7 +24,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/platform', () => ({
     isDesktop: mocks.isDesktop,
     isAndroidPwa: mocks.isAndroidPwa,
-    isTauriAndroid: mocks.isTauriAndroid
+    isTauriAndroid: mocks.isTauriAndroid,
+    isWindowsTauri: mocks.isWindowsTauri
 }))
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -84,11 +86,36 @@ describe('PWA thermal printing through QZ Tray', () => {
         mocks.isDesktop.mockReturnValue(false)
         mocks.isAndroidPwa.mockReturnValue(false)
         mocks.isTauriAndroid.mockReturnValue(false)
+        mocks.isWindowsTauri.mockReturnValue(false)
         mocks.qzIsActive.mockReturnValue(false)
         mocks.qzConnect.mockResolvedValue(undefined)
         mocks.qzCreateConfig.mockReturnValue({ printer: 'EPSON TM-T20' })
         mocks.qzPrint.mockResolvedValue(undefined)
         mocks.renderReceiptImageToEscPos.mockResolvedValue(new Uint8Array([27, 64, 29, 86, 0]))
+    })
+
+    it('blocks Quick Print printer access and direct printing outside Windows Tauri', async () => {
+        await expect(printService.listAllSystemPrinters()).rejects.toThrow('auto_scan_native_printing_unavailable')
+        await expect(printService.printPdfDirectToSystemPrinter(new Blob(['pdf']), 'Office Printer', 'Order'))
+            .rejects.toThrow('auto_scan_native_printing_unavailable')
+
+        expect(mocks.qzConnect).not.toHaveBeenCalled()
+        expect(mocks.qzPrint).not.toHaveBeenCalled()
+    })
+
+    it('lists Quick Print system printers through the Windows Tauri bridge', async () => {
+        mocks.isDesktop.mockReturnValue(true)
+        mocks.isWindowsTauri.mockReturnValue(true)
+        const printers = [{
+            name: 'Office Printer',
+            identifier: 'Office Printer',
+            interface_type: 'Windows printer',
+        }]
+        mocks.invoke.mockResolvedValue(printers)
+
+        await expect(printService.listAllSystemPrinters()).resolves.toEqual(expect.arrayContaining(printers))
+        expect(mocks.invoke).toHaveBeenCalledWith('list_auto_scan_printers')
+        expect(mocks.qzConnect).not.toHaveBeenCalled()
     })
 
     it('discovers local PWA printers through QZ Tray', async () => {

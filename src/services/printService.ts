@@ -1,8 +1,8 @@
 import i18n from '@/i18n/config'
 import { formatCurrency, formatDocumentDateTime } from '@/lib/utils'
 import { invoke } from '@tauri-apps/api/core'
-import { isAndroidPwa, isDesktop, isTauriAndroid } from '@/lib/platform'
-import { renderPdfPageForNativePrinting } from '@/services/pdfRasterizer'
+import { isAndroidPwa, isDesktop, isTauriAndroid, isWindowsTauri } from '@/lib/platform'
+import { renderPdfPageForNativePrinting, renderPdfPagesForNativePrinting } from '@/services/pdfRasterizer'
 import { clearAppSetting, getAppSetting, getAppSettingSync, setAppSetting } from '@/local-db/settings'
 import {
     getDirectMobileThermalCapabilities,
@@ -339,6 +339,51 @@ async function isSystemPrinterAvailable(printerName: string): Promise<boolean> {
     }
 }
 
+async function listAllSystemPrinters(): Promise<SystemPrinterInfo[]> {
+    if (!isWindowsTauri()) throw new AutoScanNativePrintingUnavailableError()
+    return listSystemPrinters()
+}
+
+async function isQuickPrintPrinterAvailable(printerName: string): Promise<boolean> {
+    if (!isWindowsTauri()) throw new AutoScanNativePrintingUnavailableError()
+    return isSystemPrinterAvailable(printerName)
+}
+
+async function blobToBase64(blob: Blob) {
+    const bytes = new Uint8Array(await blob.arrayBuffer())
+    let binary = ''
+    const chunkSize = 0x8000
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize))
+    }
+    return btoa(binary)
+}
+
+async function printPdfDirectToSystemPrinter(pdfBlob: Blob, printerName: string, title: string): Promise<void> {
+    if (!isWindowsTauri()) throw new AutoScanNativePrintingUnavailableError()
+    if (!printerName.trim()) throw new AutoScanPrinterUnavailableError()
+
+    if (import.meta.env.DEV && printerName === DEV_AUTO_SCAN_PRINTER_NAME) {
+        const destinationPath = await invoke<string>('save_auto_scan_label_for_dev', {
+            pdfBase64: await blobToBase64(pdfBlob),
+            title,
+        })
+        console.info('[Quick Print dev print] status=saved destination_path=', destinationPath)
+        return
+    }
+
+    if (!await isSystemPrinterAvailable(printerName)) throw new AutoScanPrinterUnavailableError()
+
+    const images = await renderPdfPagesForNativePrinting(pdfBlob)
+    if (images.length < 1 || images.length > 100) throw new Error('quick_print_page_count_unsupported')
+    const pages = images.map((image) => ({
+        pngBase64: image.pngDataUrl.replace(/^data:image\/png;base64,/, ''),
+        pageWidthMm: image.widthMm,
+        pageHeightMm: image.heightMm,
+    }))
+    await invoke('print_auto_scan_pdf_pages', { printerName, pages, title })
+}
+
 async function watchSystemPrinterStatus(
     printerName: string,
     onAvailabilityChange: (available: boolean) => void,
@@ -539,11 +584,20 @@ export const printService = {
     /** Lists the device's installed printers through Atlas's native desktop print bridge. */
     listSystemPrinters,
 
+    /** Lists every installed system printer available to Quick Print on Windows Tauri. */
+    listAllSystemPrinters,
+
     /** Sends a PDF directly to the named local printer without opening a print dialog. */
     printPdfToSystemPrinter,
 
     /** Checks the OS-reported status of the selected Auto Scan printer. */
     isSystemPrinterAvailable,
+
+    /** Checks that a configured Quick Print printer is still detected by this device. */
+    isQuickPrintPrinterAvailable,
+
+    /** Prints every page of a PDF without opening the native print dialog. */
+    printPdfDirectToSystemPrinter,
 
     /** Watches the selected installed printer for OS-reported offline and error states. */
     watchSystemPrinterStatus,

@@ -32,6 +32,10 @@ export const isIosPwa = () => {
 /** Android native app shell, including the Tauri WebView. */
 export const isTauriAndroid = () => isAndroid() && isTauri();
 export const isDesktop = () => isTauri() && !isMobile();
+export const isWindowsTauri = () =>
+    isDesktop()
+    && typeof navigator !== 'undefined'
+    && /Windows/i.test(navigator.userAgent);
 export const isWeb = () => !isTauri();
 
 export type Platform = 'desktop' | 'mobile' | 'web';

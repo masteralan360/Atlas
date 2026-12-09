@@ -10,16 +10,15 @@ import {
     RefundPrimaryA4InvoiceTemplate,
     SaleReceiptBase
 } from '@/ui/components'
-import { saveInvoiceFromSnapshot, useWorkspaceContacts } from '@/local-db/hooks'
+import { useWorkspaceContacts } from '@/local-db/hooks'
 import { useAuth } from '@/auth'
-import { db, type Invoice } from '@/local-db'
+import { type Invoice } from '@/local-db'
 import { generateInvoicePdf, generateTemplatePdf, isInvoicePrintFormat, type InvoicePrintFormat, type PrintFormat } from '@/services/pdfGenerator'
 import { printPdfBlob } from '@/services/pdfPrintService'
-import { reportPdfProgress } from '@/services/pdfProgress'
 import {
     disableInvoiceQrInLocalMode
 } from '@/services/localInvoiceStorage'
-import { persistInvoiceVersion } from '@/services/invoiceVersionService'
+import { persistPrintDocument } from '@/services/printDocumentPersistence'
 import { useWorkspace, type WorkspaceFeatures } from '@/workspace'
 import { useWorkspacePermissions } from '@/permissions/WorkspacePermissionsContext'
 import { getRetriableActionToast, isRetriableWebRequestError, normalizeSupabaseActionError } from '@/lib/supabaseRequest'
@@ -376,28 +375,22 @@ export function PrintFlow({
             const invoicePrintFormat: InvoicePrintFormat = printFormat
 
             const activeBlob = preGeneratedBlob || await ensureSaveBlob()
-            let savedInvoice: Invoice | null = null
-            let invoiceVersionPendingSync = false
-
-            const snapshotData: any = {
-                ...invoiceData,
-                sourceId: effectiveId,
-                createdBy: invoiceData.createdBy || user?.id,
-                createdByName: invoiceData.createdByName || user?.name,
-                printFormat: invoicePrintFormat,
-            }
-            if (invoicePrintFormat === 'a4') { snapshotData.pdfBlobA4 = activeBlob }
-            else { snapshotData.pdfBlobReceipt = activeBlob }
-
-            savedInvoice = await saveInvoiceFromSnapshot(workspaceId, snapshotData, effectiveId)
-            const confirmedInvoice = await db.invoices.get(effectiveId)
-            if (confirmedInvoice) savedInvoice = confirmedInvoice
-            if (!savedInvoice) throw new Error('Invoice snapshot could not be saved')
-
-            if (savedInvoice) {
-                const finalBlob = preGeneratedBlob || (!pdfBuilder && pdfData && printableFeatures
+            const { invoice: savedInvoice, version: persistedVersion } = await persistPrintDocument({
+                workspaceId,
+                invoiceData,
+                effectiveId,
+                blob: activeBlob,
+                format: invoicePrintFormat,
+                author: { id: user?.id, name: user?.name },
+                metadata: {
+                    module: module || null,
+                    title: title || null,
+                    templateId: customTemplate?.templateId || null,
+                    templateLabel: customTemplate?.label || null,
+                },
+                resolveFinalBlob: async (confirmedInvoice) => preGeneratedBlob || (!pdfBuilder && pdfData && printableFeatures
                     ? await generateInvoicePdf({
-                        data: { ...pdfData, ...savedInvoice, id: savedInvoice.sourceId || savedInvoice.id, invoiceid: savedInvoice.invoiceid, sequenceId: savedInvoice.sequenceId },
+                        data: { ...pdfData, ...confirmedInvoice, id: confirmedInvoice.sourceId || confirmedInvoice.id, invoiceid: confirmedInvoice.invoiceid, sequenceId: confirmedInvoice.sequenceId },
                         format: invoicePrintFormat,
                         workspaceId: workspaceId || '',
                         features: { ...printableFeatures, logo_url: printableFeatures?.logo_url || undefined },
@@ -405,24 +398,9 @@ export function PrintFlow({
                         translations,
                         workspaceFooterContacts
                     })
-                    : activeBlob)
-
-                reportPdfProgress(0.96, 'print.progressSavingInvoice')
-                const persistedVersion = await persistInvoiceVersion({
-                    invoice: { ...savedInvoice, sourceId: savedInvoice.sourceId || effectiveId },
-                    blob: finalBlob,
-                    format: invoicePrintFormat,
-                    author: { id: user?.id, name: user?.name || savedInvoice.createdByName },
-                    metadata: {
-                        module: module || null,
-                        title: title || null,
-                        templateId: customTemplate?.templateId || null,
-                        templateLabel: customTemplate?.label || null,
-                    },
-                })
-                invoiceVersionPendingSync = persistedVersion.syncStatus === 'pending'
-                reportPdfProgress(1, 'print.progressSavingInvoice')
-            }
+                    : activeBlob),
+            })
+            const invoiceVersionPendingSync = persistedVersion.syncStatus === 'pending'
 
             if (savedInvoice) {
                 toast({
