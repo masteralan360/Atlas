@@ -132,6 +132,7 @@ import { getStoredLocalInvoicePdfPath } from '@/services/localInvoiceStorage'
 import { r2Service } from '@/services/r2Service'
 import { getWorkspaceUsageLimitMessage, isWorkspaceUsageLimitError } from '@/lib/workspaceUsage'
 import { getWorkspaceDataMode } from '@/workspace/workspaceMode'
+import { runCrudOperation, type CrudStageLayer, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
 import { SalesOrderIntegrityAuditDialog } from './SalesOrderIntegrityAuditDialog'
 import { SalesOrderAuditBreadcrumbAction } from './SalesOrderAuditBreadcrumbAction'
 import { useDeferredTransactionIntegrityAudit } from '@/ui/components/integrity-audit/useDeferredTransactionIntegrityAudit'
@@ -181,6 +182,16 @@ function paymentLabel(t: (key: string) => string, method?: string | null) {
         case 'ecommerce': return 'E-Commerce'
         default: return method || '-'
     }
+}
+
+function measureQuickPrintStage<T>(
+    trace: CrudTraceHandle | undefined,
+    labelKey: string,
+    layer: CrudStageLayer,
+    work: () => Promise<T> | T,
+    detailsKey?: string,
+): Promise<T> {
+    return trace ? trace.measure(labelKey, layer, work, detailsKey) : Promise.resolve(work())
 }
 
 function readViewMode() {
@@ -744,7 +755,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
         }
     }, [customOrderPrint.resetSelection, isLocalMode, isOnline, isRefreshingOrderForPrint, resolved, t, toast, workspaceId])
 
-    const createQuickPrintFlow = useCallback((): QuickPrintFlow<Awaited<ReturnType<typeof customOrderPrint.loadQuickPrintTemplates>>[number]> | null => {
+    const createQuickPrintFlow = useCallback((trace?: CrudTraceHandle): QuickPrintFlow<Awaited<ReturnType<typeof customOrderPrint.loadQuickPrintTemplates>>[number]> | null => {
         if (!resolved) return null
         const printOrder = resolved.order
         const orderKind = resolved.kind
@@ -753,11 +764,16 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
             workspaceId,
             flowKey: 'orders',
             documentId: printOrder.id,
-            loadTemplates: customOrderPrint.loadQuickPrintTemplates,
+            loadTemplates: () => measureQuickPrintStage(
+                trace,
+                'crudDebugger.stages.quickPrintTemplateLookup',
+                'data',
+                customOrderPrint.loadQuickPrintTemplates,
+            ),
             isCompatible: (template) => customOrderPrint.isQuickPrintTemplateCompatible(template)
                 && (template.module_type_key === ORDER_RECEIPT_TEMPLATE_KEY
                     || hasCapability('a4PdfInvoices')),
-            renderDocument: async (template, selection) => {
+            renderDocument: async (template, selection) => measureQuickPrintStage(trace, 'crudDebugger.stages.quickPrintDocumentRender', 'application', async () => {
                 const selectedVersion = (selection as { printVersion?: OrderPrintVersion } | undefined)?.printVersion || 'adjusted'
                 const format = template.module_type_key === ORDER_RECEIPT_TEMPLATE_KEY ? 'receipt' as const : 'a4' as const
                 const blob = await customOrderPrint.buildTemplatePdf({
@@ -771,8 +787,8 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                     format,
                     title: templateOption?.label || template.label || printOrder.orderNumber,
                 }
-            },
-            persistDocument: async (template, document, selection) => {
+            }),
+            persistDocument: async (template, document, selection) => measureQuickPrintStage(trace, 'crudDebugger.stages.quickPrintDocumentPersistence', 'persistence', async () => {
                 const selectedVersion = (selection as { printVersion?: OrderPrintVersion } | undefined)?.printVersion || 'adjusted'
                 const printVersion = template.module_type_key === ORDER_ATLAS_STANDARD_RETURN_TEMPLATE_KEY
                     && Boolean(returnPrintData?.lines.length)
@@ -810,7 +826,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                     },
                 })
                 return { storagePending: saved.version.syncStatus === 'pending' }
-            },
+            }),
         }
     }, [creatorName, customOrderPrint.buildTemplatePdf, customOrderPrint.getQuickPrintTemplateOptions, customOrderPrint.isQuickPrintTemplateCompatible, customOrderPrint.loadQuickPrintTemplates, hasCapability, resolved, returnPrintData, user?.id, user?.name, workspaceId])
 
@@ -859,15 +875,39 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
         quickPrintActionRef.current = true
         setIsQuickPrinting(true)
         try {
-            const flow = createQuickPrintFlow()
-            if (!flow) return
-            const result = await quickPrintService.start(flow)
-            if (result.status === 'selection-required') {
-                setQuickPrintTemplates(customOrderPrint.getQuickPrintTemplateOptions(result.templates))
-                setIsQuickPrintSelectionOpen(true)
-            } else if (result.status === 'printed') {
-                showQuickPrintSuccess(result.storagePending)
-            }
+            await runCrudOperation({
+                action: 'read',
+                entityKey: resolved.kind === 'sales' ? 'salesOrder' : 'purchaseOrder',
+                entityId: resolved.order.id,
+                workspaceId,
+            }, async (trace) => {
+                await measureQuickPrintStage(trace, 'crudDebugger.stages.quickPrintButtonClick', 'interaction', () => undefined)
+                const flow = await measureQuickPrintStage(
+                    trace,
+                    'crudDebugger.stages.quickPrintFlowPreparation',
+                    'application',
+                    () => createQuickPrintFlow(trace),
+                )
+                if (!flow) return
+
+                const result = await measureQuickPrintStage(
+                    trace,
+                    'crudDebugger.stages.quickPrintExecution',
+                    'application',
+                    () => quickPrintService.start(flow),
+                    'crudDebugger.details.quickPrintExecutionBoundary',
+                )
+                if (result.status === 'selection-required') {
+                    await measureQuickPrintStage(trace, 'crudDebugger.stages.quickPrintSelectionDialog', 'interaction', () => {
+                        setQuickPrintTemplates(customOrderPrint.getQuickPrintTemplateOptions(result.templates))
+                        setIsQuickPrintSelectionOpen(true)
+                    })
+                } else if (result.status === 'printed') {
+                    await measureQuickPrintStage(trace, 'crudDebugger.stages.quickPrintOutcome', 'response', () => {
+                        showQuickPrintSuccess(result.storagePending)
+                    })
+                }
+            })
         } catch (error) {
             console.error('[Orders] Quick Print failed:', error)
             notifyQuickPrintError(error)
@@ -875,7 +915,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
             quickPrintActionRef.current = false
             setIsQuickPrinting(false)
         }
-    }, [createQuickPrintFlow, customOrderPrint.getQuickPrintTemplateOptions, hasPermission, notifyQuickPrintError, resolved, showQuickPrintSuccess, t, toast])
+    }, [createQuickPrintFlow, customOrderPrint.getQuickPrintTemplateOptions, hasPermission, notifyQuickPrintError, resolved, showQuickPrintSuccess, t, toast, workspaceId])
 
     const handleQuickPrintTemplateSelection = useCallback((
         _format: PrintFormat,
@@ -883,18 +923,40 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
         _nativeTemplateKey?: string,
         printVersion?: OrderPrintVersion,
     ) => {
-        if (!template || quickPrintActionRef.current) return
+        if (!template || quickPrintActionRef.current || !resolved) return
         quickPrintActionRef.current = true
         setIsQuickPrinting(true)
         void (async () => {
             try {
-                const flow = createQuickPrintFlow()
-                if (!flow) return
-                const result = await quickPrintService.printSelected(flow, template.id, { printVersion })
-                if (result.status === 'printed') {
-                    setIsQuickPrintSelectionOpen(false)
-                    showQuickPrintSuccess(result.storagePending)
-                }
+                await runCrudOperation({
+                    action: 'read',
+                    entityKey: resolved.kind === 'sales' ? 'salesOrder' : 'purchaseOrder',
+                    entityId: resolved.order.id,
+                    workspaceId,
+                }, async (trace) => {
+                    await measureQuickPrintStage(trace, 'crudDebugger.stages.quickPrintTemplateSelection', 'interaction', () => undefined)
+                    const flow = await measureQuickPrintStage(
+                        trace,
+                        'crudDebugger.stages.quickPrintFlowPreparation',
+                        'application',
+                        () => createQuickPrintFlow(trace),
+                    )
+                    if (!flow) return
+
+                    const result = await measureQuickPrintStage(
+                        trace,
+                        'crudDebugger.stages.quickPrintSelectedExecution',
+                        'application',
+                        () => quickPrintService.printSelected(flow, template.id, { printVersion }),
+                        'crudDebugger.details.quickPrintExecutionBoundary',
+                    )
+                    if (result.status === 'printed') {
+                        await measureQuickPrintStage(trace, 'crudDebugger.stages.quickPrintOutcome', 'response', () => {
+                            setIsQuickPrintSelectionOpen(false)
+                            showQuickPrintSuccess(result.storagePending)
+                        })
+                    }
+                })
             } catch (error) {
                 console.error('[Orders] Quick Print template selection failed:', error)
                 notifyQuickPrintError(error)
@@ -903,7 +965,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                 setIsQuickPrinting(false)
             }
         })()
-    }, [createQuickPrintFlow, notifyQuickPrintError, showQuickPrintSuccess])
+    }, [createQuickPrintFlow, notifyQuickPrintError, resolved, showQuickPrintSuccess, workspaceId])
 
     useEffect(() => {
         if (!pendingPrintRefresh || pendingPrintRefresh.orderId !== orderId) return

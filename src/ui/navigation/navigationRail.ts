@@ -1,5 +1,5 @@
 // Default behavior when no device preference has been saved.
-export const NAVIGATION_RAIL_ENABLED = false
+export const NAVIGATION_RAIL_ENABLED = true
 export const NAVIGATION_RAIL_DEV_ENABLED = true
 export const NAVIGATION_RAIL_MIN_WIDTH = 1280
 export const isNavigationRailEnabled = (viewportWidth: number, enabled: boolean) =>
