@@ -3,6 +3,7 @@ import { errorResponse, jsonResponse } from '../_shared/http.ts'
 import { resolvePublicAssetUrl } from '../_shared/marketplace.ts'
 import {
     isWebsiteStorefrontGatewayRequest,
+    loadVisibleRewardProducts,
     loadVisibleModeProducts,
     loadWebsiteStorefrontContext
 } from '../_shared/websiteStorefront.ts'
@@ -24,7 +25,8 @@ Deno.serve(async (req) => {
         if ('error' in context) return errorResponse(context.error, context.status)
 
         const visible = await loadVisibleModeProducts(adminClient, context, 'retail')
-        const products = visible.productRows
+        const rewardProducts = await loadVisibleRewardProducts(adminClient, context, visible)
+        const products = rewardProducts
             .filter((product) => product.storefront_reward_rarity && rarities.includes(product.storefront_reward_rarity)
                 && (visible.inventoryQuantityByProductId.get(product.id) ?? 0) >= 1)
             .map((product) => ({

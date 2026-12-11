@@ -426,6 +426,34 @@ export async function loadVisibleModeProducts(
     }
 }
 
+export async function loadVisibleRewardProducts(
+    adminClient: ReturnType<typeof createAdminClient>,
+    context: WebsiteStorefrontContext,
+    visibleProducts: VisibleModeProducts
+) {
+    // Rewards use the shared in-stock pool, not the mode-specific purchase
+    // catalog. Wholesale catalog products require a price-book row, while a
+    // free reward must remain eligible without a wholesale selling price.
+    const rewardProductIds = Array.from(visibleProducts.inventoryQuantityByProductId.entries())
+        .filter(([, quantity]) => quantity >= 1)
+        .map(([productId]) => productId)
+    if (rewardProductIds.length === 0) return [] as MarketplaceProductRow[]
+
+    return await loadRowsInBatches<MarketplaceProductRow>(rewardProductIds, async (batchIds) => {
+        const { data, error } = await adminClient
+            .from('products')
+            .select('id, parent_product_id, storefront_reward_rarity, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
+            .eq('workspace_id', context.workspace.id)
+            .eq('is_deleted', false)
+            .eq('is_service', false)
+            .not('storefront_reward_rarity', 'is', null)
+            .in('id', batchIds)
+            .order('name', { ascending: true })
+
+        return { data: data as MarketplaceProductRow[] | null, error }
+    })
+}
+
 export function allocateVisibleProductQuantity(
     visibleProducts: VisibleModeProducts,
     productId: string,

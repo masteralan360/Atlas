@@ -28,6 +28,7 @@ import {
     JUMLA_KHALEEJ_SITE_KEY,
     JUMLA_KHALEEJ_WHOLESALE_MINIMUM_QUANTITY,
     allocateVisibleProductQuantity,
+    loadVisibleRewardProducts,
     loadVisibleModeProducts,
     loadWebsiteStorefrontContext,
     parseWebsiteStorefrontMode,
@@ -40,7 +41,7 @@ import {
 import { getJumlaKhaleejVipPackagingFeeIqd } from '../_shared/jumlaKhaleejPackaging.ts'
 
 type PlaceStorefrontOrderRequest = {
-    action?: 'prepare_spin' | 'place_order'
+    action?: 'prepare_spin' | 'place_order' | 'resume_order'
     mode?: string
     customer?: {
         name?: string
@@ -138,6 +139,51 @@ function isUuid(value: string) {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
 }
 
+function matchesOrderItemQuantities(orderItems: unknown, requestedItems: Map<string, number>) {
+    if (!Array.isArray(orderItems)) return false
+
+    const savedQuantities = new Map<string, number>()
+    for (const value of orderItems) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+        const item = value as Record<string, unknown>
+        if (item.is_storefront_reward === true || typeof item.product_id !== 'string') continue
+        const quantity = Number(item.quantity)
+        if (!Number.isFinite(quantity) || quantity <= 0) return false
+        savedQuantities.set(item.product_id, roundQuantity((savedQuantities.get(item.product_id) ?? 0) + quantity))
+    }
+
+    if (savedQuantities.size !== requestedItems.size) return false
+    for (const [productId, quantity] of requestedItems) {
+        if (Math.abs((savedQuantities.get(productId) ?? -1) - quantity) > 0.000001) return false
+    }
+    return true
+}
+
+function getSavedSpinReward(orderItems: unknown) {
+    if (!Array.isArray(orderItems)) return null
+    const rewards = orderItems.filter((value): value is Record<string, unknown> =>
+        Boolean(value && typeof value === 'object' && !Array.isArray(value))
+        && (value as Record<string, unknown>).is_storefront_reward === true
+        && typeof (value as Record<string, unknown>).product_id === 'string'
+        && spinRarities.includes((value as Record<string, unknown>).storefront_reward_rarity as keyof typeof spinProbabilities)
+        && Number((value as Record<string, unknown>).quantity) === 1
+        && Number((value as Record<string, unknown>).unit_price) === 0
+        && Number((value as Record<string, unknown>).line_total) === 0
+    )
+    if (rewards.length !== 1) return null
+
+    const reward = rewards[0]
+    return {
+        product_id: String(reward.product_id),
+        name: typeof reward.name === 'string' ? reward.name : '',
+        image_url: typeof reward.image_url === 'string' ? reward.image_url : null,
+        rarity: reward.storefront_reward_rarity as keyof typeof spinProbabilities,
+        quantity: 1,
+        unit_price: 0,
+        line_total: 0
+    }
+}
+
 function privateJsonResponse(payload: unknown, init: ResponseInit = {}) {
     const headers = new Headers(init.headers)
     headers.set('Cache-Control', 'private, no-store')
@@ -210,7 +256,7 @@ Deno.serve(async (req) => {
 
     try {
         const action = body.action ?? 'place_order'
-        if (action !== 'prepare_spin' && action !== 'place_order') {
+        if (action !== 'prepare_spin' && action !== 'place_order' && action !== 'resume_order') {
             return errorResponse('A valid checkout action is required')
         }
         const mode = parseWebsiteStorefrontMode(body.mode)
@@ -255,15 +301,57 @@ Deno.serve(async (req) => {
 
         const { data: existingOrder, error: existingOrderError } = await adminClient
             .from('marketplace_orders')
-            .select('id, order_number, tracking_code, packaging_type, packaging_fee')
+            .select('id, order_number, tracking_code, packaging_type, packaging_fee, storefront_mode, customer_phone, items, status, is_deleted')
             .eq('workspace_id', context.workspace.id)
             .eq('checkout_request_id', checkoutRequestId)
             .maybeSingle()
 
         if (existingOrderError) return errorResponse(existingOrderError.message, 500)
         if (existingOrder) {
-            if (action === 'prepare_spin') return errorResponse('This checkout already has a placed order.', 409)
+            if (action === 'prepare_spin') return errorResponse('This checkout already has a placed order.', 409, {
+                code: 'CHECKOUT_ALREADY_PLACED'
+            })
             const existingOrderId = (existingOrder as { id: string }).id
+            if (action === 'resume_order') {
+                const saved = existingOrder as Record<string, unknown>
+                if (saved.status === 'cancelled' || saved.is_deleted === true) {
+                    return errorResponse('The original order is cancelled and cannot be resumed.', 409, {
+                        code: 'CHECKOUT_ORDER_NOT_RESUMABLE'
+                    })
+                }
+
+                const samePhone = String(saved.customer_phone ?? '').replace(/\D/g, '') === customerPhone.replace(/\D/g, '')
+                if (saved.storefront_mode !== mode || !samePhone || !matchesOrderItemQuantities(saved.items, normalizedItems)) {
+                    return errorResponse('The saved order does not match this checkout.', 409, {
+                        code: 'CHECKOUT_ORDER_MISMATCH'
+                    })
+                }
+
+                const expectedPackagingFee = packagingType === 'vip' ? getJumlaKhaleejVipPackagingFeeIqd() : 0
+                if (saved.packaging_type !== packagingType || Number(saved.packaging_fee ?? 0) !== expectedPackagingFee) {
+                    return errorResponse('The saved order packaging details do not match this checkout.', 409, {
+                        code: 'CHECKOUT_ORDER_MISMATCH'
+                    })
+                }
+
+                const spinReward = getSavedSpinReward(saved.items)
+                if (!spinReward) {
+                    return errorResponse('The original order does not contain its saved spin reward.', 409, {
+                        code: 'CHECKOUT_REWARD_NOT_FOUND'
+                    })
+                }
+
+                return privateJsonResponse({
+                    id: existingOrderId,
+                    order_number: String(saved.order_number ?? ''),
+                    tracking_code: String(saved.tracking_code ?? ''),
+                    packaging_type: String(saved.packaging_type ?? 'normal'),
+                    packaging_fee: Number(saved.packaging_fee ?? 0),
+                    spin_unlocked: false,
+                    spin_reward: spinReward,
+                    message: getLocalizedMarketplaceOrderMessage(language)
+                })
+            }
             return privateJsonResponse({
                 id: existingOrderId,
                 order_number: (existingOrder as { order_number: string }).order_number,
@@ -272,6 +360,12 @@ Deno.serve(async (req) => {
                 packaging_fee: Number((existingOrder as { packaging_fee?: number | string | null }).packaging_fee ?? 0),
                 spin_unlocked: await orderHasSpinEntitlement(adminClient, existingOrderId),
                 message: getLocalizedMarketplaceOrderMessage(language)
+            })
+        }
+
+        if (action === 'resume_order') {
+            return errorResponse('No placed order exists for this checkout.', 409, {
+                code: 'CHECKOUT_ORDER_NOT_FOUND'
             })
         }
 
@@ -309,6 +403,10 @@ Deno.serve(async (req) => {
         if (!visibleProducts.marketplaceStorageId) {
             return errorResponse('Marketplace storage is not configured for this store', 409)
         }
+        const needsRewardPool = action === 'prepare_spin' || Boolean(body.spin_draft_id)
+        const visibleRewardProducts = needsRewardPool
+            ? await loadVisibleRewardProducts(adminClient, context, visibleProducts)
+            : []
 
         const productIds = Array.from(normalizedItems.keys())
         const inventoryProductIds = new Set(visibleProducts.inventoryRows.map((row) => row.product_id))
@@ -507,7 +605,7 @@ Deno.serve(async (req) => {
         }
         const orderTotal = Math.max(0, roundStorefrontOrderAmount(subtotal - discountAmount))
 
-        const spinThreshold = mode === 'retail' ? 60_000 : 40_000
+        const spinThreshold = mode === 'retail' ? 35_000 : 80_000
         const qualifyingSubtotal = Math.max(0, roundStorefrontOrderAmount(subtotal - discountAmount))
         const qualifiesForSpin = qualifyingSubtotal > spinThreshold
         const cartFingerprint = await createSpinCartFingerprint({
@@ -520,7 +618,8 @@ Deno.serve(async (req) => {
             packagingFee
         })
 
-        const rewardPool = visibleProducts.productRows
+        const rewardProductsById = new Map(visibleRewardProducts.map((product) => [product.id, product] as const))
+        const rewardPool = visibleRewardProducts
             .filter((product) => product.storefront_reward_rarity && spinRarities.includes(product.storefront_reward_rarity)
                 && (visibleProducts.inventoryQuantityByProductId.get(product.id) ?? 0) >= 1)
             .map((product) => ({
@@ -582,7 +681,7 @@ Deno.serve(async (req) => {
                     })
                 }
                 const currentReward = selection.reward
-                const currentProduct = productsById.get(currentReward.id)
+                const currentProduct = rewardProductsById.get(currentReward.id)
                 const currentStorage = visibleProducts.inventoryAllocationsByProductId.get(currentReward.id)
                     ?.find((source) => Number(source.quantity ?? 0) >= 1)?.storageId
                 if (!currentProduct || !currentStorage) {
@@ -698,7 +797,7 @@ Deno.serve(async (req) => {
 
         if (spinDraft) {
             const rewardProductId = String(spinDraft.product_id)
-            const rewardProduct = productsById.get(rewardProductId)
+            const rewardProduct = rewardProductsById.get(rewardProductId)
             const matchingPoolProduct = rewardPool.find((product) => product.id === rewardProductId
                 && product.rarity === spinDraft?.product_rarity)
             const storageId = String(spinDraft.inventory_storage_id)
