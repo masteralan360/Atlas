@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
-import { Archive, ArrowDown, ArrowUp, ArrowUpDown, BadgeCheck, BadgeDollarSign, CalendarDays, ChevronDown, CircleCheck, CircleDashed, CircleDollarSign, ClipboardCheck, Clock3, CreditCard, EllipsisVertical, Eye, LayoutGrid, List, ListFilter, Loader2, Lock, Package, PackageCheck, PackagePlus, Pencil, Plus, Printer, RefreshCw, RotateCcw, Search, ShoppingCart, SlidersHorizontal, Trash2, Truck, Unlink, UsersRound, Wallet, Warehouse, XCircle, type LucideIcon } from 'lucide-react'
+import { Archive, ArrowDown, ArrowUp, ArrowUpDown, BadgeCheck, BadgeDollarSign, BarChart3, CalendarDays, ChevronDown, CircleCheck, CircleDashed, CircleDollarSign, ClipboardCheck, Clock3, CreditCard, EllipsisVertical, Eye, LayoutGrid, List, ListFilter, Loader2, Lock, Package, PackageCheck, PackagePlus, Pencil, Plus, Printer, RefreshCw, RotateCcw, Search, ShoppingCart, SlidersHorizontal, Trash2, Truck, Unlink, UsersRound, Wallet, Warehouse, XCircle, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { getLocalizedOrderError } from '@/lib/orderErrors'
 import { isEditableUnpaidReservedSalesOrder } from '@/lib/orderEditability'
@@ -40,6 +40,7 @@ import { buildOrderExchangeRatesSnapshot, convertCurrencyAmountWithLiveRates, ge
 import { ORDER_DECIMAL_STEP, roundOrderValue } from '@/lib/orderPrecision'
 import { isBelowMinimumSellingPrice } from '@/lib/minimumSellingPrice'
 import { getDateRangeBounds } from '@/lib/dateRangeFilters'
+import { getOrderAnalyticsPeriods } from '@/lib/orderPeriodAnalytics'
 import { usePaginationBounds, usePaginationState } from '@/hooks/usePaginationState'
 import { createSalesOrderModuleWideIntegrityAuditAdapter } from '@/lib/integrityAudit/salesOrderModuleWide'
 import { createPurchaseOrderModuleWideIntegrityAuditAdapter } from '@/lib/integrityAudit/purchaseOrderModuleWide'
@@ -108,6 +109,7 @@ import { Input } from '@/ui/components/input'
 import { SettlementDialog } from '@/ui/components/payments/SettlementDialog'
 import { PrintFlow } from '@/ui/components/PrintFlow'
 import { DateRangeFilters } from '@/ui/components/DateRangeFilters'
+import { SalesOrderAnalyticsDialog } from '@/ui/components/orders/SalesOrderAnalyticsDialog'
 import {
   Button,
   Card,
@@ -530,6 +532,32 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
         endDate: previousDateRange.end.toISOString()
     } : {}, [previousDateRange])
     const [activeTab, setActiveTab] = useState<OrderTab>(initialTab)
+    const [analyticsNow, setAnalyticsNow] = useState(() => new Date())
+    const [totalOrdersAnalyticsOpen, setTotalOrdersAnalyticsOpen] = useState(false)
+    const [orderValueAnalyticsOpen, setOrderValueAnalyticsOpen] = useState(false)
+    const analyticsPeriods = useMemo(
+        () => getOrderAnalyticsPeriods(dateRange, customDates, analyticsNow, dateFilterDayBoundary),
+        [analyticsNow, customDates, dateFilterDayBoundary, dateRange]
+    )
+    const canOpenSalesOrderAnalytics = activeTab === 'sales' && analyticsPeriods !== null
+
+    useEffect(() => {
+        setAnalyticsNow(new Date())
+    }, [customDates, dateFilterDayBoundary, dateRange])
+
+    useEffect(() => {
+        if (activeTab !== 'sales' || !analyticsPeriods) {
+            setTotalOrdersAnalyticsOpen(false)
+            setOrderValueAnalyticsOpen(false)
+        }
+    }, [activeTab, analyticsPeriods])
+
+    const openSalesOrderAnalytics = (metric: 'orders' | 'value') => {
+        if (!canOpenSalesOrderAnalytics) return
+        setAnalyticsNow(new Date())
+        setTotalOrdersAnalyticsOpen(metric === 'orders')
+        setOrderValueAnalyticsOpen(metric === 'value')
+    }
     const [viewMode, setViewMode] = useState<'table' | 'grid'>(() => (localStorage.getItem('orders_view_mode') as 'table' | 'grid') || 'table')
     const [search, setSearch] = useState(() => {
         const hashQuery = window.location.hash.split('?')[1] ?? ''
@@ -1023,6 +1051,9 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
     }), [ordersPage, ordersPagination.currentPage])
 
     const workspaceCurrency = (features.default_currency || 'usd') as CurrencyCode
+    const convertOrderValueForAnalytics = useCallback((amount: number, currency: CurrencyCode) => (
+        convertCurrencyAmountWithLiveRates(amount, currency, workspaceCurrency, liveRates)
+    ), [liveRates, workspaceCurrency])
     const orderValueEntries = useMemo(
         () => [...ordersPage.totalsByCurrency]
             .sort((left, right) => {
@@ -2500,13 +2531,30 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
             <div className={cn(
                 'grid gap-4 sm:grid-cols-2 xl:grid-cols-4'
             )}>
-                <Card className="rounded-2xl border-border/80 shadow-none">
+                <Card
+                    role="button"
+                    tabIndex={canOpenSalesOrderAnalytics ? 0 : -1}
+                    aria-disabled={!canOpenSalesOrderAnalytics}
+                    onClick={() => openSalesOrderAnalytics('orders')}
+                    onKeyDown={(event) => {
+                        if (canOpenSalesOrderAnalytics && (event.key === 'Enter' || event.key === ' ')) {
+                            event.preventDefault()
+                            openSalesOrderAnalytics('orders')
+                        }
+                    }}
+                    className={cn(
+                        'rounded-2xl border-border/80 shadow-none',
+                        canOpenSalesOrderAnalytics && 'cursor-pointer transition-colors hover:border-primary/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+                    )}
+                >
                     <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
                         <CardTitle className="text-sm font-semibold text-muted-foreground">
                             {t('orders.summary.totalOrders', { defaultValue: 'Total orders' })}
                         </CardTitle>
                         <span className="rounded-xl bg-muted/60 p-2 text-muted-foreground">
-                            <Package className="h-4 w-4" />
+                            {canOpenSalesOrderAnalytics
+                                ? <BarChart3 className="h-4 w-4" />
+                                : <Package className="h-4 w-4" />}
                         </span>
                     </CardHeader>
                     <CardContent className="pt-0">
@@ -2531,13 +2579,30 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                     </CardContent>
                 </Card>
 
-                <Card className="rounded-2xl border-border/80 shadow-none">
+                <Card
+                    role="button"
+                    tabIndex={canOpenSalesOrderAnalytics ? 0 : -1}
+                    aria-disabled={!canOpenSalesOrderAnalytics}
+                    onClick={() => openSalesOrderAnalytics('value')}
+                    onKeyDown={(event) => {
+                        if (canOpenSalesOrderAnalytics && (event.key === 'Enter' || event.key === ' ')) {
+                            event.preventDefault()
+                            openSalesOrderAnalytics('value')
+                        }
+                    }}
+                    className={cn(
+                        'rounded-2xl border-border/80 shadow-none',
+                        canOpenSalesOrderAnalytics && 'cursor-pointer transition-colors hover:border-primary/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+                    )}
+                >
                     <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
                         <CardTitle className="text-sm font-semibold text-muted-foreground">
                             {t('orders.summary.orderValue', { defaultValue: 'Order value' })}
                         </CardTitle>
                         <span className="rounded-xl bg-muted/60 p-2 text-muted-foreground">
-                            <CircleDollarSign className="h-4 w-4" />
+                            {canOpenSalesOrderAnalytics
+                                ? <BarChart3 className="h-4 w-4" />
+                                : <CircleDollarSign className="h-4 w-4" />}
                         </span>
                     </CardHeader>
                     <CardContent className="pt-0">
@@ -3976,6 +4041,28 @@ function OrdersListView({ workspaceId, initialTab = 'sales' }: { workspaceId: st
                     }}
                 />
             )}
+            <SalesOrderAnalyticsDialog
+                open={totalOrdersAnalyticsOpen && activeTab === 'sales' && analyticsPeriods !== null}
+                onOpenChange={setTotalOrdersAnalyticsOpen}
+                metric="orders"
+                periods={analyticsPeriods}
+                now={analyticsNow}
+                query={ordersPageQuery}
+                workspaceCurrency={workspaceCurrency}
+                iqdPreference={features.iqd_display_preference}
+                convertOrderValue={convertOrderValueForAnalytics}
+            />
+            <SalesOrderAnalyticsDialog
+                open={orderValueAnalyticsOpen && activeTab === 'sales' && analyticsPeriods !== null}
+                onOpenChange={setOrderValueAnalyticsOpen}
+                metric="value"
+                periods={analyticsPeriods}
+                now={analyticsNow}
+                query={ordersPageQuery}
+                workspaceCurrency={workspaceCurrency}
+                iqdPreference={features.iqd_display_preference}
+                convertOrderValue={convertOrderValueForAnalytics}
+            />
         </div>
     )
 }

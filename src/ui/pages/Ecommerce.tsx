@@ -1,9 +1,9 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { getCoreRowModel, useReactTable, type ColumnDef, type SortingState } from '@tanstack/react-table'
 import { usePaginationBounds, usePaginationState } from '@/hooks/usePaginationState'
 import { queryKeys } from '@/query/queryKeys'
-import { useMarketplaceOrderDetail, useMarketplaceOrderPage, useMarketplaceOrderSummary } from '@/local-db/marketplaceOrderHooks'
+import { useMarketplaceOrderAnalytics, useMarketplaceOrderDetail, useMarketplaceOrderPage, useMarketplaceOrderSummary } from '@/local-db/marketplaceOrderHooks'
 import type { MarketplaceOrderSortColumn, MarketplaceOrderSummary } from '@/local-db/marketplaceOrders'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
 import { useLocation, useRoute } from 'wouter'
@@ -13,6 +13,7 @@ import {
     ArrowDown,
     ArrowUp,
     ArrowUpDown,
+    BarChart3,
     CircleDollarSign,
     Clock3,
     Eye,
@@ -48,6 +49,7 @@ import {
 import { formatLocalizedMonthYear } from '@/lib/monthDisplay'
 import { getDateRangeBounds } from '@/lib/dateRangeFilters'
 import { convertCurrencyAmountWithLiveRates } from '@/lib/orderCurrency'
+import { getOrderAnalyticsPeriods } from '@/lib/orderPeriodAnalytics'
 import { cn, formatCurrency, formatDate, formatDateTime } from '@/lib/utils'
 import { isMobile } from '@/lib/platform'
 import { normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
@@ -97,6 +99,7 @@ import type {
 } from '@/ui/components/ecommerce/MarketplaceOrderTypes'
 import { Button } from '@/ui/components/button'
 import { DateRangeFilters } from '@/ui/components/DateRangeFilters'
+import { OrderAnalyticsDialog } from '@/ui/components/OrderAnalyticsDialog'
 import { SettlementDialog } from '@/ui/components/payments/SettlementDialog'
 import { Input } from '@/ui/components/input'
 import {
@@ -276,7 +279,17 @@ function EcommerceProductMosaic({
     )
 }
 
-function EcommerceSummaryCards({ summary, totalOrdersTrend }: { summary: MarketplaceOrderSummary | undefined; totalOrdersTrend: number | null }) {
+function EcommerceSummaryCards({
+    summary,
+    totalOrdersTrend,
+    canOpenAnalytics,
+    onOpenAnalytics
+}: {
+    summary: MarketplaceOrderSummary | undefined
+    totalOrdersTrend: number | null
+    canOpenAnalytics: boolean
+    onOpenAnalytics: (metric: 'orders' | 'value') => void
+}) {
     const { t } = useTranslation()
     const { features } = useWorkspace()
     const { exchangeData, eurRates, tryRates } = useExchangeRate()
@@ -302,13 +315,28 @@ function EcommerceSummaryCards({ summary, totalOrdersTrend }: { summary: Marketp
 
     return (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <Card className="rounded-2xl border-border/80 shadow-none">
+            <Card
+                role="button"
+                tabIndex={canOpenAnalytics ? 0 : -1}
+                aria-disabled={!canOpenAnalytics}
+                onClick={() => canOpenAnalytics && onOpenAnalytics('orders')}
+                onKeyDown={(event) => {
+                    if (canOpenAnalytics && (event.key === 'Enter' || event.key === ' ')) {
+                        event.preventDefault()
+                        onOpenAnalytics('orders')
+                    }
+                }}
+                className={cn(
+                    'rounded-2xl border-border/80 shadow-none',
+                    canOpenAnalytics && 'cursor-pointer transition-colors hover:border-primary/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+                )}
+            >
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
                     <CardTitle className="text-sm font-semibold text-muted-foreground">
                         {t('ecommerce.summary.totalOrders', { defaultValue: 'Total orders' })}
                     </CardTitle>
                     <span className="rounded-xl bg-muted/60 p-2 text-muted-foreground">
-                        <ShoppingBag className="h-4 w-4" />
+                        {canOpenAnalytics ? <BarChart3 className="h-4 w-4" /> : <ShoppingBag className="h-4 w-4" />}
                     </span>
                 </CardHeader>
                 <CardContent className="pt-0">
@@ -333,13 +361,28 @@ function EcommerceSummaryCards({ summary, totalOrdersTrend }: { summary: Marketp
                 </CardContent>
             </Card>
 
-            <Card className="rounded-2xl border-border/80 shadow-none">
+            <Card
+                role="button"
+                tabIndex={canOpenAnalytics ? 0 : -1}
+                aria-disabled={!canOpenAnalytics}
+                onClick={() => canOpenAnalytics && onOpenAnalytics('value')}
+                onKeyDown={(event) => {
+                    if (canOpenAnalytics && (event.key === 'Enter' || event.key === ' ')) {
+                        event.preventDefault()
+                        onOpenAnalytics('value')
+                    }
+                }}
+                className={cn(
+                    'rounded-2xl border-border/80 shadow-none',
+                    canOpenAnalytics && 'cursor-pointer transition-colors hover:border-primary/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+                )}
+            >
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
                     <CardTitle className="text-sm font-semibold text-muted-foreground">
                         {t('orders.summary.orderValue', { defaultValue: 'Order value' })}
                     </CardTitle>
                     <span className="rounded-xl bg-muted/60 p-2 text-muted-foreground">
-                        <CircleDollarSign className="h-4 w-4" />
+                        {canOpenAnalytics ? <BarChart3 className="h-4 w-4" /> : <CircleDollarSign className="h-4 w-4" />}
                     </span>
                 </CardHeader>
                 <CardContent className="pt-0">
@@ -435,11 +478,20 @@ function EcommerceListView({
     const pageDirection = getLanguageDirection(i18n.resolvedLanguage || i18n.language)
     const [, navigate] = useLocation()
     const { features } = useWorkspace()
+    const { exchangeData, eurRates, tryRates } = useExchangeRate()
+    const liveRates = useMemo(() => ({ exchangeData, eurRates, tryRates }), [exchangeData, eurRates, tryRates])
+    const workspaceCurrency = (features.default_currency || 'usd') as CurrencyCode
+    const convertOrderValueForAnalytics = useCallback((amount: number, currency: CurrencyCode) =>
+        convertCurrencyAmountWithLiveRates(amount, currency, workspaceCurrency, liveRates),
+    [liveRates, workspaceCurrency])
     const { dateRange, customDates, dateFilterDayBoundary, setDateRange, setCustomDates } = useDateRange()
     const [viewMode, setViewMode] = useState<'table' | 'grid'>(() => (localStorage.getItem('ecommerce_view_mode') as 'table' | 'grid') || 'table')
     const [search, setSearch] = useState('')
     const [statusFilter, setStatusFilter] = useState<MarketplaceOrderFilter>('all')
     const [sorting, setSorting] = useState<SortingState>([{ id: 'created_at', desc: true }])
+    const [analyticsNow, setAnalyticsNow] = useState(() => new Date())
+    const [totalOrdersAnalyticsOpen, setTotalOrdersAnalyticsOpen] = useState(false)
+    const [orderValueAnalyticsOpen, setOrderValueAnalyticsOpen] = useState(false)
 
     useEffect(() => {
         localStorage.setItem('ecommerce_view_mode', viewMode)
@@ -452,6 +504,26 @@ function EcommerceListView({
         () => getPreviousDateRange(dateRange, customDates),
         [dateRange, customDates, dateFilterDayBoundary]
     )
+    const analyticsPeriods = useMemo(
+        () => getOrderAnalyticsPeriods(dateRange, customDates, analyticsNow, dateFilterDayBoundary),
+        [analyticsNow, customDates, dateFilterDayBoundary, dateRange]
+    )
+    const analyticsPeriodQueries = useMemo(() => analyticsPeriods
+        ? [
+            {
+                startDate: analyticsPeriods.selected.start.toISOString(),
+                endDate: analyticsPeriods.selected.actualEnd.toISOString(),
+                bucketCount: analyticsPeriods.selected.bucketCount,
+                granularity: analyticsPeriods.selected.granularity
+            },
+            {
+                startDate: analyticsPeriods.comparison.start.toISOString(),
+                endDate: analyticsPeriods.comparison.actualEnd.toISOString(),
+                bucketCount: analyticsPeriods.comparison.bucketCount,
+                granularity: analyticsPeriods.comparison.granularity
+            }
+        ] as const
+        : null, [analyticsPeriods])
     const previousFrom = previousDateRange?.start.toISOString()
     const previousBefore = previousDateRange?.end.toISOString()
     const sortBy = (['created_at', 'order_number', 'customer_name', 'total'] as string[]).includes(sorting[0]?.id ?? '')
@@ -483,6 +555,32 @@ function EcommerceListView({
     } : null
     const viewer = { userId, role: userRole }
     const canLoadOrders = features.data_mode === 'cloud' || features.data_mode === 'hybrid'
+    const analyticsOpen = totalOrdersAnalyticsOpen || orderValueAnalyticsOpen
+    const analyticsQuery = useMarketplaceOrderAnalytics(
+        workspaceId ? { workspaceId, status: statusFilter, search } : null,
+        analyticsPeriodQueries,
+        viewer,
+        canLoadOrders && analyticsOpen
+    )
+    const canOpenAnalytics = canLoadOrders && analyticsPeriods !== null
+    const openAnalytics = (metric: 'orders' | 'value') => {
+        if (!canOpenAnalytics) return
+        setAnalyticsNow(new Date())
+        setTotalOrdersAnalyticsOpen(metric === 'orders')
+        setOrderValueAnalyticsOpen(metric === 'value')
+    }
+
+    useEffect(() => {
+        setAnalyticsNow(new Date())
+    }, [customDates, dateFilterDayBoundary, dateRange])
+
+    useEffect(() => {
+        if (!canLoadOrders || !analyticsPeriods) {
+            setTotalOrdersAnalyticsOpen(false)
+            setOrderValueAnalyticsOpen(false)
+        }
+    }, [analyticsPeriods, canLoadOrders])
+
     const page = useMarketplaceOrderPage(pageQuery, viewer, canLoadOrders)
     const summary = useMarketplaceOrderSummary(summaryQuery, viewer, canLoadOrders)
     const pageBounds = usePaginationBounds({
@@ -762,7 +860,12 @@ function EcommerceListView({
                 </Card>
             )}
 
-            <EcommerceSummaryCards summary={summary.data} totalOrdersTrend={totalOrdersTrend} />
+            <EcommerceSummaryCards
+                summary={summary.data}
+                totalOrdersTrend={totalOrdersTrend}
+                canOpenAnalytics={canOpenAnalytics}
+                onOpenAnalytics={openAnalytics}
+            />
             {(summary.error || (page.error && page.data)) && (
                 <p role="alert" className="text-sm text-destructive">{t('ecommerce.loadOrdersFailed')}</p>
             )}
@@ -881,6 +984,36 @@ function EcommerceListView({
                     </div>
                 ) : (isMobile() || viewMode === 'grid') ? renderOrderGrid() : renderOrderTable()}
             </Card>
+            <OrderAnalyticsDialog
+                open={totalOrdersAnalyticsOpen && canOpenAnalytics}
+                onOpenChange={setTotalOrdersAnalyticsOpen}
+                metric="orders"
+                periods={analyticsPeriods}
+                now={analyticsNow}
+                data={analyticsQuery.data}
+                isLoading={analyticsQuery.isLoading && totalOrdersAnalyticsOpen}
+                error={analyticsQuery.error}
+                onRetry={() => { void analyticsQuery.refetch() }}
+                isOfflineCache={analyticsQuery.isOfflineCache}
+                workspaceCurrency={workspaceCurrency}
+                iqdPreference={features.iqd_display_preference}
+                convertOrderValue={convertOrderValueForAnalytics}
+            />
+            <OrderAnalyticsDialog
+                open={orderValueAnalyticsOpen && canOpenAnalytics}
+                onOpenChange={setOrderValueAnalyticsOpen}
+                metric="value"
+                periods={analyticsPeriods}
+                now={analyticsNow}
+                data={analyticsQuery.data}
+                isLoading={analyticsQuery.isLoading && orderValueAnalyticsOpen}
+                error={analyticsQuery.error}
+                onRetry={() => { void analyticsQuery.refetch() }}
+                isOfflineCache={analyticsQuery.isOfflineCache}
+                workspaceCurrency={workspaceCurrency}
+                iqdPreference={features.iqd_display_preference}
+                convertOrderValue={convertOrderValueForAnalytics}
+            />
         </div>
     )
 }

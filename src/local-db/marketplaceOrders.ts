@@ -1,6 +1,7 @@
 import { supabase } from '@/auth/supabase'
 import { getJumlaKhaleejMarketplaceDeliveryFee } from '@/lib/marketplaceOrderDelivery'
 import type { MarketplaceSalesOrderReturnStatus } from '@/lib/marketplaceOrderPresentation'
+import type { OrderAnalyticsData, OrderAnalyticsPeriodData, OrderAnalyticsPeriodQuery } from '@/lib/orderPeriodAnalytics'
 import { runSupabaseAction } from '@/lib/supabaseRequest'
 import type { MarketplaceOrderItemRecord, MarketplaceOrderRecord, MarketplaceOrderStatus, MarketplaceSpinReward } from '@/ui/components/ecommerce/MarketplaceOrderTypes'
 import {
@@ -95,6 +96,12 @@ export interface MarketplaceOrderSummaryQuery {
     createdBefore?: string
     previousFrom?: string
     previousBefore?: string
+}
+
+export interface MarketplaceOrderAnalyticsQuery {
+    workspaceId: string
+    status: 'all' | MarketplaceOrderStatus
+    search: string
 }
 
 export interface MarketplaceOrderSummary {
@@ -393,4 +400,117 @@ export async function fetchMarketplaceOrderSummary(
     const { data, error } = await runSupabaseAction('ecommerce.fetchOrderSummary', () => request, { signal }) as { data: unknown; error: Error | null }
     if (error) throw error
     return normalizeSummary(data)
+}
+
+async function fetchMarketplaceOrderAnalyticsPeriod(
+    query: MarketplaceOrderAnalyticsQuery,
+    period: OrderAnalyticsPeriodQuery,
+    signal?: AbortSignal
+): Promise<OrderAnalyticsPeriodData> {
+    const pageSize = 100
+    const startTime = Date.parse(period.startDate)
+    const endTime = Date.parse(period.endDate)
+    const bucketMilliseconds = period.granularity === 'hour' ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000
+    const buckets = Array.from({ length: period.bucketCount }, () => ({
+        orderCount: 0,
+        orderValueByCurrency: {} as Record<string, number>
+    }))
+    const search = query.search.trim()
+    const searchPattern = search ? `%${escapePostgrestSearch(search)}%` : null
+    let offset = 0
+    let expectedCount: number | null = null
+    let totalCount = 0
+
+    while (true) {
+        signal?.throwIfAborted()
+        let request = supabase
+            .from('marketplace_orders')
+            .select('id, workspace_id, created_at, status, total, currency', { count: 'exact' })
+            .eq('workspace_id', query.workspaceId)
+            .gte('created_at', period.startDate)
+            .lt('created_at', period.endDate)
+        if (query.status !== 'all') request = request.eq('status', query.status)
+        if (searchPattern) {
+            request = request.or([
+                `order_number.ilike.${searchPattern}`,
+                `customer_name.ilike.${searchPattern}`,
+                `customer_phone.ilike.${searchPattern}`,
+                `customer_city.ilike.${searchPattern}`
+            ].join(','))
+        }
+        const pageRequest = request
+            .order('created_at', { ascending: true })
+            .order('id', { ascending: true })
+            .range(offset, offset + pageSize - 1)
+        const { data, error, count } = await runSupabaseAction(
+            'ecommerce.fetchOrderAnalytics',
+            () => signal ? pageRequest.abortSignal(signal) : pageRequest,
+            { signal }
+        ) as {
+            data: Array<{
+                id: string
+                workspace_id: string
+                created_at: string
+                status: unknown
+                total: number | string
+                currency: string
+            }> | null
+            error: Error | null
+            count: number | null
+        }
+        if (error) throw error
+        if (expectedCount === null) {
+            if (count === null || !Number.isSafeInteger(count) || count < 0) {
+                throw new Error('Invalid marketplace analytics count')
+            }
+            expectedCount = count
+        }
+
+        const rows = data ?? []
+        for (const order of rows) {
+            const createdAt = Date.parse(order.created_at)
+            const total = Number(order.total)
+            if (!order.id || order.workspace_id !== query.workspaceId
+                || !isMarketplaceOrderStatus(order.status)
+                || !Number.isFinite(createdAt) || !Number.isFinite(total)
+                || typeof order.currency !== 'string' || !order.currency) {
+                throw new Error('Invalid marketplace analytics result')
+            }
+            if (createdAt < startTime || createdAt >= endTime) continue
+
+            const bucketIndex = Math.floor((createdAt - startTime) / bucketMilliseconds)
+            const bucket = buckets[bucketIndex]
+            if (!bucket) continue
+            totalCount += 1
+            bucket.orderCount += 1
+            if (order.status !== 'cancelled') {
+                const currency = order.currency.toLowerCase()
+                bucket.orderValueByCurrency[currency] = (bucket.orderValueByCurrency[currency] || 0) + total
+            }
+        }
+
+        offset += rows.length
+        if (rows.length < pageSize || offset >= expectedCount) break
+    }
+
+    const totalValueByCurrency: Record<string, number> = {}
+    for (const bucket of buckets) {
+        for (const [currency, amount] of Object.entries(bucket.orderValueByCurrency)) {
+            totalValueByCurrency[currency] = (totalValueByCurrency[currency] || 0) + amount
+        }
+    }
+
+    return { totalCount, totalValueByCurrency, buckets }
+}
+
+export async function fetchMarketplaceOrderAnalytics(
+    query: MarketplaceOrderAnalyticsQuery,
+    periods: readonly [OrderAnalyticsPeriodQuery, OrderAnalyticsPeriodQuery],
+    signal?: AbortSignal
+): Promise<OrderAnalyticsData> {
+    const [selected, comparison] = await Promise.all([
+        fetchMarketplaceOrderAnalyticsPeriod(query, periods[0], signal),
+        fetchMarketplaceOrderAnalyticsPeriod(query, periods[1], signal)
+    ])
+    return { selected, comparison }
 }

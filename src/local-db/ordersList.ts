@@ -1,10 +1,17 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import Dexie, { type Table } from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
 
+import { useOptionalAuth } from '@/auth'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getActiveBusinessUserRole, isOnline } from '@/lib/network'
+import type {
+  OrderAnalyticsBucket,
+  OrderAnalyticsData,
+  OrderAnalyticsPeriodData,
+  OrderAnalyticsPeriodQuery
+} from '@/lib/orderPeriodAnalytics'
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
 import { normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
 import { toCamelCase } from '@/lib/utils'
@@ -291,7 +298,8 @@ async function readLocalOrdersListPage(
   permissionKeys: readonly string[] = [],
   commissionPreview?: OrdersProductCommissionPreviewContext,
   agentSalesAccountsFeatureEnabled?: boolean,
-  includeCommerceAttribution = query.includeCommerceAttribution === true
+  includeCommerceAttribution = query.includeCommerceAttribution === true,
+  onMatchedOrder?: (order: SalesOrder | PurchaseOrder) => void
 ): Promise<OrdersListPage> {
   const workspaceId = query.workspaceId
   if (!workspaceId || !access.isReady) return EMPTY_ORDERS_PAGE
@@ -440,6 +448,7 @@ async function readLocalOrdersListPage(
     if (!viewOwn.isCoachOwnOnly && businessPartnerId && !accessiblePartners.has(businessPartnerId)) return
     if (!viewOwn.isCoachOwnOnly && !businessPartnerId && facetId && !accessibleFacets.has(facetId)) return
 
+    onMatchedOrder?.(order)
     if (isSales && commissionPreview) commissionOrderIds.push(order.id)
 
     if (minCreatedAt === null || order.createdAt < minCreatedAt) minCreatedAt = order.createdAt
@@ -972,5 +981,177 @@ export async function fetchAllOrdersListMatches(
     rows.push(...next.rows)
   }
   return rows
+}
+
+export type OrdersListAnalyticsPeriodQuery = OrderAnalyticsPeriodQuery
+export type OrdersListAnalyticsBucket = OrderAnalyticsBucket
+export type OrdersListAnalyticsPeriodData = OrderAnalyticsPeriodData
+export type OrdersListAnalyticsData = OrderAnalyticsData
+
+async function fetchOrdersListAnalyticsPeriod(
+  baseQuery: OrdersListPageQuery,
+  period: OrdersListAnalyticsPeriodQuery,
+  localContext: LocalOrdersListContext,
+  signal?: AbortSignal,
+  forceLocal = false
+): Promise<OrdersListAnalyticsPeriodData> {
+  const pageSize = 100
+  const startTime = Date.parse(period.startDate)
+  const endTime = Date.parse(period.endDate)
+  const stepMilliseconds = period.granularity === 'hour' ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000
+  const buckets = Array.from({ length: period.bucketCount }, () => ({
+    orderCount: 0,
+    orderValueByCurrency: {} as Record<string, number>
+  }))
+  const makePageQuery = (page: number): OrdersListPageQuery => ({
+    ...baseQuery,
+    orderType: 'sales',
+    createdFrom: period.startDate,
+    createdTo: period.endDate,
+    page,
+    pageSize,
+    enabled: true
+  })
+  const addOrderToBucket = (order: SalesOrder | PurchaseOrder) => {
+    if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError')
+    const createdAt = Date.parse(order.createdAt)
+    if (!Number.isFinite(createdAt) || createdAt < startTime || createdAt >= endTime) return
+    const index = Math.floor((createdAt - startTime) / stepMilliseconds)
+    const bucket = buckets[index]
+    if (!bucket) return
+
+    bucket.orderCount += 1
+    if (order.status === 'cancelled') return
+    const currency = String((order as SalesOrder).currency || 'usd').toLowerCase()
+    bucket.orderValueByCurrency[currency] = (bucket.orderValueByCurrency[currency] || 0) + Number(order.total || 0)
+  }
+  const addRowsToBuckets = (rows: Array<SalesOrder | PurchaseOrder>) => rows.forEach(addOrderToBucket)
+
+  const workspaceId = baseQuery.workspaceId
+  if (forceLocal || (workspaceId && (!isOnline(workspaceId) || isLocalWorkspaceMode(workspaceId)))) {
+    const localPage = await readLocalOrdersListPage(
+      makePageQuery(1),
+      localContext.storageAccess,
+      localContext.viewOwn,
+      localContext.permissionKeys,
+      undefined,
+      localContext.agentSalesAccountsFeatureEnabled,
+      baseQuery.includeCommerceAttribution === true,
+      addOrderToBucket
+    )
+    return {
+      totalCount: localPage.totalCount,
+      totalValueByCurrency: Object.fromEntries(localPage.totalsByCurrency.map(({ currency, total }) => [currency.toLowerCase(), total])),
+      buckets
+    }
+  }
+
+  const firstPage = await fetchOrdersListPage(makePageQuery(1), localContext, undefined, signal)
+  addRowsToBuckets(firstPage.rows)
+  for (let page = 2; page <= firstPage.pageCount; page += 1) {
+    if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError')
+    const nextPage = await fetchOrdersListPage(makePageQuery(page), localContext, undefined, signal)
+    addRowsToBuckets(nextPage.rows)
+  }
+
+  return {
+    totalCount: firstPage.totalCount,
+    totalValueByCurrency: Object.fromEntries(firstPage.totalsByCurrency.map(({ currency, total }) => [currency.toLowerCase(), total])),
+    buckets
+  }
+}
+
+export function useOrdersListAnalyticsData(
+  query: OrdersListPageQuery,
+  periods: readonly [OrdersListAnalyticsPeriodQuery, OrdersListAnalyticsPeriodQuery] | null,
+  enabled: boolean
+) {
+  const online = useNetworkStatus()
+  const auth = useOptionalAuth()
+  const workspaceId = query.workspaceId
+  const storageAccess = useStorageAccess(workspaceId)
+  const viewOwn = useViewOwnRecordScope('orders.view_own', 'sales')
+  const permissions = useOptionalWorkspacePermissions()
+  const { features, activeWorkspace } = useWorkspace()
+  const permissionKeys = permissions?.permissionKeys ?? []
+  const sourceMode = online && Boolean(workspaceId) && !isLocalWorkspaceMode(workspaceId) ? 'remote' : 'local'
+  const localContext: LocalOrdersListContext = {
+    storageAccess,
+    viewOwn,
+    permissionKeys,
+    agentSalesAccountsFeatureEnabled: Boolean(activeWorkspace?.id === workspaceId && features.agent_sales_accounts)
+  }
+  const analyticsPermissionScope = [...permissionKeys, `agentSalesAccounts:${localContext.agentSalesAccountsFeatureEnabled}`]
+  const queryKey = queryKeys.orders.analytics(
+    { ...query, orderType: 'sales' },
+    periods ?? [],
+    { ...viewOwn, role: auth?.user?.role },
+    analyticsPermissionScope,
+    storageAccess.signature,
+    sourceMode
+  )
+  const [localRefreshToken, setLocalRefreshToken] = useState(0)
+  const {
+    createdFrom: _createdFrom,
+    createdTo: _createdTo,
+    page: _page,
+    pageSize: _pageSize,
+    refreshToken: _refreshToken,
+    enabled: _queryEnabled,
+    ...analyticsFilters
+  } = query
+  const localQueryDependencyKey = JSON.stringify([
+    analyticsFilters,
+    periods,
+    enabled,
+    sourceMode,
+    storageAccess.signature,
+    storageAccess.isReady,
+    viewOwn,
+    analyticsPermissionScope,
+    localRefreshToken
+  ])
+  const localAnalyticsResult = useLiveQuery(async () => {
+    if (!enabled || sourceMode !== 'local' || !workspaceId || !storageAccess.isReady || !periods) return null
+    try {
+      const baseQuery = { ...query, orderType: 'sales' as const, page: 1, pageSize: 100, enabled: true }
+      const [selected, comparison] = await Promise.all([
+        fetchOrdersListAnalyticsPeriod(baseQuery, periods[0], localContext, undefined, true),
+        fetchOrdersListAnalyticsPeriod(baseQuery, periods[1], localContext, undefined, true)
+      ])
+      return { key: localQueryDependencyKey, data: { selected, comparison }, error: null as unknown | null }
+    } catch (error) {
+      return { key: localQueryDependencyKey, data: null, error }
+    }
+  }, [localQueryDependencyKey], undefined)
+
+  const queryResult = useQuery({
+    queryKey,
+    queryFn: async ({ signal }) => {
+      if (!periods) throw new Error('Analytics periods are unavailable.')
+      const baseQuery = { ...query, orderType: 'sales' as const, page: 1, pageSize: 100, enabled: true }
+      const [selected, comparison] = await Promise.all([
+        fetchOrdersListAnalyticsPeriod(baseQuery, periods[0], localContext, signal),
+        fetchOrdersListAnalyticsPeriod(baseQuery, periods[1], localContext, signal)
+      ])
+      return { selected, comparison }
+    },
+    enabled: enabled && sourceMode === 'remote' && Boolean(workspaceId) && storageAccess.isReady && periods !== null,
+    refetchOnMount: true
+  })
+  const isLocalSource = sourceMode === 'local'
+  const currentLocalResult = localAnalyticsResult?.key === localQueryDependencyKey ? localAnalyticsResult : undefined
+  const refetchLocal = async () => {
+    setLocalRefreshToken((current) => current + 1)
+  }
+
+  return {
+    data: isLocalSource ? currentLocalResult?.data ?? undefined : queryResult.data,
+    error: isLocalSource ? currentLocalResult?.error ?? null : queryResult.error,
+    isPending: enabled && (isLocalSource ? currentLocalResult === undefined : queryResult.isPending),
+    isFetching: enabled && (isLocalSource ? currentLocalResult === undefined : queryResult.isFetching),
+    refetch: isLocalSource ? refetchLocal : queryResult.refetch,
+    isOfflineCache: !online && Boolean(workspaceId) && !isLocalWorkspaceMode(workspaceId)
+  }
 }
 

@@ -1,6 +1,7 @@
 import type { OrdersListPageQuery } from '@/local-db/ordersList'
 import type { DiscountPageQuery } from '@/local-db/discountPages'
-import type { MarketplaceOrderPageQuery, MarketplaceOrderSummaryQuery } from '@/local-db/marketplaceOrders'
+import type { MarketplaceOrderAnalyticsQuery, MarketplaceOrderPageQuery, MarketplaceOrderSummaryQuery } from '@/local-db/marketplaceOrders'
+import type { OrderAnalyticsPeriodQuery } from '@/lib/orderPeriodAnalytics'
 import type { StockAdjustmentPageQuery } from '@/local-db/stockAdjustments'
 import type { StockBatchGroupPageQuery } from '@/local-db/stockBatches'
 import type { Beauty3AppointmentPageQuery } from '@/local-db/beauty3Appointments'
@@ -354,6 +355,37 @@ export const queryKeys = {
         viewer?.userId ?? null,
       ] as const
     },
+    analytics: (
+      query: OrdersListPageQuery,
+      periods: readonly { startDate: string; endDate: string; bucketCount: number; granularity: 'hour' | 'day' }[],
+      viewer?: { isRestricted?: boolean; isCoachOwnOnly?: boolean; userId?: string; role?: string },
+      permissionScope?: readonly string[],
+      storageScope?: string,
+      sourceMode?: 'local' | 'remote',
+    ) => {
+      const {
+        createdFrom: _createdFrom,
+        createdTo: _createdTo,
+        page: _page,
+        pageSize: _pageSize,
+        refreshToken: _refreshToken,
+        enabled: _enabled,
+        ...filterQuery
+      } = query
+      return [
+        ...queryKeys.orders.all(query.workspaceId, query.orderType),
+        'analytics',
+        filterQuery,
+        periods,
+        viewer?.isRestricted ?? false,
+        viewer?.isCoachOwnOnly ?? false,
+        viewer?.userId ?? null,
+        viewer?.role ?? null,
+        [...(permissionScope ?? [])].sort(),
+        storageScope ?? null,
+        sourceMode ?? 'remote',
+      ] as const
+    },
     coachRecentIntake: (query: {
       workspaceId: string
       viewerId: string
@@ -397,6 +429,19 @@ export const queryKeys = {
       query.createdBefore ?? null,
       query.previousFrom ?? null,
       query.previousBefore ?? null,
+      viewer.userId ?? null,
+      viewer.role ?? null,
+    ] as const,
+    analytics: (
+      query: MarketplaceOrderAnalyticsQuery,
+      periods: readonly OrderAnalyticsPeriodQuery[],
+      viewer: { userId?: string | null; role?: string | null }
+    ) => [
+      ...queryKeys.ecommerce.all(query.workspaceId),
+      'analytics',
+      query.status,
+      query.search.trim(),
+      periods,
       viewer.userId ?? null,
       viewer.role ?? null,
     ] as const,

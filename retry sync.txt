@@ -4,9 +4,9 @@ Local workspace
 
 #Assistance
 
-#Not activated
+#Progression bar
 
-#Sales Order Timeline and Predictions
+#Not activated
 
 #Pending PAYG in admin dashboard
 

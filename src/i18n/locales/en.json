@@ -4792,6 +4792,40 @@
       "totalIn": "Total in {{currency}}",
       "filteredOrdersEstimate": "Estimate across all matching orders"
     },
+    "analytics": {
+      "ordersTitle": "Total Orders Analytics",
+      "valueTitle": "Order Value Analytics",
+        "ordersDescription": "Compare order counts and review the trend for these filters.",
+        "valueDescription": "Compare order value and review the revenue trend for these filters.",
+      "selectedPeriod": "Selected period",
+      "comparisonPeriod": "Comparison period",
+      "selectedTotal": "Selected period total",
+      "comparisonTotal": "Comparison period total",
+      "difference": "Difference",
+      "sameElapsed": "Same elapsed span",
+      "noPercentageBaseline": "Percentage unavailable because the comparison value is zero",
+      "projectedTotal": "Projected total",
+      "hourly": "Hourly",
+      "daily": "Daily",
+      "ordersTrend": "Cumulative total orders trend",
+      "valueTrend": "Cumulative order value trend",
+      "cumulativeNote": "Actual results are solid lines; the dashed segment estimates the ongoing period.",
+      "trendTooltip": "Cumulative total at this point",
+      "series": {
+        "selected": "Selected period",
+        "comparison": "Comparison period",
+        "forecast": "Forecast"
+      },
+        "loading": "Loading order analytics…",
+      "loadError": "Analytics could not be loaded. Please try again.",
+      "retry": "Retry",
+      "offlineCache": "Showing cached order data. It may be out of date until syncing completes.",
+      "insufficientForecast": "Not enough data yet to make a reliable forecast.",
+        "empty": "No orders match these periods and filters.",
+      "equivalentExplanation": "The difference compares the same elapsed hours or days in both periods. The selected and comparison totals show all recorded orders available in each period.",
+      "end": "End",
+      "close": "Close"
+    },
     "view": {
       "table": "Orders Details",
       "grid": "Orders Grid"
