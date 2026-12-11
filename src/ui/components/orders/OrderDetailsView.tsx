@@ -397,7 +397,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
     const [transactionToReverse, setTransactionToReverse] = useState<PaymentTransaction | null>(null)
     const [isReversingPayment, setIsReversingPayment] = useState(false)
     const [isLoadingOrderInvoice, setIsLoadingOrderInvoice] = useState(false)
-    const [returnTarget, setReturnTarget] = useState<{ requestId: string; orderItemId: string | null; maxQuantity: number; itemName: string; unitLabel: string } | null>(null)
+    const [returnTarget, setReturnTarget] = useState<{ requestId: string; orderItemId: string | null; maxQuantity: number; maxFreeQuantity: number; itemName: string; unitLabel: string; freeUnitLabel: string } | null>(null)
     const [isReturning, setIsReturning] = useState(false)
     const returnInFlight = useRef(false)
     const submittedReturnItems = useRef<{ requestId: string; items: SalesOrderReturnLineInput[] } | null>(null)
@@ -993,6 +993,10 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
         0,
         (getOrderLinePaidInventoryQuantity(item) - (returnedPaidInventoryByItemId.get(item.id) || 0)) / getOrderLineUnitFactor(item)
     ), [returnedPaidInventoryByItemId])
+    const getReturnableFreeQuantity = useCallback((item: SalesOrderItem) => Math.max(
+        0,
+        (getOrderLineFreeBonusInventoryQuantity(item) - (returnedFreeInventoryByItemId.get(item.id) || 0)) / getOrderLineUnitFactor(item)
+    ), [returnedFreeInventoryByItemId])
 
     const storageName = (storageId?: string | null) => {
         if (!storageId) return 'N/A'
@@ -1757,7 +1761,9 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
 
     const openWholeOrderReturn = () => {
         if (!resolved || resolved.kind !== 'sales') return
-        const remainingItems = resolved.order.items.filter((item) => getReturnableQuantity(item) > 0)
+        const remainingItems = resolved.order.items.filter((item) => (
+            getReturnableQuantity(item) > 0 || getReturnableFreeQuantity(item) > 0
+        ))
         if (remainingItems.length === 0) {
             toast({
                 title: t('common.error') || 'Error',
@@ -1766,53 +1772,64 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
             })
             return
         }
-        setReturnTarget({ requestId: crypto.randomUUID(), orderItemId: null, maxQuantity: 0, itemName: '', unitLabel: '' })
+        setReturnTarget({ requestId: crypto.randomUUID(), orderItemId: null, maxQuantity: 0, maxFreeQuantity: 0, itemName: '', unitLabel: '', freeUnitLabel: '' })
     }
 
     const openItemReturn = (item: SalesOrderItem) => {
         const maxQuantity = getReturnableQuantity(item)
-        if (maxQuantity <= 0) return
+        const maxFreeQuantity = getReturnableFreeQuantity(item)
+        if (maxQuantity <= 0 && maxFreeQuantity <= 0) return
         const unitCode = item.unit?.trim() || productUnits[item.productId]?.trim() || ''
+        const freeUnitCode = item.freeBonusUnit?.trim() || unitCode
         setReturnTarget({
             requestId: crypto.randomUUID(),
             orderItemId: item.id,
             maxQuantity,
+            maxFreeQuantity,
             itemName: item.productName,
             unitLabel: item.unitRef?.startsWith('custom:') && item.unitNameSnapshot
                 ? item.unitNameSnapshot
-                : unitCode ? t(`products.units.${unitCode}`, unitCode) : ''
+                : unitCode ? t(`products.units.${unitCode}`, unitCode) : '',
+            freeUnitLabel: freeUnitCode ? t(`products.units.${freeUnitCode}`, freeUnitCode) : ''
         })
     }
 
-    const handleOrderReturnConfirm = async (reason: string, quantity?: number) => {
-        if (!resolved || resolved.kind !== 'sales' || !returnTarget || returnInFlight.current) return
+    const handleOrderReturnConfirm = async (
+        reason: string,
+        quantities?: { paidQuantity: number; freeQuantity: number }
+    ): Promise<boolean> => {
+        if (!resolved || resolved.kind !== 'sales' || !returnTarget || returnInFlight.current) return false
 
         let items: SalesOrderReturnLineInput[]
         if (returnTarget.orderItemId) {
             if (
-                quantity === undefined
-                || !isPositiveQuantity(quantity)
-                || quantity > returnTarget.maxQuantity
-            ) return
+                quantities === undefined
+                || (!isPositiveQuantity(quantities.paidQuantity) && !isPositiveQuantity(quantities.freeQuantity))
+                || quantities.paidQuantity < 0
+                || quantities.freeQuantity < 0
+                || quantities.paidQuantity > returnTarget.maxQuantity
+                || quantities.freeQuantity > returnTarget.maxFreeQuantity
+            ) return false
 
-            items = [{ orderItemId: returnTarget.orderItemId, quantity }]
+            items = [{
+                orderItemId: returnTarget.orderItemId,
+                paidQuantity: quantities.paidQuantity,
+                freeQuantity: quantities.freeQuantity
+            }]
         } else {
             items = submittedReturnItems.current?.requestId === returnTarget.requestId
                 ? submittedReturnItems.current.items
                 : resolved.order.items
                 .map((item) => {
-                    const factor = getOrderLineUnitFactor(item)
                     return {
                         orderItemId: item.id,
                         paidQuantity: getReturnableQuantity(item),
-                        freeQuantity: Math.max(0,
-                            (getOrderLineFreeBonusInventoryQuantity(item) - (returnedFreeInventoryByItemId.get(item.id) || 0)) / factor
-                        )
+                        freeQuantity: getReturnableFreeQuantity(item)
                     }
                 })
                 .filter((item) => item.paidQuantity > 0 || item.freeQuantity > 0)
         }
-        if (items.length === 0) return
+        if (items.length === 0) return false
 
         returnInFlight.current = true
         submittedReturnItems.current = { requestId: returnTarget.requestId, items }
@@ -1844,12 +1861,14 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
             })
             setReturnTarget(null)
             setReturnPaymentAccount(null)
+            return true
         } catch (error: any) {
             toast({
                 title: t('common.error') || 'Error',
                 description: getLocalizedOrderError(error, t, 'Failed to return order'),
                 variant: 'destructive'
             })
+            return false
         } finally {
             returnInFlight.current = false
             setIsReturning(false)
@@ -2647,6 +2666,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                              ? purchaseItem.receivedQuantity ?? inventoryQuantity
                                              : 0
                                          const returnableQuantity = isSales ? getReturnableQuantity(salesItem) : 0
+                                         const returnableFreeQuantity = isSales ? getReturnableFreeQuantity(salesItem) : 0
                                          const itemUnit = item.unit?.trim() || productUnits[item.productId]?.trim() || ''
                                          const itemUnitLabel = item.unitRef?.startsWith('custom:') && item.unitNameSnapshot
                                              ? item.unitNameSnapshot
@@ -2743,10 +2763,10 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                          })}
                                                      </div>
                                                 ) : null}
-                                                {canReturnCurrentSalesOrder && returnableQuantity > 0 ? (
+                                                {canReturnCurrentSalesOrder && (returnableQuantity > 0 || returnableFreeQuantity > 0) ? (
                                                     <Button variant="outline" size="sm" className="mt-4 w-full border-rose-500/30 text-rose-700 hover:bg-rose-500/10" onClick={() => openItemReturn(salesItem)} disabled={isReturning}>
                                                         <RotateCcw className="mr-2 h-3.5 w-3.5" />
-                                                        {t('orders.return.itemAction', { defaultValue: 'Return' })} ({returnableQuantity})
+                                                        {t('orders.return.itemAction', { defaultValue: 'Return' })}
                                                     </Button>
                                                 ) : null}
                                             </div>
@@ -2799,6 +2819,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                  const originalItemProfit = isSales ? item.lineTotal - (inventoryUnitCost * inventoryQuantity) : 0
                                                  const itemProfit = isSales ? remainingLineTotal - (inventoryUnitCost * remainingInventoryQuantity) : 0
                                                  const returnableQuantity = isSales ? getReturnableQuantity(salesItem) : 0
+                                                 const returnableFreeQuantity = isSales ? getReturnableFreeQuantity(salesItem) : 0
                                                  const itemUnit = item.unit?.trim() || productUnits[item.productId]?.trim() || ''
                                                   const itemUnitLabel = item.unitRef?.startsWith('custom:') && item.unitNameSnapshot
                                                       ? item.unitNameSnapshot
@@ -2875,7 +2896,7 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                                                         )}
                                                         {canReturnCurrentSalesOrder && (
                                                             <TableCell className="text-end">
-                                                                {returnableQuantity > 0 ? (
+                                                                {returnableQuantity > 0 || returnableFreeQuantity > 0 ? (
                                                                     <Button variant="ghost" size="sm" className="h-8 text-rose-700 hover:bg-rose-500/10 hover:text-rose-800" onClick={() => openItemReturn(salesItem)} disabled={isReturning}>
                                                                         <RotateCcw className="mr-1 h-3.5 w-3.5" />
                                                                         {t('orders.return.itemAction', { defaultValue: 'Return' })}
@@ -3000,15 +3021,18 @@ const [activeWorkflowAction, setActiveWorkflowAction] = useState<string | null>(
                         setReturnPaymentAccount(null)
                     }
                 }}
-                onConfirm={(reason, quantity) => { void handleOrderReturnConfirm(reason, quantity) }}
+                onConfirm={handleOrderReturnConfirm}
                 title={t('orders.return.title', { defaultValue: 'Return Order' })}
                 message={returnTarget?.orderItemId
                     ? t('orders.return.itemConfirmation', { itemName: returnTarget.itemName, defaultValue: `Return ${returnTarget.itemName} from this completed order?` })
                     : t('orders.return.wholeConfirmation', { defaultValue: 'Return all remaining items from this completed order?' })}
                 isItemReturn={!!returnTarget?.orderItemId}
-                maxQuantity={returnTarget?.maxQuantity || 1}
+                maxQuantity={returnTarget?.maxQuantity ?? 0}
+                maxFreeQuantity={returnTarget?.maxFreeQuantity || 0}
                 itemName={returnTarget?.itemName || ''}
                 quantityUnitLabel={returnTarget?.unitLabel || ''}
+                freeQuantityUnitLabel={returnTarget?.freeUnitLabel || ''}
+                isProcessing={isReturning}
                 workspaceId={workspaceId}
                 paymentAccount={returnPaymentAccount}
                 onPaymentAccountChange={setReturnPaymentAccount}

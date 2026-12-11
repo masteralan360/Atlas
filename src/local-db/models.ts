@@ -6,6 +6,7 @@ export type SyncStatus = 'pending' | 'synced' | 'conflict'
 export type UserRole = 'admin' | 'staff' | 'viewer'
 
 export type CurrencyCode = 'usd' | 'eur' | 'iqd' | 'try'
+export type StorefrontRewardRarity = 'common' | 'uncommon' | 'rare' | 'epic' | 'legendary'
 export type WorkspaceDataMode = 'cloud' | 'local' | 'hybrid' | 'demo'
 export type WorkspacePlan = 'basic' | 'business' | 'enterprise'
 
@@ -50,6 +51,8 @@ export interface ProductBarcode extends BaseEntity {
 export interface Product extends BaseEntity {
   /** Services are sellable catalog items but never inventory-backed. */
   isService?: boolean
+  /** Server-maintained rarity projection from the product's reward category assignment. */
+  storefrontRewardRarity?: StorefrontRewardRarity | null
   /** Retained for rollout compatibility; category assignments now determine restrictions. */
   serviceLegacyWorkspaceAccess?: boolean
   sku: string

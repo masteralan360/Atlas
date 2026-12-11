@@ -2,7 +2,7 @@ import { supabase } from '@/auth/supabase'
 import { getJumlaKhaleejMarketplaceDeliveryFee } from '@/lib/marketplaceOrderDelivery'
 import type { MarketplaceSalesOrderReturnStatus } from '@/lib/marketplaceOrderPresentation'
 import { runSupabaseAction } from '@/lib/supabaseRequest'
-import type { MarketplaceOrderItemRecord, MarketplaceOrderRecord, MarketplaceOrderStatus } from '@/ui/components/ecommerce/MarketplaceOrderTypes'
+import type { MarketplaceOrderItemRecord, MarketplaceOrderRecord, MarketplaceOrderStatus, MarketplaceSpinReward } from '@/ui/components/ecommerce/MarketplaceOrderTypes'
 import {
     cancelWorkspaceDataHydration,
     completeWorkspaceDataHydration,
@@ -53,7 +53,7 @@ const MARKETPLACE_ORDER_SELECT = `
     updated_at
 `
 
-type MarketplaceOrderDatabaseRecord = Omit<MarketplaceOrderRecord, 'delivery_fee' | 'packaging_type' | 'packaging_fee' | 'sales_order_return_status' | 'sales_order_returned_at'> & {
+type MarketplaceOrderDatabaseRecord = Omit<MarketplaceOrderRecord, 'delivery_fee' | 'packaging_type' | 'packaging_fee' | 'spin_rewards' | 'sales_order_return_status' | 'sales_order_returned_at'> & {
     website_storefront_key: string | null
     packaging_type?: 'normal' | 'vip' | null
     packaging_fee?: number | string | null
@@ -146,6 +146,7 @@ function normalizeMarketplaceOrder(
             ? Number(order.packaging_fee)
             : 0,
         items: rawItems.filter(isMarketplaceOrderItem),
+        spin_rewards: [],
         delivery_fee: getJumlaKhaleejMarketplaceDeliveryFee(rawItems, order.website_storefront_key),
         sales_order_return_status: salesOrderReturn?.return_status ?? 'none',
         sales_order_returned_at: salesOrderReturn?.returned_at ?? null
@@ -302,7 +303,46 @@ export async function fetchMarketplaceOrderDetail(
     if (error) throw error
     if (!data) return null
     const returnsById = await loadSalesOrderReturns(workspaceId, data.sales_order_id ? [data.sales_order_id] : [], signal)
-    return normalizeMarketplaceOrder(data, data.sales_order_id ? returnsById.get(data.sales_order_id) : undefined, workspaceId)
+    const order = normalizeMarketplaceOrder(data, data.sales_order_id ? returnsById.get(data.sales_order_id) : undefined, workspaceId)
+    if (data.website_storefront_key !== 'jumla-khaleej') return order
+    let rewardRequest = supabase
+        .from('storefront_spin_entitlements')
+        .select('id, product_id, product_name, product_image_url, product_rarity, quantity, unit_price, line_total, status, redeemed_at')
+        .eq('workspace_id', workspaceId)
+        .eq('site_key', 'jumla-khaleej')
+        .eq('order_id', orderId)
+    if (signal) rewardRequest = rewardRequest.abortSignal(signal)
+    const { data: rewards, error: rewardError } = await runSupabaseAction('ecommerce.fetchOrderSpinRewards', () => rewardRequest, { signal }) as {
+        data: Array<MarketplaceSpinReward & Record<string, unknown>> | null
+        error: Error | null
+    }
+    if (rewardError) throw rewardError
+    order.spin_rewards = (rewards ?? []).flatMap((reward) => {
+        if (!reward.id || !['available', 'redeemed', 'invalidated'].includes(reward.status)) return []
+        const quantity = Number(reward.quantity ?? 1)
+        const unitPrice = Number(reward.unit_price ?? 0)
+        const lineTotal = Number(reward.line_total ?? 0)
+        const rarity = ['common', 'uncommon', 'rare', 'epic', 'legendary'].includes(String(reward.product_rarity))
+            ? reward.product_rarity
+            : null
+        const productName = typeof reward.product_name === 'string' ? reward.product_name : null
+        if (!Number.isFinite(quantity) || quantity < 0 || !Number.isFinite(unitPrice) || unitPrice < 0
+            || !Number.isFinite(lineTotal) || lineTotal < 0
+            || (reward.status === 'redeemed' && (!productName || !rarity || unitPrice !== 0 || lineTotal !== 0))) return []
+        return [{
+            id: reward.id,
+            product_id: typeof reward.product_id === 'string' ? reward.product_id : null,
+            product_name: productName,
+            product_image_url: typeof reward.product_image_url === 'string' ? reward.product_image_url : null,
+            product_rarity: rarity,
+            quantity,
+            unit_price: unitPrice,
+            line_total: lineTotal,
+            status: reward.status,
+            redeemed_at: typeof reward.redeemed_at === 'string' ? reward.redeemed_at : null
+        }]
+    })
+    return order
 }
 
 function normalizeSummary(value: unknown): MarketplaceOrderSummary {

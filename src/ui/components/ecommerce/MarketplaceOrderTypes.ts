@@ -5,6 +5,19 @@ export type MarketplaceOrderStatus = 'pending' | 'confirmed' | 'processing' | 's
 
 export type MarketplaceOrderItemRecord = EditableMarketplaceOrderItem
 
+export type MarketplaceSpinReward = {
+    id: string
+    product_id: string | null
+    product_name: string | null
+    product_image_url: string | null
+    product_rarity: 'common' | 'uncommon' | 'rare' | 'epic' | 'legendary' | null
+    quantity: number
+    unit_price: number
+    line_total: number
+    status: 'available' | 'redeemed' | 'invalidated'
+    redeemed_at: string | null
+}
+
 export type MarketplaceOrderRecord = {
     id: string
     workspace_id: string
@@ -25,6 +38,7 @@ export type MarketplaceOrderRecord = {
     packaging_type: 'normal' | 'vip'
     packaging_fee: number
     items: MarketplaceOrderItemRecord[]
+    spin_rewards: MarketplaceSpinReward[]
     delivery_fee: number | null
     subtotal: number
     promo_code: string | null

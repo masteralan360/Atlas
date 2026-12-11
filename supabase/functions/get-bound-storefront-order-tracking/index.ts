@@ -59,7 +59,7 @@ Deno.serve(async (req) => {
 
         const { data, error } = await adminClient
             .from('marketplace_orders')
-            .select('tracking_code, status, created_at, storefront_mode, items, subtotal, currency')
+            .select('id, tracking_code, status, created_at, storefront_mode, items, subtotal, currency')
             .eq('workspace_id', context.workspace.id)
             .eq('website_storefront_key', JUMLA_KHALEEJ_SITE_KEY)
             .eq('is_deleted', false)
@@ -67,11 +67,52 @@ Deno.serve(async (req) => {
 
         if (error) return errorResponse('Tracking is temporarily unavailable', 503)
 
+        const orderIds = (data ?? []).map((order) => String(order.id)).filter(Boolean)
+        const entitlementsByOrderId = new Map<string, Array<Record<string, unknown>>>()
+        if (orderIds.length > 0) {
+            const { data: entitlementRows, error: entitlementError } = await adminClient
+                .from('storefront_spin_entitlements')
+                .select('id, order_id, qualifying_subtotal, status, product_id, product_name, product_image_url, product_rarity, quantity, unit_price, line_total, redeemed_at')
+                .eq('workspace_id', context.workspace.id)
+                .eq('site_key', JUMLA_KHALEEJ_SITE_KEY)
+                .in('order_id', orderIds)
+            if (entitlementError) return errorResponse('Tracking is temporarily unavailable', 503)
+
+            for (const row of entitlementRows ?? []) {
+                const orderId = String(row.order_id)
+                const list = entitlementsByOrderId.get(orderId) ?? []
+                list.push({
+                    id: String(row.id),
+                    status: row.status,
+                    qualifying_subtotal: asNumber(row.qualifying_subtotal),
+                    product_id: row.product_id ? String(row.product_id) : null,
+                    product_name: asText(row.product_name),
+                    product_image_url: row.product_image_url
+                        ? resolvePublicAssetUrl(getCanonicalProductImagePath(asText(row.product_image_url, 500)))
+                        : null,
+                    product_rarity: row.product_rarity,
+                    quantity: asNumber(row.quantity),
+                    unit_price: asNumber(row.unit_price),
+                    line_total: asNumber(row.line_total),
+                    redeemed_at: row.redeemed_at
+                })
+                entitlementsByOrderId.set(orderId, list)
+            }
+        }
+
         const orders = (data ?? []).flatMap((order) => {
             const mode = parseWebsiteStorefrontMode(order.storefront_mode) ?? 'retail'
             const rawItems = Array.isArray(order.items) ? order.items as StoredItem[] : []
             const delivery = rawItems.find((item) => item.metadata_type === 'jumla_khaleej_delivery_fee')
-            const items = new Map<string, { name: string; image_url: string | null; quantity: number; line_total: number }>()
+            const items = new Map<string, {
+                product_id: string | null
+                name: string
+                image_url: string | null
+                quantity: number
+                line_total: number
+                is_reward: boolean
+                rarity: string | null
+            }>()
             for (const item of rawItems) {
                 if (item.metadata_type === 'jumla_khaleej_delivery_fee') continue
                 const name = asText(item.name)
@@ -83,10 +124,13 @@ Deno.serve(async (req) => {
                     current.line_total += asNumber(item.line_total)
                 } else {
                     items.set(groupId, {
+                        product_id: asText(item.product_id, 80) || null,
                         name,
                         image_url: resolvePublicAssetUrl(getCanonicalProductImagePath(asText(item.image_url, 500))),
                         quantity: asNumber(item.quantity),
-                        line_total: asNumber(item.line_total)
+                        line_total: asNumber(item.line_total),
+                        is_reward: item.is_storefront_reward === true,
+                        rarity: item.is_storefront_reward === true ? asText(item.storefront_reward_rarity, 20) || null : null
                     })
                 }
             }
@@ -104,7 +148,8 @@ Deno.serve(async (req) => {
                 delivery_fee: deliveryFee,
                 delivery_currency: deliveryCurrency,
                 total_with_delivery: currency === deliveryCurrency ? subtotal + deliveryFee : null,
-                currency
+                currency,
+                spin_entitlements: entitlementsByOrderId.get(String(order.id)) ?? []
             }]
         })
 

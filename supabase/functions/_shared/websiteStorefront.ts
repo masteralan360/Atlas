@@ -43,6 +43,7 @@ export type StorefrontInventoryAllocation = {
 export type MarketplaceProductRow = {
     id: string
     parent_product_id: string | null
+    storefront_reward_rarity: 'common' | 'uncommon' | 'rare' | 'epic' | 'legendary' | null
     name: string
     sku: string
     description: string | null
@@ -374,7 +375,7 @@ export async function loadVisibleModeProducts(
     const visibleProducts = await loadRowsInBatches<MarketplaceProductRow>(visibleProductIds, async (batchIds) => {
         const { data, error } = await adminClient
             .from('products')
-            .select('id, parent_product_id, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
+            .select('id, parent_product_id, storefront_reward_rarity, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
             .eq('workspace_id', context.workspace.id)
             .eq('is_deleted', false)
             .eq('is_service', false)
@@ -398,7 +399,7 @@ export async function loadVisibleModeProducts(
             const parentProducts = await loadRowsInBatches<MarketplaceProductRow>(missingParentIds, async (batchIds) => {
                 const { data, error } = await adminClient
                     .from('products')
-                    .select('id, parent_product_id, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
+                    .select('id, parent_product_id, storefront_reward_rarity, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
                     .eq('workspace_id', context.workspace.id)
                     .eq('is_deleted', false)
                     .eq('is_service', false)

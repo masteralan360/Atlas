@@ -1603,8 +1603,12 @@ export function Sales() {
     const persistLocalReturnLedger = useCallback((input: Omit<Parameters<typeof persistSaleReturnLedger>[0], 'userId'>) =>
         persistSaleReturnLedger({ ...input, userId: user?.id }), [user?.id])
 
-    const handleReturnConfirm = async (reason: string, quantity?: number) => {
-        if (!saleToReturn) return
+    const handleReturnConfirm = async (
+        reason: string,
+        quantities?: { paidQuantity: number; freeQuantity: number }
+    ): Promise<boolean> => {
+        if (!saleToReturn) return false
+        const quantity = quantities?.paidQuantity
         const returnId = crypto.randomUUID()
 
         const recordReturnLoanPayment = async (amt: number, options: {
@@ -1897,13 +1901,13 @@ export function Sales() {
                 if (nextSelectedSale) setSelectedSale(nextSelectedSale)
                 setReturnModalOpen(false)
                 setSaleToReturn(null)
-                return
+                return true
             }
 
             if (isIndividualItemReturn || isPartialReturn) {
                 // Partial or Individual Item Return
                 const itemsToReturn = saleToReturn.items || []
-                if (itemsToReturn.length === 0) return
+                if (itemsToReturn.length === 0) return false
 
                 const itemIds = itemsToReturn.map(i => i.id)
                 // Use provided quantity for single item return, otherwise use full item quantity
@@ -2025,12 +2029,13 @@ export function Sales() {
                         setSelectedSale(updateSale(selectedSale))
                     }
                 }
+                if (!error && !data?.success) error = new Error('Return was not confirmed by the server')
             } else {
                 // Whole Sale Return
                 const itemsToReturn = (saleToReturn.items || []).filter(
                     (item) => item.quantity - (item.returned_quantity || 0) > 0
                 )
-                if (itemsToReturn.length === 0) return
+                if (itemsToReturn.length === 0) return false
                 const quantities = itemsToReturn.map((item) => item.quantity - (item.returned_quantity || 0))
                 const returnLinePayloads = itemsToReturn.map((item, index) => ({
                     id: crypto.randomUUID(),
@@ -2154,6 +2159,7 @@ export function Sales() {
                         setSelectedSale(updateSale(selectedSale))
                     }
                 }
+                if (!error && !data?.success) error = new Error('Return was not confirmed by the server')
             }
 
             if (error) throw normalizeSupabaseActionError(error)
@@ -2161,6 +2167,7 @@ export function Sales() {
             // Close modal and refresh — local-db handles reactivity via useLiveQuery
             setReturnModalOpen(false)
             setSaleToReturn(null)
+            return true
         } catch (err: any) {
             console.error('Error returning sale:', err)
             const normalized = normalizeSupabaseActionError(err)
@@ -2180,6 +2187,7 @@ export function Sales() {
                     variant: 'destructive'
                 })
             }
+            return false
         }
     }
 

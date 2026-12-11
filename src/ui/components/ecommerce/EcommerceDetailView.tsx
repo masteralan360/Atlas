@@ -8,6 +8,7 @@ import {
     CircleDollarSign,
     Copy,
     FileText,
+    Gift,
     LayoutGrid,
     List,
     Loader2,
@@ -707,6 +708,53 @@ export function EcommerceDetailView({
                                     {formatCurrency(order.subtotal, order.currency, features.iqd_display_preference)}
                                 </div>
                             </div>
+                            {order.spin_rewards.length > 0 && <section className="mt-4 rounded-2xl border border-amber-500/20 bg-card/70 p-3 shadow-sm sm:p-4">
+                                <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                                    <div className="flex min-w-0 items-center gap-2.5">
+                                        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                                            <Gift className="h-4 w-4" aria-hidden="true" />
+                                        </span>
+                                        <h3 className="text-sm font-bold text-foreground">{t('ecommerce.spinRewards.title')}</h3>
+                                    </div>
+                                    <span className="inline-flex shrink-0 items-center rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">{t('ecommerce.spinRewards.free')}</span>
+                                </div>
+                                <div className={cn('grid gap-3', order.spin_rewards.length > 1 ? 'sm:grid-cols-2' : 'grid-cols-1')}>
+                                    {order.spin_rewards.map((reward) => {
+                                        const imageUrl = getProductImageDisplayUrl(reward.product_image_url)
+                                        const rarityTone: Record<string, string> = {
+                                            common: 'border-slate-500/20 bg-slate-500/10 text-slate-700 dark:text-slate-300',
+                                            uncommon: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+                                            rare: 'border-blue-500/20 bg-blue-500/10 text-blue-700 dark:text-blue-300',
+                                            epic: 'border-violet-500/20 bg-violet-500/10 text-violet-700 dark:text-violet-300',
+                                            legendary: 'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                        }
+                                        const rarity = reward.product_rarity ?? 'common'
+                                        return <div key={reward.id} className="flex min-w-0 items-center gap-3 rounded-xl border border-border/70 bg-background/80 p-3 transition-colors hover:border-amber-500/30">
+                                            <div className="h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-border/60 bg-muted/30">
+                                                {reward.status === 'redeemed' && imageUrl ? <img src={imageUrl} alt="" className="h-full w-full object-contain p-1" loading="lazy" /> : <div className="grid h-full place-items-center"><PackageSearch className="h-5 w-5 text-muted-foreground" aria-hidden="true" /></div>}
+                                            </div>
+                                            <div className="min-w-0 flex-1">
+                                                <div className="line-clamp-2 break-words text-sm font-semibold leading-snug">{reward.status === 'redeemed'
+                                                    ? reward.product_name ?? t('ecommerce.spinRewards.product')
+                                                    : reward.status === 'available'
+                                                        ? t('ecommerce.spinRewards.available')
+                                                        : t('ecommerce.spinRewards.invalidated')}</div>
+                                                <div className="mt-1 flex flex-wrap items-center gap-2">
+                                                    {reward.status === 'redeemed' ? <>
+                                                        <span className={cn('rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider', rarityTone[rarity] ?? rarityTone.common)}>{t(`ecommerce.spinRewards.${rarity}`)}</span>
+                                                        <span className="rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">{t('ecommerce.spinRewards.zeroPrice')}</span>
+                                                    </> : <span className={cn('rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider', reward.status === 'available'
+                                                        ? 'border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                                        : 'border-rose-500/20 bg-rose-500/10 text-rose-700 dark:text-rose-300')}>{reward.status === 'available'
+                                                        ? t('ecommerce.spinRewards.pending')
+                                                        : t('ecommerce.spinRewards.invalid')}</span>}
+                                                </div>
+                                            </div>
+                                            {reward.status === 'redeemed' && <span className="shrink-0 rounded-full border border-border/60 bg-muted/30 px-2.5 py-1 text-xs font-semibold tabular-nums text-muted-foreground">× {reward.quantity}</span>}
+                                        </div>
+                                    })}
+                                </div>
+                            </section>}
                         </CardContent>
                     </Card>
 

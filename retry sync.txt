@@ -6,7 +6,7 @@ Local workspace
 
 #Not activated
 
-#Sales Order Predictions
+#Sales Order Timeline and Predictions
 
 #Pending PAYG in admin dashboard
 

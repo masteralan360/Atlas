@@ -6,6 +6,7 @@ import {
     getLocalizedMarketplaceOrderMessage,
     hashMarketplaceValue,
     normalizeMarketplaceLanguage,
+    resolvePublicAssetUrl,
     sanitizeMarketplaceText,
     sanitizeNullableMarketplaceText
 } from '../_shared/marketplace.ts'
@@ -39,6 +40,7 @@ import {
 import { getJumlaKhaleejVipPackagingFeeIqd } from '../_shared/jumlaKhaleejPackaging.ts'
 
 type PlaceStorefrontOrderRequest = {
+    action?: 'prepare_spin' | 'place_order'
     mode?: string
     customer?: {
         name?: string
@@ -57,6 +59,70 @@ type PlaceStorefrontOrderRequest = {
     promo_code?: string | null
     packaging_type?: string
     packaging_fee?: number
+    spin_draft_id?: string | null
+}
+
+const spinProbabilities = { common: 50, uncommon: 30, rare: 15, epic: 4, legendary: 1 } as const
+const spinRarities = Object.keys(spinProbabilities) as Array<keyof typeof spinProbabilities>
+
+function randomInteger(maxExclusive: number) {
+    if (!Number.isInteger(maxExclusive) || maxExclusive < 1) throw new Error('Invalid random selection range')
+    const range = 0x1_0000_0000
+    const limit = Math.floor(range / maxExclusive) * maxExclusive
+    const value = new Uint32Array(1)
+    while (true) {
+        crypto.getRandomValues(value)
+        if (value[0] < limit) break
+    }
+    return value[0] % maxExclusive
+}
+
+async function createSpinCartFingerprint(input: {
+    mode: string
+    items: Array<[string, number]>
+    promoCode: string | null
+    subtotal: number
+    discountAmount: number
+    packagingType: string
+    packagingFee: number
+}) {
+    const canonical = JSON.stringify({
+        mode: input.mode,
+        items: input.items.slice().sort(([left], [right]) => left.localeCompare(right)),
+        promoCode: input.promoCode,
+        subtotal: input.subtotal,
+        discountAmount: input.discountAmount,
+        packagingType: input.packagingType,
+        packagingFee: input.packagingFee
+    })
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical))
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function selectSpinReward(products: Array<{
+    id: string
+    name: string
+    image_url: string | null
+    rarity: keyof typeof spinProbabilities
+}>) {
+    const productsByRarity = new Map(spinRarities.map((rarity) => [
+        rarity,
+        products.filter((product) => product.rarity === rarity)
+    ]))
+    const missingRarities = spinRarities.filter((rarity) => (productsByRarity.get(rarity)?.length ?? 0) === 0)
+    if (missingRarities.length > 0) return { missingRarities, reward: null }
+
+    const roll = randomInteger(10_000)
+    const selectedRarity = roll < 5_000 ? 'common'
+        : roll < 8_000 ? 'uncommon'
+            : roll < 9_500 ? 'rare'
+                : roll < 9_900 ? 'epic'
+                    : 'legendary'
+    const tierProducts = productsByRarity.get(selectedRarity) ?? []
+    return {
+        missingRarities: [],
+        reward: tierProducts[randomInteger(tierProducts.length)]
+    }
 }
 
 function countDigits(value: string) {
@@ -76,6 +142,20 @@ function privateJsonResponse(payload: unknown, init: ResponseInit = {}) {
     const headers = new Headers(init.headers)
     headers.set('Cache-Control', 'private, no-store')
     return jsonResponse(payload, { ...init, headers })
+}
+
+async function orderHasSpinEntitlement(adminClient: ReturnType<typeof createAdminClient>, orderId: string) {
+    const { data, error } = await adminClient
+        .from('storefront_spin_entitlements')
+        .select('id')
+        .eq('order_id', orderId)
+        .eq('status', 'available')
+        .maybeSingle()
+    if (error) {
+        console.warn('[place-bound-storefront-order] Spin entitlement lookup failed', error.message)
+        return false
+    }
+    return Boolean(data)
 }
 
 function resolveFunctionsBaseUrl() {
@@ -129,6 +209,10 @@ Deno.serve(async (req) => {
     }
 
     try {
+        const action = body.action ?? 'place_order'
+        if (action !== 'prepare_spin' && action !== 'place_order') {
+            return errorResponse('A valid checkout action is required')
+        }
         const mode = parseWebsiteStorefrontMode(body.mode)
         if (!mode) {
             return errorResponse('A valid storefront mode is required')
@@ -178,12 +262,15 @@ Deno.serve(async (req) => {
 
         if (existingOrderError) return errorResponse(existingOrderError.message, 500)
         if (existingOrder) {
+            if (action === 'prepare_spin') return errorResponse('This checkout already has a placed order.', 409)
+            const existingOrderId = (existingOrder as { id: string }).id
             return privateJsonResponse({
-                id: (existingOrder as { id: string }).id,
+                id: existingOrderId,
                 order_number: (existingOrder as { order_number: string }).order_number,
                 tracking_code: (existingOrder as { tracking_code: string }).tracking_code,
                 packaging_type: (existingOrder as { packaging_type?: string }).packaging_type ?? 'normal',
                 packaging_fee: Number((existingOrder as { packaging_fee?: number | string | null }).packaging_fee ?? 0),
+                spin_unlocked: await orderHasSpinEntitlement(adminClient, existingOrderId),
                 message: getLocalizedMarketplaceOrderMessage(language)
             })
         }
@@ -298,6 +385,7 @@ Deno.serve(async (req) => {
 
         let subtotal = 0
         const orderItems: Array<Record<string, unknown>> = []
+        const allocatedQuantityByProductStorage = new Map<string, number>()
         for (const productId of productIds) {
             const product = productsById.get(productId)!
             const quantity = normalizedItems.get(productId) ?? 0
@@ -319,6 +407,12 @@ Deno.serve(async (req) => {
             for (const source of allocation.allocations) {
                 const allocatedQuantity = roundQuantity(source.quantity)
                 if (allocatedQuantity <= 0) continue
+
+                const allocationKey = `${product.id}:${source.storageId}`
+                allocatedQuantityByProductStorage.set(
+                    allocationKey,
+                    (allocatedQuantityByProductStorage.get(allocationKey) ?? 0) + allocatedQuantity
+                )
 
                 const lineTotal = unitPrice * allocatedQuantity
                 subtotal += lineTotal
@@ -413,6 +507,238 @@ Deno.serve(async (req) => {
         }
         const orderTotal = Math.max(0, roundStorefrontOrderAmount(subtotal - discountAmount))
 
+        const spinThreshold = mode === 'retail' ? 60_000 : 40_000
+        const qualifyingSubtotal = Math.max(0, roundStorefrontOrderAmount(subtotal - discountAmount))
+        const qualifiesForSpin = qualifyingSubtotal > spinThreshold
+        const cartFingerprint = await createSpinCartFingerprint({
+            mode,
+            items: Array.from(normalizedItems.entries()),
+            promoCode,
+            subtotal,
+            discountAmount,
+            packagingType,
+            packagingFee
+        })
+
+        const rewardPool = visibleProducts.productRows
+            .filter((product) => product.storefront_reward_rarity && spinRarities.includes(product.storefront_reward_rarity)
+                && (visibleProducts.inventoryQuantityByProductId.get(product.id) ?? 0) >= 1)
+            .map((product) => ({
+                id: product.id,
+                name: product.name,
+                image_url: resolvePublicAssetUrl(product.image_url),
+                rarity: product.storefront_reward_rarity as keyof typeof spinProbabilities
+            }))
+
+        if (action === 'prepare_spin') {
+            if (!qualifiesForSpin) return errorResponse('This order does not qualify for a free spin.', 409)
+            const { data: previousDraft, error: previousDraftError } = await adminClient
+                .from('storefront_spin_drafts')
+                .select('id, cart_fingerprint, product_id, product_name, product_image_url, product_rarity, inventory_storage_id, status, expires_at')
+                .eq('workspace_id', context.workspace.id)
+                .eq('site_key', JUMLA_KHALEEJ_SITE_KEY)
+                .eq('checkout_request_id', checkoutRequestId)
+                .maybeSingle()
+            if (previousDraftError) return errorResponse(previousDraftError.message, 500)
+
+            let preparedDraft = previousDraft as Record<string, unknown> | null
+            if (preparedDraft) {
+                if (preparedDraft.cart_fingerprint !== cartFingerprint) {
+                    return errorResponse('The cart changed after its reward was selected. Restore the original checkout to keep this result.', 409, {
+                        code: 'SPIN_CHECKOUT_CHANGED'
+                    })
+                }
+                if (preparedDraft.status !== 'prepared') {
+                    return errorResponse('This spin result has already been attached to an order.', 409, {
+                        code: 'SPIN_DRAFT_CONSUMED'
+                    })
+                }
+                const storedReward = rewardPool.find((product) => product.id === preparedDraft?.product_id
+                    && product.rarity === preparedDraft?.product_rarity)
+                const storedStorageAvailable = visibleProducts.inventoryAllocationsByProductId
+                    .get(String(preparedDraft.product_id))
+                    ?.some((source) => source.storageId === preparedDraft?.inventory_storage_id && Number(source.quantity ?? 0) >= 1)
+                if (!storedReward || !storedStorageAvailable) {
+                    return errorResponse('Your selected reward is temporarily unavailable. Its result has been kept; please try again later.', 409, {
+                        code: 'SPIN_REWARD_UNAVAILABLE'
+                    })
+                }
+                const { data: extendedDraft, error: extendError } = await adminClient
+                    .from('storefront_spin_drafts')
+                    .update({ expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), updated_at: new Date().toISOString() })
+                    .eq('id', String(preparedDraft.id))
+                    .eq('status', 'prepared')
+                    .select('id, cart_fingerprint, product_id, product_name, product_image_url, product_rarity, inventory_storage_id, status')
+                    .single()
+                if (extendError || !extendedDraft) return errorResponse(extendError?.message ?? 'Unable to restore the saved spin result.', 503)
+                preparedDraft = extendedDraft as unknown as Record<string, unknown>
+            } else {
+                const selection = selectSpinReward(rewardPool)
+                if (selection.missingRarities.length > 0 || !selection.reward) {
+                    return errorResponse('Rewards are temporarily unavailable while every rarity tier is restocked.', 409, {
+                        code: 'SPIN_POOL_UNAVAILABLE',
+                        missing_rarities: selection.missingRarities,
+                        probabilities: spinProbabilities
+                    })
+                }
+                const currentReward = selection.reward
+                const currentProduct = productsById.get(currentReward.id)
+                const currentStorage = visibleProducts.inventoryAllocationsByProductId.get(currentReward.id)
+                    ?.find((source) => Number(source.quantity ?? 0) >= 1)?.storageId
+                if (!currentProduct || !currentStorage) {
+                    return errorResponse('The selected reward is no longer available. Please try again.', 409, {
+                        code: 'SPIN_REWARD_UNAVAILABLE'
+                    })
+                }
+
+                const { data: insertedDraft, error: insertDraftError } = await adminClient
+                    .from('storefront_spin_drafts')
+                    .insert({
+                        workspace_id: context.workspace.id,
+                        site_key: JUMLA_KHALEEJ_SITE_KEY,
+                        checkout_request_id: checkoutRequestId,
+                        shopping_mode: mode,
+                        cart_fingerprint: cartFingerprint,
+                        qualifying_subtotal: qualifyingSubtotal,
+                        product_id: currentReward.id,
+                        product_name: currentReward.name,
+                        product_image_url: currentReward.image_url,
+                        product_rarity: currentReward.rarity,
+                        inventory_storage_id: currentStorage,
+                        expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+                    })
+                    .select('id, cart_fingerprint, product_id, product_name, product_image_url, product_rarity, inventory_storage_id, status')
+                    .single()
+
+                if (insertDraftError || !insertedDraft) {
+                    if (insertDraftError?.code === '23505') {
+                        const { data: concurrentDraft } = await adminClient
+                            .from('storefront_spin_drafts')
+                            .select('id, cart_fingerprint, product_id, product_name, product_image_url, product_rarity, inventory_storage_id, status')
+                            .eq('workspace_id', context.workspace.id)
+                            .eq('site_key', JUMLA_KHALEEJ_SITE_KEY)
+                            .eq('checkout_request_id', checkoutRequestId)
+                            .maybeSingle()
+                        if (concurrentDraft?.cart_fingerprint === cartFingerprint && concurrentDraft.status === 'prepared') {
+                            preparedDraft = concurrentDraft as unknown as Record<string, unknown>
+                        } else {
+                            return errorResponse('The spin result could not be saved. Please retry this checkout.', 503)
+                        }
+                    } else {
+                        return errorResponse(insertDraftError?.message ?? 'The spin result could not be saved.', 503)
+                    }
+                } else {
+                    preparedDraft = insertedDraft as unknown as Record<string, unknown>
+                }
+            }
+
+            const savedReward = rewardPool.find((product) => product.id === preparedDraft?.product_id
+                && product.rarity === preparedDraft?.product_rarity)
+            if (!preparedDraft || !savedReward) {
+                return errorResponse('Your saved reward is temporarily unavailable. Its result has been kept; please try again later.', 409, {
+                    code: 'SPIN_REWARD_UNAVAILABLE'
+                })
+            }
+
+            return privateJsonResponse({
+                status: 'prepared',
+                spin_draft_id: preparedDraft.id,
+                qualifying_subtotal: qualifyingSubtotal,
+                probabilities: spinProbabilities,
+                products: rewardPool,
+                reward: {
+                    product_id: savedReward.id,
+                    name: String(preparedDraft.product_name),
+                    image_url: preparedDraft.product_image_url,
+                    rarity: preparedDraft.product_rarity,
+                    quantity: 1,
+                    unit_price: 0,
+                    line_total: 0
+                }
+            })
+        }
+
+        const spinDraftId = typeof body.spin_draft_id === 'string' ? body.spin_draft_id.toLowerCase() : null
+        if (qualifiesForSpin && !spinDraftId) {
+            return errorResponse('A free spin result is required before placing this order.', 409, {
+                code: 'SPIN_REQUIRED'
+            })
+        }
+        if (!qualifiesForSpin && spinDraftId) {
+            return errorResponse('This order does not qualify for the attached spin result.', 409, {
+                code: 'SPIN_ORDER_NOT_QUALIFYING'
+            })
+        }
+        if (spinDraftId && !isUuid(spinDraftId)) return errorResponse('A valid spin result is required.', 400)
+
+        let spinDraft: Record<string, unknown> | null = null
+        if (spinDraftId) {
+            const { data: draft, error: draftError } = await adminClient
+                .from('storefront_spin_drafts')
+                .select('id, cart_fingerprint, qualifying_subtotal, product_id, product_name, product_image_url, product_rarity, inventory_storage_id, status, expires_at')
+                .eq('id', spinDraftId)
+                .eq('workspace_id', context.workspace.id)
+                .eq('site_key', JUMLA_KHALEEJ_SITE_KEY)
+                .eq('checkout_request_id', checkoutRequestId)
+                .eq('shopping_mode', mode)
+                .maybeSingle()
+            if (draftError) return errorResponse(draftError.message, 500)
+            if (!draft || draft.status !== 'prepared' || new Date(String(draft.expires_at)).getTime() <= Date.now()) {
+                return errorResponse('The saved spin result is no longer available. Reopen the spin to recover its result.', 409, {
+                    code: 'SPIN_DRAFT_UNAVAILABLE'
+                })
+            }
+            if (draft.cart_fingerprint !== cartFingerprint || Number(draft.qualifying_subtotal) !== qualifyingSubtotal) {
+                return errorResponse('The cart no longer matches its saved spin result.', 409, {
+                    code: 'SPIN_CHECKOUT_CHANGED'
+                })
+            }
+            spinDraft = draft as unknown as Record<string, unknown>
+        }
+
+        if (spinDraft) {
+            const rewardProductId = String(spinDraft.product_id)
+            const rewardProduct = productsById.get(rewardProductId)
+            const matchingPoolProduct = rewardPool.find((product) => product.id === rewardProductId
+                && product.rarity === spinDraft?.product_rarity)
+            const storageId = String(spinDraft.inventory_storage_id)
+            const availableSource = visibleProducts.inventoryAllocationsByProductId.get(rewardProductId)
+                ?.find((source) => source.storageId === storageId)
+            const alreadyAllocated = allocatedQuantityByProductStorage.get(`${rewardProductId}:${storageId}`) ?? 0
+            if (!rewardProduct || !matchingPoolProduct || !availableSource
+                || Number(availableSource.quantity ?? 0) - alreadyAllocated < 1) {
+                return errorResponse('Your selected reward is temporarily out of stock. Its result has been kept, but this order cannot be placed until it is available again.', 409, {
+                    code: 'SPIN_REWARD_UNAVAILABLE'
+                })
+            }
+
+            const currency = orderItems[0]?.currency ?? (context.workspace.default_currency ?? 'iqd').toLowerCase()
+            orderItems.push({
+                product_id: rewardProduct.id,
+                name: rewardProduct.name,
+                sku: rewardProduct.sku,
+                unit_price: 0,
+                original_unit_price: 0,
+                currency,
+                quantity: 1,
+                line_total: 0,
+                cost_price: rewardProduct.cost_price,
+                image_url: getCanonicalProductImagePath(rewardProduct.image_url),
+                unit: rewardProduct.unit,
+                storage_id: storageId,
+                allocation_group_id: `spin-reward-${spinDraft.id}`,
+                allocation_group_quantity: 1,
+                discount_type: null,
+                discount_value: null,
+                discount_ends_at: null,
+                discount_source: null,
+                storefront_mode: mode,
+                price_book_id: mode === 'wholesale' ? context.config.wholesale_price_book_id : null,
+                is_storefront_reward: true,
+                storefront_reward_rarity: spinDraft.product_rarity
+            })
+        }
+
         const currency = orderItems[0]?.currency ?? (context.workspace.default_currency ?? 'iqd').toLowerCase()
         // Delivery is immutable display metadata, never an item. Deliberately
         // append it only after subtotal has been calculated from product lines.
@@ -441,6 +767,7 @@ Deno.serve(async (req) => {
                 price_book_id: mode === 'wholesale' ? context.config.wholesale_price_book_id : null,
                 source_domain: context.config.primary_domain,
                 checkout_request_id: checkoutRequestId,
+                storefront_spin_draft_id: spinDraft?.id ?? null,
                 packaging_type: packagingType,
                 packaging_fee: packagingFee
             })
@@ -451,6 +778,11 @@ Deno.serve(async (req) => {
             if (insertError?.code === 'P0001' && insertError.message.includes('promo_code_limit_reached')) {
                 return errorResponse('Promo code has reached its order limit', 422, { promo_status: 'exhausted' })
             }
+            if (insertError?.code === 'P0001' && insertError.message.includes('spin_')) {
+                return errorResponse('The spin result could not be attached to this order. Reopen the spin and try again.', 409, {
+                    code: 'SPIN_DRAFT_UNAVAILABLE'
+                })
+            }
             if (insertError?.code === '23505') {
                 const { data: duplicateOrder } = await adminClient
                     .from('marketplace_orders')
@@ -459,12 +791,14 @@ Deno.serve(async (req) => {
                     .eq('checkout_request_id', checkoutRequestId)
                     .maybeSingle()
                 if (duplicateOrder) {
+                    const duplicateOrderId = (duplicateOrder as { id: string }).id
                     return privateJsonResponse({
-                        id: (duplicateOrder as { id: string }).id,
+                        id: duplicateOrderId,
                         order_number: (duplicateOrder as { order_number: string }).order_number,
                         tracking_code: (duplicateOrder as { tracking_code: string }).tracking_code,
                         packaging_type: (duplicateOrder as { packaging_type?: string }).packaging_type ?? 'normal',
                         packaging_fee: Number((duplicateOrder as { packaging_fee?: number | string | null }).packaging_fee ?? 0),
+                        spin_unlocked: await orderHasSpinEntitlement(adminClient, duplicateOrderId),
                         message: getLocalizedMarketplaceOrderMessage(language)
                     })
                 }
@@ -487,6 +821,7 @@ Deno.serve(async (req) => {
             tracking_code: insertedOrder.tracking_code,
             packaging_type: insertedOrder.packaging_type,
             packaging_fee: Number(insertedOrder.packaging_fee ?? packagingFee),
+            spin_unlocked: await orderHasSpinEntitlement(adminClient, insertedOrder.id),
             message: getLocalizedMarketplaceOrderMessage(language)
         }, { status: 201 })
     } catch (error) {

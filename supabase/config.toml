@@ -36,6 +36,12 @@ verify_jwt = false
 [functions.get-bound-storefront-order-tracking]
 verify_jwt = false
 
+[functions.get-bound-storefront-spin-pool]
+verify_jwt = false
+
+[functions.redeem-bound-storefront-spin]
+verify_jwt = false
+
 
 
 [functions.register-device-token]
