@@ -25,11 +25,13 @@ initial price is 2,500 IQD.
 ## Deployment order
 
 1. Apply `20260808080824_add_jumla_khaleej_storefront.sql` and
-   `20261208194845_add_marketplace_order_packaging_snapshot.sql` to the Atlas
+   `20261208194845_add_marketplace_order_packaging_snapshot.sql` and
+   `20261213170000_storefront_product_detail_discounts.sql` to the Atlas
    Supabase project.
 2. Set a strong `WEBSITE_STOREFRONT_GATEWAY_SECRET` Supabase Edge Function
    secret. Do not put this value in frontend code.
 3. Deploy `get-bound-storefront-catalog`,
+   `get-bound-storefront-product-detail`,
    `get-bound-storefront-packaging-options`, and
    `place-bound-storefront-order`.
 4. In the standalone Vercel project, set the matching

@@ -71,10 +71,19 @@ export type VisibleModeProducts = {
     productRows: MarketplaceProductRow[]
     priceBookItemsByProductId: Map<string, WebsitePriceBookItem>
     marketplaceAddedAtByProductId: Map<string, string | null>
+    totalProductFamilies?: number
+    catalogProductIds?: string[]
+    catalogRootProductIds?: string[]
+    variantGroups?: Record<string, { productId: string; productName: string }>
 }
+
+type StorefrontProductIndexRow = Pick<MarketplaceProductRow, 'id' | 'parent_product_id' | 'name' | 'created_at'>
 
 const ID_QUERY_BATCH_SIZE = 50
 const ID_QUERY_BATCH_CONCURRENCY = 4
+const STOREFRONT_PAGE_ID_QUERY_BATCH_SIZE = 200
+const STOREFRONT_PAGE_ID_QUERY_CONCURRENCY = 4
+const STOREFRONT_INVENTORY_PAGE_SIZE = 1_000
 
 type BatchedRowsResult<Row> = {
     data: Row[] | null
@@ -103,6 +112,28 @@ export async function loadRowsInBatches<Row>(
         }
     }
 
+    return rows
+}
+
+export async function loadStorefrontPageRowsInBatches<Row>(
+    ids: string[],
+    loadBatch: (batchIds: string[]) => Promise<BatchedRowsResult<Row>>
+): Promise<Row[]> {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)))
+    const rows: Row[] = []
+    const windowSize = STOREFRONT_PAGE_ID_QUERY_BATCH_SIZE * STOREFRONT_PAGE_ID_QUERY_CONCURRENCY
+    for (let offset = 0; offset < uniqueIds.length; offset += windowSize) {
+        const batches: string[][] = []
+        const window = uniqueIds.slice(offset, offset + windowSize)
+        for (let batchOffset = 0; batchOffset < window.length; batchOffset += STOREFRONT_PAGE_ID_QUERY_BATCH_SIZE) {
+            batches.push(window.slice(batchOffset, batchOffset + STOREFRONT_PAGE_ID_QUERY_BATCH_SIZE))
+        }
+        const results = await Promise.all(batches.map(loadBatch))
+        for (const result of results) {
+            if (result.error) throw result.error
+            rows.push(...(result.data ?? []))
+        }
+    }
     return rows
 }
 
@@ -214,7 +245,7 @@ function configuredStorageIds(value: string[] | null | undefined) {
     return result
 }
 
-async function loadStorefrontStorageIds(
+export async function loadStorefrontStorageIds(
     adminClient: ReturnType<typeof createAdminClient>,
     context: WebsiteStorefrontContext
 ) {
@@ -423,6 +454,246 @@ export async function loadVisibleModeProducts(
         productRows,
         priceBookItemsByProductId: resolvedPriceBookItems,
         marketplaceAddedAtByProductId
+    }
+}
+
+/**
+ * Build one catalog page without resolving inventory, discounts, descriptions,
+ * or images for the entire store. The small product index is used to choose
+ * display families; full product rows and sellable stock are loaded only for
+ * the requested families.
+ */
+export async function loadVisibleModeProductPage(
+    adminClient: ReturnType<typeof createAdminClient>,
+    context: WebsiteStorefrontContext,
+    mode: WebsiteStorefrontMode,
+    page: { offset: number; limit: number }
+): Promise<VisibleModeProducts> {
+    const marketplaceStorageIds = await loadStorefrontStorageIds(adminClient, context)
+    const marketplaceStorageId = marketplaceStorageIds[0] ?? ''
+    if (!marketplaceStorageId) {
+        return {
+            marketplaceStorageId: '',
+            marketplaceStorageIds: [],
+            inventoryRows: [],
+            inventoryQuantityByProductId: new Map(),
+            inventoryAllocationsByProductId: new Map(),
+            productRows: [],
+            priceBookItemsByProductId: new Map(),
+            marketplaceAddedAtByProductId: new Map(),
+            totalProductFamilies: 0,
+            catalogProductIds: [],
+            catalogRootProductIds: [],
+            variantGroups: {}
+        }
+    }
+
+    const inventoryRows: MarketplaceInventoryRow[] = []
+    for (let inventoryOffset = 0; ; inventoryOffset += STOREFRONT_INVENTORY_PAGE_SIZE) {
+        const { data, error } = await adminClient
+            .from('inventory')
+            .select('product_id, storage_id, quantity, created_at')
+            .eq('workspace_id', context.workspace.id)
+            .in('storage_id', marketplaceStorageIds)
+            .eq('is_deleted', false)
+            .order('product_id', { ascending: true })
+            .order('storage_id', { ascending: true })
+            .order('created_at', { ascending: true })
+            .range(inventoryOffset, inventoryOffset + STOREFRONT_INVENTORY_PAGE_SIZE - 1)
+        if (error) throw error
+        const batch = (data ?? []) as MarketplaceInventoryRow[]
+        inventoryRows.push(...batch)
+        if (batch.length < STOREFRONT_INVENTORY_PAGE_SIZE) break
+    }
+    const inventoryProductIds = Array.from(new Set(inventoryRows.map((row) => row.product_id).filter(Boolean)))
+    if (inventoryProductIds.length === 0) {
+        return {
+            marketplaceStorageId,
+            marketplaceStorageIds,
+            inventoryRows: [],
+            inventoryQuantityByProductId: new Map(),
+            inventoryAllocationsByProductId: new Map(),
+            productRows: [],
+            priceBookItemsByProductId: new Map(),
+            marketplaceAddedAtByProductId: new Map(),
+            totalProductFamilies: 0,
+            catalogProductIds: [],
+            catalogRootProductIds: [],
+            variantGroups: {}
+        }
+    }
+
+    let priceBookRows: WebsitePriceBookItem[] = []
+    if (mode === 'wholesale') {
+        priceBookRows = await loadStorefrontPageRowsInBatches<WebsitePriceBookItem>(inventoryProductIds, async (batchIds) => {
+            const { data, error } = await adminClient
+                .from('price_book_items')
+                .select('product_id, price, cost_price, currency')
+                .eq('workspace_id', context.workspace.id)
+                .eq('price_book_id', context.config.wholesale_price_book_id)
+                .eq('is_deleted', false)
+                .in('product_id', batchIds)
+            return { data: data as WebsitePriceBookItem[] | null, error }
+        })
+    }
+
+    const priceBookByProductId = new Map(priceBookRows.map((row) => [row.product_id, {
+        product_id: row.product_id,
+        price: Number(row.price ?? 0),
+        cost_price: row.cost_price == null ? null : Number(row.cost_price),
+        currency: row.currency
+    }]))
+    const visibleInventoryProductIds = mode === 'wholesale'
+        ? inventoryProductIds.filter((productId) => priceBookByProductId.has(productId))
+        : inventoryProductIds
+    if (visibleInventoryProductIds.length === 0) {
+        return {
+            marketplaceStorageId,
+            marketplaceStorageIds,
+            inventoryRows: [],
+            inventoryQuantityByProductId: new Map(),
+            inventoryAllocationsByProductId: new Map(),
+            productRows: [],
+            priceBookItemsByProductId: new Map(),
+            marketplaceAddedAtByProductId: new Map(),
+            totalProductFamilies: 0,
+            catalogProductIds: [],
+            catalogRootProductIds: [],
+            variantGroups: {}
+        }
+    }
+
+    const indexRows = await loadStorefrontPageRowsInBatches<StorefrontProductIndexRow>(visibleInventoryProductIds, async (batchIds) => {
+        const { data, error } = await adminClient
+            .from('products')
+            .select('id, parent_product_id, name, created_at')
+            .eq('workspace_id', context.workspace.id)
+            .eq('is_deleted', false)
+            .eq('is_service', false)
+            .in('id', batchIds)
+        return { data: data as StorefrontProductIndexRow[] | null, error }
+    })
+
+    const visibleInventoryIdSet = new Set(visibleInventoryProductIds)
+    const missingParentIds = Array.from(new Set(indexRows
+        .map((product) => product.parent_product_id)
+        .filter((productId): productId is string => Boolean(productId && !visibleInventoryIdSet.has(productId)))))
+    const parentIndexRows = missingParentIds.length > 0
+        ? await loadStorefrontPageRowsInBatches<StorefrontProductIndexRow>(missingParentIds, async (batchIds) => {
+            const { data, error } = await adminClient
+                .from('products')
+                .select('id, parent_product_id, name, created_at')
+                .eq('workspace_id', context.workspace.id)
+                .eq('is_deleted', false)
+                .eq('is_service', false)
+                .in('id', batchIds)
+            return { data: data as StorefrontProductIndexRow[] | null, error }
+        })
+        : []
+
+    const indexById = new Map([...indexRows, ...parentIndexRows].map((row) => [row.id, row]))
+    const rootRows = Array.from(indexById.values()).filter((row) => row.parent_product_id === null)
+    const rootIds = new Set(rootRows.map((row) => row.id))
+    const addedAtByProductId = new Map<string, string | null>()
+    for (const inventory of inventoryRows) {
+        const current = addedAtByProductId.get(inventory.product_id)
+        if (!current || (inventory.created_at && inventory.created_at < current)) {
+            addedAtByProductId.set(inventory.product_id, inventory.created_at)
+        }
+    }
+    const rootAddedAtById = new Map(rootRows.map((row) => [
+        row.id,
+        addedAtByProductId.get(row.id) ?? row.created_at ?? null
+    ]))
+    for (const product of indexRows) {
+        const rootId = product.parent_product_id
+        if (!rootId || !rootIds.has(rootId)) continue
+        const childDate = addedAtByProductId.get(product.id) ?? product.created_at ?? null
+        const currentRootDate = rootAddedAtById.get(rootId) ?? null
+        if (childDate && (!currentRootDate || childDate > currentRootDate)) rootAddedAtById.set(rootId, childDate)
+    }
+    const timestamp = (value: string | null) => {
+        const parsed = value ? Date.parse(value) : Number.NaN
+        return Number.isFinite(parsed) ? parsed : 0
+    }
+    rootRows.sort((left, right) => (
+        timestamp(rootAddedAtById.get(right.id) ?? null) - timestamp(rootAddedAtById.get(left.id) ?? null)
+        || left.name.localeCompare(right.name)
+        || left.id.localeCompare(right.id)
+    ))
+
+    const pageRootRows = rootRows.slice(page.offset, page.offset + page.limit)
+    const pageRootIds = new Set(pageRootRows.map((row) => row.id))
+    const pageProductIds = new Set(pageRootIds)
+    for (const product of indexRows) {
+        if (product.parent_product_id && pageRootIds.has(product.parent_product_id)) pageProductIds.add(product.id)
+    }
+
+    const productRows = await loadStorefrontPageRowsInBatches<MarketplaceProductRow>(Array.from(pageProductIds), async (batchIds) => {
+        const { data, error } = await adminClient
+            .from('products')
+            .select('id, parent_product_id, storefront_reward_rarity, name, sku, description, price, cost_price, currency, unit, image_url, created_at')
+            .eq('workspace_id', context.workspace.id)
+            .eq('is_deleted', false)
+            .eq('is_service', false)
+            .in('id', batchIds)
+            .order('name', { ascending: true })
+        return { data: data as MarketplaceProductRow[] | null, error }
+    })
+    productRows.sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id))
+
+    const pageInventoryRows = inventoryRows.filter((row) => pageProductIds.has(row.product_id))
+    const resolvedInventoryRows = await withSellableStock(adminClient, context.workspace.id, pageInventoryRows)
+    const inventoryQuantityByProductId = new Map<string, number>()
+    const quantitiesByProductAndStorage = new Map<string, Map<string, number>>()
+    const marketplaceAddedAtByProductId = new Map<string, string | null>()
+    for (const inventory of resolvedInventoryRows) {
+        const quantity = Number(inventory.quantity ?? 0)
+        inventoryQuantityByProductId.set(inventory.product_id, (inventoryQuantityByProductId.get(inventory.product_id) ?? 0) + quantity)
+        const byStorage = quantitiesByProductAndStorage.get(inventory.product_id) ?? new Map<string, number>()
+        byStorage.set(inventory.storage_id, (byStorage.get(inventory.storage_id) ?? 0) + quantity)
+        quantitiesByProductAndStorage.set(inventory.product_id, byStorage)
+        const current = marketplaceAddedAtByProductId.get(inventory.product_id)
+        if (!current || (inventory.created_at && inventory.created_at < current)) {
+            marketplaceAddedAtByProductId.set(inventory.product_id, inventory.created_at)
+        }
+    }
+    const inventoryAllocationsByProductId = new Map<string, StorefrontInventoryAllocation[]>()
+    for (const [productId, quantities] of quantitiesByProductAndStorage) {
+        inventoryAllocationsByProductId.set(productId, marketplaceStorageIds.map((storageId) => ({
+            storageId,
+            quantity: quantities.get(storageId) ?? 0
+        })))
+    }
+    for (const root of pageRootRows) {
+        const familyAddedAt = rootAddedAtById.get(root.id) ?? null
+        if (familyAddedAt) marketplaceAddedAtByProductId.set(root.id, familyAddedAt)
+    }
+
+    const allCatalogProductIds = Array.from(new Set([...indexRows.map((row) => row.id), ...parentIndexRows.map((row) => row.id)]))
+    const productNameById = new Map(Array.from(indexById.values()).map((row) => [row.id, row.name]))
+    const variantGroups = Object.fromEntries(indexRows.flatMap((row) => row.parent_product_id
+        ? [[row.id, {
+            productId: row.parent_product_id,
+            productName: productNameById.get(row.parent_product_id) ?? row.name
+        }]]
+        : []))
+
+    return {
+        marketplaceStorageId,
+        marketplaceStorageIds,
+        inventoryRows: resolvedInventoryRows,
+        inventoryQuantityByProductId,
+        inventoryAllocationsByProductId,
+        productRows,
+        priceBookItemsByProductId: new Map(priceBookRows
+            .filter((row) => pageProductIds.has(row.product_id))
+            .map((row) => [row.product_id, priceBookByProductId.get(row.product_id)!])),
+        marketplaceAddedAtByProductId,
+        totalProductFamilies: rootRows.length,
+        catalogProductIds: allCatalogProductIds,
+        catalogRootProductIds: rootRows.map((row) => row.id),
+        variantGroups
     }
 }
 

@@ -40,7 +40,7 @@ Cloud reads use the shared, memory-only TanStack Query client, scoped keys, canc
 ## Rollout order
 
 1. Apply `supabase/migrations/20261029151640_protect_sales_order_reservations.sql`.
-2. Redeploy the affected Edge Functions: `get-store-catalog`, `get-bound-storefront-catalog`, `place-bound-storefront-order`, and `verify-bound-storefront-promo-code`. Their shared stock reader exposes sellable quantities to storefronts without exposing internal reservations.
+2. Redeploy the affected Edge Functions: `get-store-catalog`, `get-bound-storefront-catalog`, `get-bound-storefront-product-detail`, `place-bound-storefront-order`, and `verify-bound-storefront-promo-code`. Their shared stock reader exposes sellable quantities to storefronts without exposing internal reservations.
 3. Deploy/build the updated Atlas clients. The new availability UI requires the migration's RPCs; do not deploy the client before the database migration.
 
 The implementation work did not apply the migration or deploy production functions/clients.

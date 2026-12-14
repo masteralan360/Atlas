@@ -67,21 +67,21 @@ export function PostalDashboardCards({
     <section
       aria-label={t('postal.dashboard.title')}
       aria-busy={loading}
-      className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5"
+      className="grid min-w-0 grid-cols-2 gap-2 md:gap-3 xl:grid-cols-5"
       data-testid="postal-dashboard"
     >
       {cards.map(({ key, value, icon: Icon, style, iconStyle }) => (
         <article
           key={key}
-          className={`flex min-w-0 items-start gap-4 rounded-xl border p-4 shadow-sm ${style}`}
+          className={`flex min-w-0 items-center gap-3 rounded-xl border p-3 shadow-sm sm:items-start sm:gap-4 sm:p-4 max-sm:last:col-span-2 ${style}`}
         >
           <span
-            className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ${iconStyle}`}
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl sm:h-12 sm:w-12 sm:rounded-2xl ${iconStyle}`}
           >
-            <Icon className="h-7 w-7" aria-hidden="true" />
+            <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
           </span>
           <div className="min-w-0 flex-1">
-            <h2 className="text-sm font-semibold">
+            <h2 className="line-clamp-2 text-xs font-semibold sm:text-sm">
               {t(`postal.dashboard.${key}.title`)}
             </h2>
             {loading || value === undefined ? (
@@ -93,7 +93,7 @@ export function PostalDashboardCards({
               </div>
             ) : (
               <p
-                className="my-1 text-2xl font-bold tabular-nums [overflow-wrap:anywhere]"
+                className="my-1 text-xl font-bold tabular-nums [overflow-wrap:anywhere] sm:text-2xl"
                 data-testid={`postal-stat-${key}`}
               >
                 {key === 'cod' || key === 'merchantSettlements'
@@ -101,7 +101,7 @@ export function PostalDashboardCards({
                   : new Intl.NumberFormat(i18n.language).format(Number(value))}
               </p>
             )}
-            <p className="text-xs leading-relaxed text-muted-foreground">
+            <p className="line-clamp-2 text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
               {t(`postal.dashboard.${key}.description`)}
             </p>
           </div>

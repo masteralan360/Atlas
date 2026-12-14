@@ -9,6 +9,8 @@ import {
 import {
     isWebsiteStorefrontGatewayRequest,
     loadRowsInBatches,
+    loadStorefrontPageRowsInBatches,
+    loadVisibleModeProductPage,
     loadVisibleModeProducts,
     loadWebsiteStorefrontContext,
     parseWebsiteStorefrontMode,
@@ -36,6 +38,7 @@ type ProductImageRow = {
 
 const PRODUCT_IMAGE_QUERY_BATCH_SIZE = 50
 const PRODUCT_IMAGE_QUERY_CONCURRENCY = 4
+const MAX_CATALOG_PAGE_SIZE = 48
 
 function privateJsonResponse(payload: unknown, init: ResponseInit = {}) {
     const headers = new Headers(init.headers)
@@ -68,6 +71,15 @@ Deno.serve(async (req) => {
             return errorResponse('A valid storefront mode is required')
         }
 
+        const hasOffset = url.searchParams.has('offset')
+        const hasLimit = url.searchParams.has('limit')
+        const pageRequest = hasOffset || hasLimit
+        const offset = hasOffset ? Number(url.searchParams.get('offset')) : 0
+        const limit = hasLimit ? Number(url.searchParams.get('limit')) : MAX_CATALOG_PAGE_SIZE
+        if (pageRequest && (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CATALOG_PAGE_SIZE)) {
+            return errorResponse(`Catalog pages require an offset >= 0 and a limit between 1 and ${MAX_CATALOG_PAGE_SIZE}.`)
+        }
+
         const adminClient = createAdminClient()
         const context = await loadWebsiteStorefrontContext(adminClient, req)
         if ('error' in context) {
@@ -81,7 +93,9 @@ Deno.serve(async (req) => {
                 .eq('workspace_id', context.workspace.id)
                 .order('is_primary', { ascending: false })
                 .order('created_at', { ascending: true }),
-            loadVisibleModeProducts(adminClient, context, mode, { includeVariantParents: true })
+            pageRequest
+                ? loadVisibleModeProductPage(adminClient, context, mode, { offset, limit })
+                : loadVisibleModeProducts(adminClient, context, mode, { includeVariantParents: true })
         ])
 
         if (contactsError) {
@@ -122,8 +136,9 @@ Deno.serve(async (req) => {
             }
         }
 
-        const visibleProductIdsForCategories = visibleProducts.productRows.map((product) => product.id)
-        const productCategoryRows = await loadRowsInBatches<ProductCategoryRow>(visibleProductIdsForCategories, async (batchIds) => {
+        const visibleProductIdsForCategories = visibleProducts.catalogProductIds
+            ?? visibleProducts.productRows.map((product) => product.id)
+        const loadProductCategoryBatch = async (batchIds: string[]) => {
             const { data, error } = await adminClient
                 .from('product_categories')
                 .select('product_id, category_id')
@@ -131,7 +146,10 @@ Deno.serve(async (req) => {
                 .eq('is_deleted', false)
                 .in('product_id', batchIds)
             return { data: data as ProductCategoryRow[] | null, error }
-        })
+        }
+        const productCategoryRows = pageRequest
+            ? await loadStorefrontPageRowsInBatches<ProductCategoryRow>(visibleProductIdsForCategories, loadProductCategoryBatch)
+            : await loadRowsInBatches<ProductCategoryRow>(visibleProductIdsForCategories, loadProductCategoryBatch)
         const categoryIdsByProductId = new Map<string, string[]>()
         for (const assignment of productCategoryRows) {
             const ids = categoryIdsByProductId.get(assignment.product_id) ?? []
@@ -142,9 +160,15 @@ Deno.serve(async (req) => {
             categoryIdsByProductId.set(product.id, Array.from(new Set(categoryIdsByProductId.get(product.id) ?? [])))
         }
         const categoryIds = Array.from(new Set([...categoryIdsByProductId.values()].flat()))
+        const catalogRootProductIdSet = new Set(visibleProducts.catalogRootProductIds ?? [])
+        const storefrontCategoryIds = pageRequest && visibleProducts.catalogRootProductIds
+            ? Array.from(new Set(productCategoryRows
+                .filter((assignment) => catalogRootProductIdSet.has(assignment.product_id))
+                .map((assignment) => assignment.category_id)))
+            : categoryIds
         const categoryNameById = new Map<string, string>()
-        if (categoryIds.length > 0) {
-            const categories = await loadRowsInBatches<CategoryRow>(categoryIds, async (batchIds) => {
+        if (storefrontCategoryIds.length > 0) {
+            const categories = await loadRowsInBatches<CategoryRow>(storefrontCategoryIds, async (batchIds) => {
                 const { data, error } = await adminClient
                     .from('categories')
                     .select('id, name')
@@ -163,7 +187,7 @@ Deno.serve(async (req) => {
 
         const productIds = visibleProducts.productRows.map((product) => product.id)
         const additionalImageUrlsByProductId = new Map<string, string[]>()
-        if (productIds.length > 0) {
+        if (productIds.length > 0 && !pageRequest) {
             const productIdBatches: string[][] = []
             for (let index = 0; index < productIds.length; index += PRODUCT_IMAGE_QUERY_BATCH_SIZE) {
                 productIdBatches.push(productIds.slice(index, index + PRODUCT_IMAGE_QUERY_BATCH_SIZE))
@@ -232,7 +256,7 @@ Deno.serve(async (req) => {
                     is_primary: Boolean(contact.is_primary)
                 }))
             },
-            categories: categoryIds
+            categories: storefrontCategoryIds
                 .map((categoryId) => ({ id: categoryId, name: categoryNameById.get(categoryId) }))
                 .filter((category): category is { id: string; name: string } => Boolean(category.name)),
             products: visibleProducts.productRows.map((product, index) => {
@@ -261,7 +285,7 @@ Deno.serve(async (req) => {
                     image_url: directImageUrls[index]
                         ?? fallbackImageUrls[fallbackImageIndex++]
                         ?? resolvedLogoUrl,
-                    additional_image_urls: additionalImageUrlsByProductId.get(product.id) ?? [],
+                    additional_image_urls: pageRequest ? [] : additionalImageUrlsByProductId.get(product.id) ?? [],
                     discount_price: discount
                         ? computeDiscountPrice(resolvedPrice.price, discount.discount_type, discount.discount_value)
                         : null,
@@ -270,7 +294,17 @@ Deno.serve(async (req) => {
                     discount_ends_at: discount?.ends_at ?? null,
                     marketplace_added_at: visibleProducts.marketplaceAddedAtByProductId.get(product.id) ?? product.created_at ?? null
                 }
-            })
+            }),
+            ...(pageRequest ? {
+                page_info: {
+                    offset,
+                    limit,
+                    total: visibleProducts.totalProductFamilies ?? 0,
+                    has_more: offset + limit < (visibleProducts.totalProductFamilies ?? 0),
+                    next_offset: offset + limit
+                },
+                variant_groups: visibleProducts.variantGroups ?? {}
+            } : {})
         })
     } catch (error) {
         const message = error instanceof Error ? error.message : 'Unexpected error'

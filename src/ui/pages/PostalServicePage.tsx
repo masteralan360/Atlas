@@ -1798,7 +1798,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
         && !query.isPending && !query.isFetching && (tab !== 'shipments' || (!summary.isPending && !summary.isFetching)) && (
         <LoginLandingProbe page="postal" outcome={locationCatalogQuery.isError || query.isError || (tab === 'shipments' && summary.isError) ? 'failure' : 'success'} />
       )}
-      <header className="flex flex-wrap items-start justify-between gap-4">
+      <header className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
         <div>
           <h1 className="flex items-center gap-2 text-2xl font-bold">
             <PackageCheck className="h-7 w-7 text-primary" />
@@ -1820,19 +1820,20 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
             }
           />}
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap">
           {(
             scope.role === 'merchant' ||
             scope.role === 'admin' ||
             scope.role === 'office'
           ) && (
-            <Button onClick={() => setCreating(true)}>
+            <Button className="w-full justify-center sm:w-auto" onClick={() => setCreating(true)}>
               <Plus className="me-2 h-4 w-4" />
               {t('postal.createShipment')}
             </Button>
           )}
           <Button
             variant="outline"
+            className="w-full justify-center sm:w-auto"
             onClick={() => {
               scannedId.current = null
               setScanner(true)
@@ -1845,6 +1846,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
             <Button
               type="button"
               variant={autoScanEnabled ? 'default' : 'outline'}
+              className="col-span-2 w-full justify-center sm:col-span-1 sm:w-auto"
               aria-pressed={autoScanEnabled}
               disabled={autoScanStarting || !canAutoPrint}
               title={!canAutoPrint
@@ -1870,7 +1872,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
         </div>
       </header>
       <div
-        className="flex flex-wrap gap-2"
+        className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap"
         role="tablist"
         aria-label={t('postal.title')}
       >
@@ -1880,6 +1882,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
             aria-selected={qrBatches ? key === 'qrBatches' : accountStatement ? key === 'accountStatement' : tab === key}
             key={key}
             variant={(qrBatches ? key === 'qrBatches' : accountStatement ? key === 'accountStatement' : tab === key) ? 'default' : 'outline'}
+            className="h-auto min-h-10 w-full min-w-0 justify-start whitespace-normal px-3 py-2 text-start sm:w-auto sm:justify-center"
             onClick={() => {
               if (key === 'qrBatches') navigate('/post-service/qr-batches')
               else if (key === 'accountStatement') navigate('/post-service/account-statement')
@@ -1889,7 +1892,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
               }
             }}
           >
-            <Icon className="me-2 h-4 w-4" />
+            <Icon className="me-2 h-4 w-4 shrink-0" />
             {t(`postal.${key}`)}
           </Button>
         ))}
