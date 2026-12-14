@@ -164,8 +164,14 @@ export function ShipmentForm({
       ? source.delivery_fee ?? 0
       : source?.delivery_fee_addon ??
         (source?.shipment_size == null ? source?.delivery_fee ?? 0 : 0);
+  const hasAssignedManualFee = Boolean(
+    source?.delivery_fee != null &&
+      (source.state !== "draft" || source.shipment_size == null),
+  );
   const [deliveryFee, setDeliveryFee] = useState(
-    initialDeliveryFeeAddon > 0 ? String(initialDeliveryFeeAddon) : "",
+    initialDeliveryFeeAddon > 0 || hasAssignedManualFee
+      ? String(initialDeliveryFeeAddon)
+      : "",
   );
   const [negative, setNegative] = useState((source?.cod_amount ?? 0) < 0);
   const [pieces, setPieces] = useState(
@@ -550,7 +556,7 @@ export function ShipmentForm({
   const deliveryFeeInvalid =
     deliveryFeeAmount !== null &&
     (!Number.isSafeInteger(deliveryFeeAmount) ||
-      deliveryFeeAmount <= 0 ||
+      deliveryFeeAmount < 0 ||
       deliveryFeeAmount > 999999999999 ||
       (!lateAdminEdit &&
         (tariff?.fee ?? 0) + deliveryFeeAmount > 999999999999));

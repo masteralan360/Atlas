@@ -40,6 +40,7 @@ export const POSTAL_ACCOUNT_STATEMENT_PRINT_COLUMNS = [
   { key: 'receipt_number', label: 'postal.statement.receiptNumber', width: 8 },
   { key: 'cod_amount', label: 'postal.codAmount', width: 7 },
   { key: 'delivery_fee', label: 'postal.deliveryFee', width: 5 },
+  { key: 'net_cod', label: 'postal.statement.netCod', width: 6 },
   { key: 'cash_movement', label: 'postal.statement.cashMovement', width: 8 },
   { key: 'debit', label: 'postal.statement.debit', width: 6 },
   { key: 'credit', label: 'postal.statement.credit', width: 6 },
@@ -61,6 +62,10 @@ export function paginatePostalStatementPrintData(data: PostalStatementPrintData)
 
 function money(value: string, language: string) {
   return new Intl.NumberFormat(language).format(BigInt(value))
+}
+
+function netCodAmount(codAmount: string, deliveryFee: string | null) {
+  return deliveryFee === null ? null : BigInt(codAmount) - BigInt(deliveryFee)
 }
 
 function dateTime(value: string, language: string) {
@@ -139,6 +144,10 @@ export function PostalStatementPrintPage({
         return <td className={numericCell}>{money(entry.shipment.cod_amount, printLang)}</td>
       case 'delivery_fee':
         return <td className={numericCell}>{entry.shipment.delivery_fee === null ? '—' : money(entry.shipment.delivery_fee, printLang)}</td>
+      case 'net_cod': {
+        const amount = netCodAmount(entry.shipment.cod_amount, entry.shipment.delivery_fee)
+        return <td className={numericCell}>{amount === null ? '—' : money(amount.toString(), printLang)}</td>
+      }
       case 'cash_movement':
         return <td className={`${numericCell} whitespace-normal`}>
           {cashMovements.length === 0 ? <span className="font-normal text-slate-500">{t('postal.statement.noCashMovement')}</span>
@@ -163,10 +172,16 @@ export function PostalStatementPrintPage({
     }
   }
   const renderSummaryCells = (kind: 'opening' | 'closing') => {
+    const netCodTotal = groupedEntries.reduce<bigint | null>((total, row) => {
+      const shipment = row.entries[0].shipment
+      const amount = netCodAmount(shipment.cod_amount, shipment.delivery_fee)
+      return total === null || amount === null ? null : total + amount
+    }, 0n)
     return visibleColumns.map((column, index) => {
       let value: string | null = null
       if (kind === 'closing' && column.key === 'cod_amount') value = money(data.summary.cod_amount_total, printLang)
       else if (kind === 'closing' && column.key === 'delivery_fee') value = money(data.summary.delivery_fee_total, printLang)
+      else if (kind === 'closing' && column.key === 'net_cod' && netCodTotal !== null) value = money(netCodTotal.toString(), printLang)
       else if (column.key === 'debit') value = money(data.summary.debit_total, printLang)
       else if (column.key === 'credit') value = money(data.summary.credit_total, printLang)
       else if (column.key === 'balance') value = money(kind === 'opening' ? data.summary.opening_balance : data.summary.closing_balance, printLang)

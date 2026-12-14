@@ -261,7 +261,7 @@ function normalizeShipment(row: PostalShipment): PostalShipment {
     !postalStates.includes(row.state) ||
     !Number.isSafeInteger(Number(row.cod_amount)) ||
     (deliveryFee !== null &&
-      (!Number.isSafeInteger(deliveryFee) || deliveryFee <= 0)) ||
+      (!Number.isSafeInteger(deliveryFee) || deliveryFee < 0)) ||
     (deliveryFeeTariff !== null &&
       (!Number.isSafeInteger(deliveryFeeTariff) || deliveryFeeTariff < 0)) ||
     !Number.isSafeInteger(deliveryFeeAddon) ||
