@@ -21,6 +21,7 @@ import { getWorkspaceDataMode, isLocalWorkspaceMode } from '@/workspace/workspac
 import type { CrudTraceHandle } from '@/dev/crud-debugger/trace'
 
 import { db } from './database'
+import { ensureHybridProductCacheHydrated } from './hybridProductCache'
 import { ensureProductStorageAssignment, removeProductStorageAssignment } from './productStorageAssignments'
 import { attachProductCategoryIds, getProductCategoryAssignments } from './productCategories'
 import { canReconcileCloudWorkspaceData } from './cloudReconciliation'
@@ -1857,7 +1858,15 @@ export function useInventoryProducts(workspaceId: string | undefined, options: U
     const enabled = options.enabled ?? true
     const storageId = options.storageId?.trim()
     const storageAccess = useStorageAccess(workspaceId)
+    const online = useNetworkStatus()
     useInventoryCloudSync(workspaceId, { ...options, storageId })
+
+    useEffect(() => {
+        if (!enabled || !workspaceId || online) return
+        void ensureHybridProductCacheHydrated(workspaceId).catch((error) => {
+            console.error('[Inventory] Could not load the last verified Hybrid product cache:', error)
+        })
+    }, [enabled, online, workspaceId])
 
     const products = useLiveQuery(async () => {
         if (!enabled || !workspaceId) {

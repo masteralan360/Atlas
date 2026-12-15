@@ -53,6 +53,7 @@ import {
   UPDATE_PREFERENCE_CHANGED_EVENT,
 } from "@/lib/updatePreference";
 import { checkForTauriUpdate } from "@/lib/tauriUpdater";
+import { isDevOfflineNetworkIsolationEnabled } from "@/lib/devOfflineNetworkAccess";
 import { QueryScopeBoundary } from "@/query/QueryScopeBoundary";
 import { GlobalStockReservationConflict } from '@/ui/components/inventory/StockReservationInfo';
 
@@ -614,7 +615,7 @@ function UpdateHandler() {
 
   const startUpdateDownload = useCallback(
     async (update: Update) => {
-      if (updatesDisabled) return;
+      if (updatesDisabled || isDevOfflineNetworkIsolationEnabled()) return;
 
       setUpdateDialog(null);
       setDeferredUpdate(null);
@@ -715,6 +716,7 @@ function UpdateHandler() {
       if (
         !isTauri ||
         updatesDisabled ||
+        isDevOfflineNetworkIsolationEnabled() ||
         isAuthLoading ||
         isWorkspaceLoading
       ) {

@@ -50,6 +50,7 @@ import {
     updateSalesOrder,
     recordObligationSettlement,
     useAgents,
+    useHybridProductDataConsumer,
     useBusinessPartners,
     useInventory,
     useDiscountPriceResolver,
@@ -305,8 +306,23 @@ export function SalesOrderFormPage({
     const { user } = useAuth()
     const salesOrderHidePermissions = useSalesOrderHidePermissions()
     const hideCosts = useHideCosts()
-    const { features, hasCapability, hasFeature } = useWorkspace()
+    const { features, hasCapability, hasFeature, isHybridMode } = useWorkspace()
     const online = useNetworkStatus()
+    const productCacheConsumer = useHybridProductDataConsumer(workspaceId, isHybridMode)
+    const productCacheWarningShown = useRef(false)
+    useEffect(() => {
+        if (online || productCacheConsumer.hasOfflineSnapshot !== false) {
+            productCacheWarningShown.current = false
+            return
+        }
+        if (productCacheWarningShown.current) return
+        productCacheWarningShown.current = true
+        toast({
+            title: t('products.offlineProductCache.unavailableTitle'),
+            description: t('products.offlineProductCache.unavailableDescription'),
+            variant: 'destructive'
+        })
+    }, [online, productCacheConsumer.hasOfflineSnapshot, t, toast])
     const hasRemoteStockAuthority = online && !isLocalWorkspaceMode(workspaceId)
     const { permissionKeys } = useWorkspacePermissions()
     const isSellingPriceReadOnly = user?.role !== 'admin' && permissionKeys.includes('pos.hideModifyPriceButton')

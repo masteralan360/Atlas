@@ -12,6 +12,7 @@ import {
 } from '@/lib/pwaUpdateControl'
 import { areApplicationUpdatesDisabled } from '@/lib/updatePreference'
 import { beginStartupStage, finishStartupCapture, measureStartupWork, startStartupCapture } from '@/dev/crud-debugger/startup'
+import { isWindowsTauri } from '@/lib/platform'
 
 type ShellStartupController = {
     update: (message: string, progress?: number, supportingText?: string) => void
@@ -251,6 +252,13 @@ const bootApp = async () => {
 
     updateShellStartup('Preparing your workspace', 65)
     connectionManager.init()
+    if (
+        import.meta.env.DEV
+        && isWindowsTauri()
+        && (window as Window & { __ATLAS_DEV_OFFLINE_MODE__?: boolean }).__ATLAS_DEV_OFFLINE_MODE__
+    ) {
+        connectionManager.continueOffline()
+    }
 
     try {
         updateShellStartup('Starting device services', 78)
@@ -292,6 +300,11 @@ const init = async () => {
 const PWA_RELOAD_GUARD_KEY = 'atlas_pwa_startup_reload_build'
 
 const runStartup = async () => {
+    if (import.meta.env.DEV && isWindowsTauri()) {
+        const { initializeDevOfflineMode } = await import('@/lib/devOfflineMode')
+        await initializeDevOfflineMode()
+    }
+
     const languageReady = import.meta.env.DEV ? beginStartupStage('language', 'application') : undefined
     await measureStartupWork(languageReady, () => i18nReady)
 

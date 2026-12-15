@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { Minus, Square, X, Sun, Moon, ArrowUpCircle, RotateCw, GitBranch, Bot, AlertTriangle, ArrowLeft, ArrowRight } from 'lucide-react'
+import { Minus, Square, X, Sun, Moon, ArrowUpCircle, RotateCw, GitBranch, Bot, AlertTriangle, ArrowLeft, ArrowRight, Cloud, CloudOff } from 'lucide-react'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { useTheme } from '@/ui/components/theme-provider'
 import { useTranslation } from 'react-i18next'
@@ -15,15 +15,25 @@ import { getWorkspaceBillingMode, getWorkspacePaymentExpiryDate } from '@/lib/wo
 import { WorkspacePaygChargeButton, WorkspacePaygLimitGaugeButton, WorkspaceUsageButton, WorkspaceUsageCircleButton, WorkspaceUsageModal } from './WorkspaceUsageModal'
 import { useWorkspaceUsageMeter } from './workspaceUsageMeter'
 import { useNavigationHistory } from '@/hooks/useNavigationHistory'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { toast } from '@/ui/components/use-toast'
 import { WorkspaceResourceSyncPill } from './WorkspaceResourceSyncPill'
+import { HybridProductCacheStatus } from '@/ui/components/products/HybridProductCacheStatus'
 import { getLanguageDirection } from '@/lib/i18nRouting'
 import { useNavigationRailDisplay } from '@/ui/navigation/NavigationRailDisplayContext'
+import { isWindowsTauri } from '@/lib/platform'
 
 export function TitleBar() {
+    const isDevWindowsTauri = import.meta.env.DEV && isWindowsTauri()
     const [isMaximized, setIsMaximized] = useState(false)
     const [usageModalOpen, setUsageModalOpen] = useState(false)
     const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
-    const { workspaceName, branchInfo, pendingUpdate, isFullscreen, features, isLocalMode, isDemoMode, activeWorkspace, paymentSummary, isPaymentSummaryLoading, paygSummary: workspacePaygSummary } = useWorkspace()
+    const [devOfflineModeChanging, setDevOfflineModeChanging] = useState(false)
+    const [devOfflineModeEnabled, setDevOfflineModeEnabled] = useState(() => (
+        isDevWindowsTauri
+        && Boolean((window as Window & { __ATLAS_DEV_OFFLINE_MODE__?: boolean }).__ATLAS_DEV_OFFLINE_MODE__)
+    ))
+    const { workspaceName, branchInfo, pendingUpdate, isFullscreen, features, isLocalMode, isHybridMode, isDemoMode, activeWorkspace, paymentSummary, isPaymentSummaryLoading, paygSummary: workspacePaygSummary } = useWorkspace()
     const { theme, setTheme, style } = useTheme()
     const { t, i18n } = useTranslation()
     const { isEnabled: isNavigationRailPreferenceEnabled } = useNavigationRailDisplay()
@@ -41,7 +51,10 @@ export function TitleBar() {
             ? billingDeadline
             : null
     )
-    const { canGoBack, canGoForward, back, forward } = useNavigationHistory()
+    const { currentPath, canGoBack, canGoForward, back, forward } = useNavigationHistory()
+    const isOnline = useNetworkStatus()
+    const normalizedCurrentPath = currentPath.replace(/\/+$/, '') || '/'
+    const showProductCacheStatus = isWindowsTauri() && isHybridMode && normalizedCurrentPath !== '/products'
     const {
         usageMeter,
         paygSummary,
@@ -57,6 +70,16 @@ export function TitleBar() {
         window.addEventListener('resize', updateViewportWidth)
         return () => window.removeEventListener('resize', updateViewportWidth)
     }, [])
+
+    useEffect(() => {
+        if (!isDevWindowsTauri) return
+        const syncOfflineMode = (event: Event) => {
+            const enabled = (event as CustomEvent<{ enabled?: boolean }>).detail?.enabled
+            setDevOfflineModeEnabled(Boolean(enabled))
+        }
+        window.addEventListener('atlas:dev-offline-mode-change', syncOfflineMode)
+        return () => window.removeEventListener('atlas:dev-offline-mode-change', syncOfflineMode)
+    }, [isDevWindowsTauri])
 
     useEffect(() => {
         if (!isTauri) return
@@ -221,6 +244,16 @@ export function TitleBar() {
                     </button>
                 </div>
                 <WorkspaceResourceSyncPill />
+                {showProductCacheStatus && (
+                    <div data-tauri-drag-region className="min-w-0 max-w-[180px]">
+                        <HybridProductCacheStatus
+                            workspaceId={activeWorkspace?.id}
+                            isHybridMode={isHybridMode}
+                            online={isOnline}
+                            compact
+                        />
+                    </div>
+                )}
             </div>
 
             {/* Center: Search Box */}
@@ -313,6 +346,46 @@ export function TitleBar() {
                     <div className="me-2">
                         <LanguageSwitcher className="h-8 w-[118px] text-xs" />
                     </div>
+                )}
+                {isDevWindowsTauri && (
+                    <button
+                        type="button"
+                        disabled={devOfflineModeChanging}
+                        aria-pressed={devOfflineModeEnabled}
+                        aria-busy={devOfflineModeChanging}
+                        aria-label={t(devOfflineModeEnabled ? 'devOfflineMode.disable' : 'devOfflineMode.enable')}
+                        onClick={async () => {
+                            setDevOfflineModeChanging(true)
+                            try {
+                                const { toggleDevOfflineMode } = await import('@/lib/devOfflineMode')
+                                await toggleDevOfflineMode()
+                            } catch {
+                                toast({
+                                    title: t('devOfflineMode.failedTitle'),
+                                    description: t('devOfflineMode.failedDescription'),
+                                    variant: 'destructive'
+                                })
+                            } finally {
+                                setDevOfflineModeChanging(false)
+                            }
+                        }}
+                        className={cn(
+                            'me-1 inline-flex h-8 items-center gap-1.5 rounded-md border px-2 text-[11px] font-semibold transition-colors',
+                            devOfflineModeEnabled
+                                ? 'border-rose-500/35 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                                : 'border-sky-500/30 bg-sky-500/10 text-sky-700 hover:bg-sky-500/20 dark:text-sky-300',
+                            devOfflineModeChanging && 'cursor-wait opacity-60',
+                            style === 'neo-orange' && 'neo-indicator'
+                        )}
+                        title={t(devOfflineModeEnabled ? 'devOfflineMode.disable' : 'devOfflineMode.enable')}
+                    >
+                        {devOfflineModeEnabled ? <CloudOff className="h-3.5 w-3.5" /> : <Cloud className="h-3.5 w-3.5" />}
+                        <span>{t(devOfflineModeEnabled ? 'devOfflineMode.enabled' : 'devOfflineMode.disabled')}</span>
+                        <span className={cn(
+                            'h-1.5 w-1.5 rounded-full',
+                            devOfflineModeEnabled ? 'bg-rose-500' : 'bg-sky-500'
+                        )} aria-hidden="true" />
+                    </button>
                 )}
                 <button
                     onClick={() => window.location.reload()}

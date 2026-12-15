@@ -18,7 +18,7 @@ import { getLoanDetailsPath } from '@/lib/loanPresentation'
 import { isActiveSale, isSaleFullyReturned } from '@/lib/saleArchiving'
 import { getRetriableActionToast, isRetriableWebRequestError, normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
 
-import { adjustInventoryQuantity, applySalesOrderReturnQuantities, commitStockBatchAllocations, db, getActiveTravelBookingPayments, markPosLoanCancelledForFullSaleReturn, processSaleProductExchange, recordLoanPayment, resolveReturnStorageId, restoreStockBatchAllocations, splitStockBatchAllocationsForReturn, useLoanBySaleId, useLoanInstallments, useLoanPayments, useLoans, usePriceBookCatalogState, useProducts, useSales, useSalesOrderReturnItemsForWorkspace, useSalesOrders, useStorages, useInventory, useExchangeTransactions, usePaymentTransactions, useClinicalAppointments, useActivityTransactions, useActivityTransactionLinesForWorkspace, useWorkspaceUsers, useRentalContracts, useRentalVehicles, toUISale, toUISaleFromOrder, toUISaleFromExchangeTransaction, toUISaleFromRealEstateCommissionTransaction, toUISaleFromPaidClinicalAppointment, toUISaleFromActivityTransaction, toUISaleFromRentalContract, toUISaleFromTravelBookingPayment, type Loan, type PaymentAccount, type StockBatchAllocation } from '@/local-db'
+import { adjustInventoryQuantity, applySalesOrderReturnQuantities, commitStockBatchAllocations, db, getActiveTravelBookingPayments, markPosLoanCancelledForFullSaleReturn, processSaleProductExchange, recordLoanPayment, resolveReturnStorageId, restoreStockBatchAllocations, splitStockBatchAllocationsForReturn, useLoanBySaleId, useLoanInstallments, useLoanPayments, useLoans, usePriceBookCatalogState, useProducts, useHybridProductDataConsumer, useSales, useSalesOrderReturnItemsForWorkspace, useSalesOrders, useStorages, useInventory, useExchangeTransactions, usePaymentTransactions, useClinicalAppointments, useActivityTransactions, useActivityTransactionLinesForWorkspace, useWorkspaceUsers, useRentalContracts, useRentalVehicles, toUISale, toUISaleFromOrder, toUISaleFromExchangeTransaction, toUISaleFromRealEstateCommissionTransaction, toUISaleFromPaidClinicalAppointment, toUISaleFromActivityTransaction, toUISaleFromRentalContract, toUISaleFromTravelBookingPayment, type Loan, type PaymentAccount, type StockBatchAllocation } from '@/local-db'
 import { useArchivedSales, syncSalesFromSupabase } from '@/local-db/hooks'
 import { setSaleArchived } from '@/local-db/saleArchiving'
 import { persistSaleReturnLedger, commitLocalSaleReturn, calculateSaleReturnAmount } from '@/local-db/posSaleReturns'
@@ -419,6 +419,22 @@ export function Sales() {
     const [saleForProductExchange, setSaleForProductExchange] = useState<Sale | null>(null)
     const [lockedProductExchangeSaleItemId, setLockedProductExchangeSaleItemId] = useState<string | null>(null)
     const [isSubmittingProductExchange, setIsSubmittingProductExchange] = useState(false)
+    const productCacheConsumer = useHybridProductDataConsumer(user?.workspaceId, isHybridMode, !!saleForProductExchange)
+    const productCacheWarningShown = useRef<string | null>(null)
+
+    useEffect(() => {
+        if (!saleForProductExchange || productCacheConsumer.online || productCacheConsumer.hasOfflineSnapshot !== false) {
+            productCacheWarningShown.current = null
+            return
+        }
+        if (productCacheWarningShown.current === user?.workspaceId) return
+        productCacheWarningShown.current = user?.workspaceId ?? null
+        toast({
+            title: t('products.offlineProductCache.unavailableTitle'),
+            description: t('products.offlineProductCache.unavailableDescription'),
+            variant: 'destructive'
+        })
+    }, [productCacheConsumer.hasOfflineSnapshot, productCacheConsumer.online, saleForProductExchange, t, toast, user?.workspaceId])
     const [filters, setFilters] = useState<SalesFilterState>(() => {
         const cachedCashier = localStorage.getItem('sales_selected_cashier') || 'all'
         return { ...DEFAULT_SALES_FILTERS, cashier: cachedCashier }

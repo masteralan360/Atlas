@@ -21,6 +21,7 @@ import {
 } from '@/workspace/workspaceDataFreshness'
 
 import { db } from './database'
+import { ensureHybridProductCacheHydrated } from './hybridProductCache'
 import { getProductStorageAssignments } from './productStorageAssignments'
 import { attachProductCategoryIds, fetchProductCategoryAssignments, getProductCategoryAssignments, getProductCategoryIds } from './productCategories'
 import type { Category, CurrencyCode, Inventory, Product, ProductStorageAssignment } from './models'
@@ -641,6 +642,11 @@ export async function searchProductAutocompleteSuggestions(
     return mergedProducts.slice(0, 16)
   }
 
+  if (!isOnline(workspaceId)) {
+    await ensureHybridProductCacheHydrated(workspaceId).catch((error) => {
+      console.error('[Products] Could not load the last verified Hybrid product cache:', error)
+    })
+  }
   const suggestions = await readLocalProductAutocompleteSuggestions(
     workspaceId,
     normalizedSearch,

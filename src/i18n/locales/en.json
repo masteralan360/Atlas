@@ -1414,6 +1414,14 @@
     "onlineTitle": "Back online",
     "onlineDescription": "You are connected to the internet. You can now sync your changes."
   },
+  "devOfflineMode": {
+    "enable": "Enable application offline mode",
+    "disable": "Restore application network access",
+    "enabled": "Offline on",
+    "disabled": "Offline off",
+    "failedTitle": "Offline mode could not start",
+    "failedDescription": "Restart the development window and try again."
+  },
   "moduleMaintenance": {
     "title": "{{module}} is temporarily unavailable",
     "description": "This module is temporarily unavailable due to maintenance. Please try again later."
@@ -2413,6 +2421,20 @@
     "generatedOn": "Report generated on"
   },
   "products": {
+    "offlineProductCache": {
+      "lastSuccessfulSync": "Last successful sync: {{date}}",
+      "unavailableTitle": "Offline product data unavailable",
+      "unavailableDescription": "This device has no verified offline product data. Product records saved here may be incomplete; reconnect to refresh them.",
+      "states": {
+        "disabled": "Disabled",
+        "not_synchronized": "Not Synchronized",
+        "synchronizing": "Synchronizing",
+        "up_to_date": "Up to Date",
+        "out_of_date": "Out of Date",
+        "offline": "Offline",
+        "failed": "Synchronization Failed"
+      }
+    },
     "uom": {
       "title": "Units of Measure",
       "description": "Choose the units used to sell this product. Coefficients convert quantities into the base inventory unit; each unit keeps its own prices.",
@@ -5598,6 +5620,13 @@
       "saveError": "Could not save Restaurant Table View settings.",
       "saving": "Saving..."
     },
+    "offlineProductCache": {
+      "title": "Offline Product Cache",
+      "description": "Keep a device-local copy of product data for selling points in Hybrid mode.",
+      "enabled": "Enable Offline Product Cache",
+      "enabledDescription": "When enabled, the cache refreshes while a selling point is open. Online sales continue to use Supabase.",
+      "saveError": "Could not update the local product cache setting."
+    },
     "printing": {
       "title": "Printing Settings",
       "desc": "Manage your printing settings",
@@ -7707,6 +7736,8 @@
       "descriptionPlaceholder": "Add a short description for this category",
       "create": "Add Category",
       "save": "Save Category",
+      "searchPlaceholder": "Search product categories...",
+      "noSearchResults": "No product categories match your search.",
       "empty": "No product categories yet. Add one to organize your products.",
       "created": "Product category created.",
       "updated": "Product category updated.",

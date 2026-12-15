@@ -1,5 +1,6 @@
 import { Webview } from '@tauri-apps/api/webview'
 import { Window } from '@tauri-apps/api/window'
+import { isWindowsTauri } from '@/lib/platform'
 
 /**
  * Global WhatsApp Webview Manager
@@ -221,6 +222,15 @@ class WhatsAppWebviewManager {
 
     async setEnabled(val: boolean) {
         if (this.enabled === val) return; // Idempotency
+
+        if (
+            import.meta.env.DEV
+            && isWindowsTauri()
+            && val
+            && (window as unknown as { __ATLAS_DEV_OFFLINE_MODE__?: boolean }).__ATLAS_DEV_OFFLINE_MODE__
+        ) {
+            return
+        }
 
         console.log(`[WhatsApp Manager] Setting enabled: ${val}`);
         this.enabled = val;

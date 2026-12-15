@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { FolderCog, Loader2, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
+import { FolderCog, Loader2, Pencil, Plus, Search, Tags, Trash2 } from 'lucide-react'
 import { createCategory, deleteCategory, updateCategory, useCategories } from '@/local-db'
 import type { Category } from '@/local-db/models'
 import { DeleteConfirmationModal } from '@/ui/components/DeleteConfirmationModal'
@@ -35,11 +35,19 @@ export function ProductCategoryManagerDialog({
     const [editingCategory, setEditingCategory] = useState<Category | null>(null)
     const [categoryName, setCategoryName] = useState('')
     const [categoryDescription, setCategoryDescription] = useState('')
+    const [categorySearch, setCategorySearch] = useState('')
     const [categoryToDelete, setCategoryToDelete] = useState<Category | null>(null)
     const [isSaving, setIsSaving] = useState(false)
     const [isDeleting, setIsDeleting] = useState(false)
     const isProcessing = isSaving || isDeleting
     const normalizedName = categoryName.trim()
+    const normalizedSearch = categorySearch.trim().toLocaleLowerCase()
+    const filteredCategories = normalizedSearch
+        ? categories.filter((category) =>
+            category.name.toLocaleLowerCase().includes(normalizedSearch)
+            || category.description?.toLocaleLowerCase().includes(normalizedSearch)
+        )
+        : categories
 
     const resetForm = () => {
         setEditingCategory(null)
@@ -205,13 +213,29 @@ export function ProductCategoryManagerDialog({
                                     <Tags className="h-4 w-4 text-muted-foreground" />
                                     <h3 className="font-semibold">{t('categories.manager.title')}</h3>
                                 </div>
+                                {categories.length > 0 ? (
+                                    <div className="relative">
+                                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground rtl:left-auto rtl:right-3" />
+                                        <Input
+                                            value={categorySearch}
+                                            onChange={(event) => setCategorySearch(event.target.value)}
+                                            placeholder={t('categories.manager.searchPlaceholder')}
+                                            aria-label={t('categories.manager.searchPlaceholder')}
+                                            className="pl-9 rtl:pl-3 rtl:pr-9"
+                                        />
+                                    </div>
+                                ) : null}
                                 {categories.length === 0 ? (
                                     <div className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
                                         {t('categories.manager.empty')}
                                     </div>
+                                ) : filteredCategories.length === 0 ? (
+                                    <div className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
+                                        {t('categories.manager.noSearchResults')}
+                                    </div>
                                 ) : (
                                     <div className="space-y-2">
-                                        {categories.map((category) => (
+                                        {filteredCategories.map((category) => (
                                             <div
                                                 key={category.id}
                                                 className="flex items-center gap-3 rounded-xl border border-border/70 bg-background px-3 py-2.5"

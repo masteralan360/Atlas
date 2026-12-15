@@ -39,6 +39,9 @@ export function OfflineEntryOverlay() {
             } else if (event === 'online') {
                 // Restoration is automatic and never requires confirmation.
                 setIsVisible(false)
+            } else if (event === 'offline') {
+                // The user has confirmed offline entry.
+                setIsVisible(false)
             }
         })
     }, [canPrompt])

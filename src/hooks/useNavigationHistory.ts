@@ -85,6 +85,7 @@ export function useNavigationHistory() {
     }, [])
 
     return {
+        currentPath: entry.stack[entry.index] ?? getPath(),
         canGoBack: entry.index > 0,
         canGoForward: entry.index < entry.stack.length - 1,
         back,

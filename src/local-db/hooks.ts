@@ -12,6 +12,7 @@ import { queryClient } from '@/query/queryClient'
 import { queryKeys } from '@/query/queryKeys'
 
 import { db } from './database'
+import { ensureHybridProductCacheHydrated } from './hybridProductCache'
 import { toLiveCollection, useLiveCollection } from './liveCollection'
 import {
     canAccessBusinessPartnerInLocalCache,
@@ -879,6 +880,13 @@ export function useProducts(workspaceId: string | undefined, options: UseProduct
     const serviceAccess = useServiceAccessIds(workspaceId, enabled)
     const didTraceRead = useRef(false)
 
+    useEffect(() => {
+        if (!enabled || !workspaceId || isOnline) return
+        void ensureHybridProductCacheHydrated(workspaceId).catch((error) => {
+            console.error('[Products] Could not load the last verified Hybrid product cache:', error)
+        })
+    }, [enabled, isOnline, workspaceId])
+
     const products = useLiveQuery(
         async () => {
             if (!enabled || !workspaceId) return []
@@ -949,6 +957,13 @@ export function useProductsByIds(workspaceId: string | undefined, productIds: st
             console.error('[Products] Failed to hydrate selected product categories:', error)
         })
     }, [online, productIdKey, workspaceId])
+
+    useEffect(() => {
+        if (!workspaceId || online) return
+        void ensureHybridProductCacheHydrated(workspaceId).catch((error) => {
+            console.error('[Products] Could not load the last verified Hybrid product cache:', error)
+        })
+    }, [online, workspaceId])
 
     const products = useLiveQuery(
         async () => {

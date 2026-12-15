@@ -33,6 +33,7 @@ import {
 import { canReconcileCloudWorkspaceData } from './cloudReconciliation'
 import { getInventoryQuantityForProductStorage, useInventoryProducts, type InventoryProduct } from './inventory'
 import { fetchStockAvailability, stockPositionKey, type StockPosition } from './stockReservationData'
+import { cacheOfflineStockAvailability } from './offlineStockAvailability'
 import { addToOfflineMutations } from './offlineMutations'
 import {
     assertCurrentUserCanAccessStorage,
@@ -836,7 +837,7 @@ export async function fetchStockBatchSourceAvailability(
     }
     const client = getSupabaseClientForTable(TABLE_NAME)
     const rows: StockBatchSourcePositionAvailability[] = []
-    const aggregateRows = await fetchStockAvailability(workspaceId, uniquePositions, excludeOrderId, signal, requireAuthoritative)
+    const aggregateRows = await fetchStockAvailability(workspaceId, uniquePositions, excludeOrderId, signal, requireAuthoritative, false)
     const aggregateByPosition = new Map(aggregateRows.map((row) => [stockPositionKey(row), row] as const))
     for (let offset = 0; offset < uniquePositions.length; offset += 200) {
         let request = client.rpc('get_stock_batch_source_availability', {
@@ -850,8 +851,13 @@ export async function fetchStockBatchSourceAvailability(
         if (!Array.isArray(data)) throw new Error('Invalid stock source availability response')
         for (const value of data as Record<string, unknown>[]) {
             if (typeof value.productId !== 'string' || typeof value.storageId !== 'string'
-                || ![value.regularQuantity,value.regularReserved,value.regularAvailable].every((entry) => typeof entry === 'number')
-                || !Array.isArray(value.batches)) throw new Error('Invalid stock source availability response')
+                || ![value.regularQuantity,value.regularReserved,value.regularAvailable].every(Number.isFinite)
+                || !Array.isArray(value.batches)
+                || !value.batches.every((batch) => batch && typeof batch === 'object'
+                    && typeof batch.batchId === 'string'
+                    && [batch.quantity, batch.reserved, batch.available].every(Number.isFinite))) {
+                throw new Error('Invalid stock source availability response')
+            }
             const aggregate = aggregateByPosition.get(stockPositionKey({ productId: value.productId, storageId: value.storageId }))
             if (!aggregate) continue
             rows.push({
@@ -862,19 +868,27 @@ export async function fetchStockBatchSourceAvailability(
                 regularQuantity: value.regularQuantity as number,
                 regularReservedQuantity: value.regularReserved as number,
                 regularAvailableQuantity: value.regularAvailable as number,
-                batches: (value.batches as Array<Record<string, unknown>>).flatMap((batch) =>
-                    typeof batch.batchId === 'string' && typeof batch.quantity === 'number' && typeof batch.reserved === 'number' && typeof batch.available === 'number'
-                        ? [{ id: batch.batchId, quantity: batch.quantity, reservedQuantity: batch.reserved, availableQuantity: batch.available }]
-                        : []
-                )
+                batches: (value.batches as Array<Record<string, number | string>>).map((batch) => ({
+                    id: batch.batchId as string,
+                    quantity: batch.quantity as number,
+                    reservedQuantity: batch.reserved as number,
+                    availableQuantity: batch.available as number
+                }))
             })
         }
     }
-    await db.app_settings.bulkPut(rows.map((row) => ({
-        workspaceId,
-        key: stockSourceCacheKey(workspaceId, row, excludeOrderId),
-        value: JSON.stringify({ ...row, confirmedAt: new Date().toISOString() })
-    })))
+    const returnedPositionKeys = new Set(rows.map(stockPositionKey))
+    if (uniquePositions.some((position) => !returnedPositionKeys.has(stockPositionKey(position)))) {
+        throw new Error(i18n.t('stockReservations.loadFailed'))
+    }
+    await db.transaction('rw', db.app_settings, async () => {
+        await cacheOfflineStockAvailability(workspaceId, aggregateRows, excludeOrderId)
+        await db.app_settings.bulkPut(rows.map((row) => ({
+            workspaceId,
+            key: stockSourceCacheKey(workspaceId, row, excludeOrderId),
+            value: JSON.stringify({ ...row, confirmedAt: new Date().toISOString() })
+        })))
+    })
     if (!requireAuthoritative && await needsOfflineStockOperation(workspaceId)) {
         return readOfflineStockBatchSourceAvailability(workspaceId, uniquePositions, excludeOrderId)
     }

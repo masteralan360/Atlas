@@ -156,7 +156,7 @@ export async function fetchTRYToIQDRate(primarySource?: ExchangeRateSource): Pro
 export type ExchangePath = 'USD-to-IQD' | 'USD-to-EUR' | 'EUR-to-IQD' | 'USD-to-TRY' | 'TRY-to-IQD';
 
 // Helper to handle fetching in both Electron (via IPC) and Web (via Proxy)
-import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
+import { devOfflineAwareTauriFetch } from '@/lib/devOfflineNetworkAccess';
 
 // Helper to handle fetching in both Tauri (Native HTTP) and Web (via Proxy)
 async function fetchUrl(url: string, isApiProxy = false): Promise<string> {
@@ -178,7 +178,7 @@ async function fetchUrl(url: string, isApiProxy = false): Promise<string> {
         }
 
         try {
-            const response = await tauriFetch(targetUrl, {
+            const response = await devOfflineAwareTauriFetch(targetUrl, {
                 method: 'GET',
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'

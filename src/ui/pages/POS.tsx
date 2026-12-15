@@ -13,6 +13,7 @@ import {
     useStockBatchSourceAvailability,
     getPrimaryStorageFromList,
     useBatchAwareInventoryProducts,
+    useHybridProductDataConsumer,
     useProductSelectionAccess,
     useDiscountPriceResolver,
     useCategories,
@@ -509,7 +510,22 @@ export function POS() {
     const { toast } = useToast()
     const { user } = useAuth()
     const { t, i18n } = useTranslation()
-    const { features, hasCapability, hasFeature, workspaceName, isLocalMode, isLoading: isWorkspaceLoading, refreshFeatures, updateSettings } = useWorkspace()
+    const { features, hasCapability, hasFeature, workspaceName, isLocalMode, isHybridMode, isLoading: isWorkspaceLoading, refreshFeatures, updateSettings } = useWorkspace()
+    const productCacheConsumer = useHybridProductDataConsumer(user?.workspaceId, isHybridMode)
+    const productCacheWarningShown = useRef<string | null>(null)
+    useEffect(() => {
+        if (productCacheConsumer.online || productCacheConsumer.hasOfflineSnapshot !== false) {
+            productCacheWarningShown.current = null
+            return
+        }
+        if (productCacheWarningShown.current === user?.workspaceId) return
+        productCacheWarningShown.current = user?.workspaceId ?? null
+        toast({
+            title: t('products.offlineProductCache.unavailableTitle'),
+            description: t('products.offlineProductCache.unavailableDescription'),
+            variant: 'destructive'
+        })
+    }, [productCacheConsumer.hasOfflineSnapshot, productCacheConsumer.online, t, toast, user?.workspaceId])
     const isRTL = getLanguageDirection(i18n.resolvedLanguage || i18n.language) === 'rtl'
     const { permissionKeys, hasPermission, isLoading: arePermissionsLoading } = useWorkspacePermissions()
     const hideCosts = useHideCosts()

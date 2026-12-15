@@ -28,6 +28,14 @@ type CategoryRow = {
     id: string
     name: string
 }
+type BrandShowcaseRow = {
+    id: string
+    name: string
+    brand_color: string
+    category_id: string
+    priority: number
+    is_enabled: boolean
+}
 type ProductCategoryRow = { product_id: string; category_id: string }
 
 type ProductImageRow = {
@@ -86,13 +94,18 @@ Deno.serve(async (req) => {
             return errorResponse(context.error, context.status)
         }
 
-        const [{ data: contacts, error: contactsError }, visibleProducts] = await Promise.all([
+        const [{ data: contacts, error: contactsError }, { data: brandShowcases, error: brandShowcasesError }, visibleProducts] = await Promise.all([
             adminClient
                 .from('workspace_contacts')
                 .select('type, value, label, is_primary')
                 .eq('workspace_id', context.workspace.id)
                 .order('is_primary', { ascending: false })
                 .order('created_at', { ascending: true }),
+            adminClient
+                .from('storefront_brand_showcases')
+                .select('id, name, brand_color, category_id, priority, is_enabled')
+                .eq('workspace_id', context.workspace.id)
+                .order('priority', { ascending: true }),
             pageRequest
                 ? loadVisibleModeProductPage(adminClient, context, mode, { offset, limit })
                 : loadVisibleModeProducts(adminClient, context, mode, { includeVariantParents: true })
@@ -100,6 +113,9 @@ Deno.serve(async (req) => {
 
         if (contactsError) {
             return errorResponse(contactsError.message, 500)
+        }
+        if (brandShowcasesError) {
+            return errorResponse(brandShowcasesError.message, 500)
         }
 
         const [discountResults, resolvedLogoUrl] = await Promise.all([
@@ -259,6 +275,10 @@ Deno.serve(async (req) => {
             categories: storefrontCategoryIds
                 .map((categoryId) => ({ id: categoryId, name: categoryNameById.get(categoryId) }))
                 .filter((category): category is { id: string; name: string } => Boolean(category.name)),
+            brand_showcases: ((brandShowcases ?? []) as BrandShowcaseRow[]).map((brand) => ({
+                ...brand,
+                priority: Number(brand.priority)
+            })),
             products: visibleProducts.productRows.map((product, index) => {
                 const resolvedPrice = resolveModePrice(product, mode, visibleProducts.priceBookItemsByProductId)
                 const discount = getJumlaKhaleejStorefrontDiscount(product, discountByProductId)
@@ -292,6 +312,7 @@ Deno.serve(async (req) => {
                     discount_type: discount?.discount_type ?? null,
                     discount_value: discount?.discount_value ?? null,
                     discount_ends_at: discount?.ends_at ?? null,
+                    created_at: product.created_at,
                     marketplace_added_at: visibleProducts.marketplaceAddedAtByProductId.get(product.id) ?? product.created_at ?? null
                 }
             }),

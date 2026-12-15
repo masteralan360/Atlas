@@ -1,7 +1,13 @@
 use std::fs;
 use std::io::{Read, Write};
+#[cfg(all(debug_assertions, target_os = "windows"))]
+use std::net::IpAddr;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+#[cfg(all(debug_assertions, target_os = "windows"))]
+use std::str::FromStr;
+#[cfg(all(debug_assertions, target_os = "windows"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -17,6 +23,169 @@ mod local_mode_sqlite;
 mod windows_notifications;
 
 const SINGLE_INSTANCE_PORT: u16 = 41931;
+
+#[cfg(all(debug_assertions, target_os = "windows"))]
+static DEV_OFFLINE_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(debug_assertions, target_os = "windows"))]
+static DEV_OFFLINE_FILTER_READY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(debug_assertions, target_os = "windows"))]
+#[tauri::command]
+fn set_dev_offline_mode(enabled: bool) -> Result<(), String> {
+    if !DEV_OFFLINE_FILTER_READY.load(Ordering::SeqCst) {
+        return Err("The development network isolation filter is unavailable.".to_string());
+    }
+    DEV_OFFLINE_MODE_ENABLED.store(enabled, Ordering::SeqCst);
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, target_os = "windows"))]
+fn is_local_dev_request(uri: &str) -> bool {
+    let Some((scheme, remainder)) = uri.split_once("://") else {
+        return true;
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) {
+        return true;
+    }
+
+    let authority = remainder
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    let hostname = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .to_ascii_lowercase()
+    } else {
+        authority
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+
+    let is_local_host = hostname == "localhost"
+        || hostname.ends_with(".localhost")
+        || hostname.ends_with(".local")
+        || hostname.ends_with(".lan")
+        || hostname.ends_with(".home.arpa")
+        || hostname.ends_with(".internal")
+        || (!hostname.contains('.') && !hostname.contains(':'))
+        || IpAddr::from_str(&hostname)
+            .map(|ip| match ip {
+                IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+                IpAddr::V6(ip) => {
+                    ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+                }
+            })
+            .unwrap_or(false);
+
+    let path = remainder
+        .find('/')
+        .map(|index| &remainder[index..])
+        .unwrap_or("/");
+    let is_loopback_host = hostname == "localhost"
+        || hostname.ends_with(".localhost")
+        || IpAddr::from_str(&hostname)
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    let is_remote_dev_proxy = is_loopback_host
+        && ["/api-xeiqd", "/api-forexfy", "/api-pmcgroup"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix));
+
+    is_local_host && !is_remote_dev_proxy
+}
+
+#[cfg(all(debug_assertions, target_os = "windows"))]
+fn install_dev_webview_network_filter(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::{ICoreWebView2, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL},
+        WebResourceRequestedEventHandler,
+    };
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::System::Com::{CoTaskMemFree, IStream};
+
+    let configured = Arc::new(AtomicBool::new(false));
+    let configured_in_webview = configured.clone();
+    window
+        .with_webview(move |webview| {
+            let result = (|| -> windows::core::Result<()> {
+                let core: ICoreWebView2 = unsafe { webview.controller().CoreWebView2()? };
+                let environment = webview.environment();
+                let filter = HSTRING::from("*");
+                unsafe {
+                    core.AddWebResourceRequestedFilter(
+                        &filter,
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )?;
+                }
+
+                let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    if !DEV_OFFLINE_MODE_ENABLED.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+
+                    let request = unsafe { args.Request()? };
+                    let mut raw_uri = PWSTR::null();
+                    unsafe {
+                        request.Uri(&mut raw_uri)?;
+                    }
+                    let uri = unsafe { raw_uri.to_string().unwrap_or_default() };
+                    unsafe {
+                        CoTaskMemFree(Some(raw_uri.0 as *const _));
+                    }
+                    if is_local_dev_request(&uri) {
+                        return Ok(());
+                    }
+
+                    let reason = HSTRING::from("Offline");
+                    let headers =
+                        HSTRING::from("Content-Type: text/plain\r\nCache-Control: no-store\r\n");
+                    let response = unsafe {
+                        environment.CreateWebResourceResponse(
+                            None::<&IStream>,
+                            503,
+                            &reason,
+                            &headers,
+                        )?
+                    };
+                    unsafe {
+                        args.SetResponse(&response)?;
+                    }
+                    Ok(())
+                }));
+                let mut token = 0_i64;
+                unsafe { core.add_WebResourceRequested(&handler, &mut token) }
+            })();
+
+            match result {
+                Ok(()) => configured_in_webview.store(true, Ordering::SeqCst),
+                Err(error) => {
+                    eprintln!("Failed to initialize Atlas development network isolation: {error}")
+                }
+            }
+        })
+        .map_err(|error| error.to_string())?;
+
+    if !configured.load(Ordering::SeqCst) {
+        return Err("The development network isolation filter could not be installed.".to_string());
+    }
+    DEV_OFFLINE_FILTER_READY.store(true, Ordering::SeqCst);
+    Ok(())
+}
 
 fn setup_single_instance(handle: tauri::AppHandle) -> bool {
     match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
@@ -401,6 +570,11 @@ pub fn run() {
 
             let window = app.get_webview_window("main").unwrap();
 
+            #[cfg(all(debug_assertions, target_os = "windows"))]
+            if let Err(error) = install_dev_webview_network_filter(&window) {
+                eprintln!("Atlas development offline isolation is unavailable: {error}");
+            }
+
             #[cfg(desktop)]
             {
                 let _ = window.set_decorations(false);
@@ -451,7 +625,9 @@ pub fn run() {
             local_mode_sqlite::commit_local_mode_sqlite_transaction,
             local_mode_sqlite::rollback_local_mode_sqlite_transaction,
             kurdishtts_website_stt::atlas_assistant_kurdishtts_website_status,
-            kurdishtts_website_stt::atlas_assistant_transcribe_kurdishtts_website
+            kurdishtts_website_stt::atlas_assistant_transcribe_kurdishtts_website,
+            #[cfg(all(debug_assertions, target_os = "windows"))]
+            set_dev_offline_mode
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

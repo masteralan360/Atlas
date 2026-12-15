@@ -1,4 +1,5 @@
 import { isDesktop } from "@/lib/platform";
+import { assertDevOfflineNetworkAllowed } from "@/lib/devOfflineNetworkAccess";
 
 import type {
   AssistantSpeechAdapter,
@@ -543,6 +544,7 @@ export function createKurdishTtsWebsiteSpeechAdapter(): AssistantSpeechAdapter {
           peak: recorded.level.peak,
         });
         const audioBase64 = await blobToBase64(recorded.blob);
+        assertDevOfflineNetworkAllowed("https://www.kurdishtts.com/");
         const response = await invokeTauri<KurdishTtsWebsiteTranscriptResponse>(
           "atlas_assistant_transcribe_kurdishtts_website",
           {

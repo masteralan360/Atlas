@@ -57,6 +57,7 @@ import { useExchangeRate } from '@/context/ExchangeRateContext'
 import { getAppSettingSync, setAppSetting } from '@/local-db/settings'
 import { decrypt } from '@/lib/encryption'
 import { checkForTauriUpdate } from '@/lib/tauriUpdater'
+import { isDevOfflineNetworkIsolationEnabled } from '@/lib/devOfflineNetworkAccess'
 import { createUpdateSafetyBackupIfNeeded } from '@/local-db/sqliteBackup'
 import { platformService } from '@/services/platformService'
 import { r2Service } from '@/services/r2Service'
@@ -107,6 +108,7 @@ import { ModuleLockerSettingsCard } from '@/ui/components/module-locker/ModuleLo
 import { canChangeRestaurantTableConfiguration, normalizeRestaurantTableCount, normalizeVipTableNumbers } from '@/lib/restaurantTableView'
 import { OfflineReadinessCard } from '@/ui/components/settings/OfflineReadinessCard'
 import { useNavigationRailDisplay } from '@/ui/navigation/NavigationRailDisplayContext'
+import { isOfflineProductCacheEnabled, setOfflineProductCacheEnabled } from '@/workspace/offlineProductCacheSettings'
 
 const DeveloperTestButton = import.meta.env.DEV && __ATLAS_DEV_TESTING__
     ? lazy(() => import('@/dev/testing/DeveloperTestButton'))
@@ -210,6 +212,7 @@ export function Settings() {
     const [restaurantVipTables, setRestaurantVipTables] = useState<number[]>([])
     const [isRestaurantTableViewDirty, setIsRestaurantTableViewDirty] = useState(false)
     const [isRestaurantTableViewSaving, setIsRestaurantTableViewSaving] = useState(false)
+    const [offlineProductCacheEnabled, setOfflineProductCacheEnabledState] = useState(() => isOfflineProductCacheEnabled(user?.workspaceId))
     const restaurantSettingsHydrationKeyRef = useRef<string | null>(null)
     const clinicalRegistryType = useClinicalRegistryType(user?.workspaceId)
     const canManageClinicalRegistry = canManageClinicalRegistryType(
@@ -217,6 +220,25 @@ export function Settings() {
         hasFeature('clinical_appointments'),
         clinicalRegistryType,
     )
+
+    useEffect(() => {
+        setOfflineProductCacheEnabledState(isOfflineProductCacheEnabled(user?.workspaceId))
+    }, [user?.workspaceId])
+
+    const updateOfflineProductCachePreference = (enabled: boolean) => {
+        if (!user?.workspaceId || !isHybridMode) return
+        try {
+            setOfflineProductCacheEnabled(user.workspaceId, enabled)
+            setOfflineProductCacheEnabledState(enabled)
+        } catch (error) {
+            console.error('[Settings] Failed to update the device-local product cache preference:', error)
+            toast({
+                title: t('common.error'),
+                description: t('settings.offlineProductCache.saveError'),
+                variant: 'destructive'
+            })
+        }
+    }
 
     useEffect(() => {
         if (!restaurantTableSettings || isRestaurantTableViewDirty) return
@@ -947,6 +969,10 @@ export function Settings() {
     // Tauri updater doesn't use event listeners for status in the same way, logic is inside handleCheckForUpdates
 
     const handleCheckForUpdates = async () => {
+        if (isDevOfflineNetworkIsolationEnabled()) {
+            setUpdateStatus({ status: 'disabled' })
+            return
+        }
         if (updatesDisabled) {
             setUpdateStatus({ status: 'disabled' })
             return
@@ -1004,6 +1030,10 @@ export function Settings() {
 
             const update = await checkForTauriUpdate();
             if (update) {
+                if (isDevOfflineNetworkIsolationEnabled()) {
+                    setUpdateStatus({ status: 'disabled' })
+                    return
+                }
                 setUpdateStatus({ status: 'available', version: update.version });
 
                 let downloaded = 0;
@@ -3147,6 +3177,31 @@ export function Settings() {
 
 
                 <TabsContent value="workspace" className="space-y-6 mt-0">
+                    {isHybridMode && user?.role === 'admin' && (
+                        <Card>
+                            <CardHeader>
+                                <CardTitle className="flex items-center gap-2">
+                                    <Database className="h-5 w-5 text-primary" />
+                                    {t('settings.offlineProductCache.title')}
+                                </CardTitle>
+                                <CardDescription>{t('settings.offlineProductCache.description')}</CardDescription>
+                            </CardHeader>
+                            <CardContent>
+                                <div className="flex items-start justify-between gap-4 rounded-xl border border-border bg-muted/20 p-4">
+                                    <div className="space-y-1">
+                                        <Label className="font-semibold">{t('settings.offlineProductCache.enabled')}</Label>
+                                        <p className="text-sm text-muted-foreground">{t('settings.offlineProductCache.enabledDescription')}</p>
+                                    </div>
+                                    <Switch
+                                        checked={offlineProductCacheEnabled}
+                                        onCheckedChange={updateOfflineProductCachePreference}
+                                        aria-label={t('settings.offlineProductCache.enabled')}
+                                    />
+                                </div>
+                            </CardContent>
+                        </Card>
+                    )}
+
                     {user?.role === 'admin' && hasFeature('instant_pos') && (
                         <Card>
                             <CardHeader>

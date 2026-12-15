@@ -5,6 +5,9 @@ const mocks = vi.hoisted(() => ({
   rpc: vi.fn(),
   online: true,
   localMode: false,
+  hybridMode: false,
+  productCacheEnabled: false,
+  hydrateProductCache: vi.fn(),
   role: 'staff' as string | null,
   userId: 'service-access-test-user',
 }))
@@ -23,6 +26,16 @@ vi.mock('@/lib/network', () => ({
 vi.mock('@/workspace/workspaceMode', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/workspace/workspaceMode')>(),
   isLocalWorkspaceMode: () => mocks.localMode,
+  isHybridWorkspaceMode: () => mocks.hybridMode,
+}))
+
+vi.mock('@/workspace/offlineProductCacheSettings', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/workspace/offlineProductCacheSettings')>(),
+  isOfflineProductCacheEnabled: () => mocks.productCacheEnabled,
+}))
+
+vi.mock('./hybridProductCache', () => ({
+  ensureHybridProductCacheHydrated: mocks.hydrateProductCache,
 }))
 
 vi.mock('@/hooks/useNetworkStatus', () => ({
@@ -72,6 +85,9 @@ describe('centralized service access lookup', () => {
     mocks.rpc.mockResolvedValue({ data: ['service-a', 'service-b', 'service-a'], error: null })
     mocks.online = true
     mocks.localMode = false
+    mocks.hybridMode = false
+    mocks.productCacheEnabled = false
+    mocks.hydrateProductCache.mockReset().mockResolvedValue(true)
     mocks.role = 'staff'
     mocks.userId = TEST_USER_ID
     await Promise.all([
@@ -128,6 +144,42 @@ describe('centralized service access lookup', () => {
     mocks.online = false
 
     await expect(fetchAccessibleServiceIds('workspace-a')).resolves.toEqual(new Set())
+    expect(mocks.rpc).not.toHaveBeenCalled()
+  })
+
+  it('uses verified cached service permissions for Hybrid members while offline', async () => {
+    mocks.online = false
+    mocks.hybridMode = true
+    mocks.productCacheEnabled = true
+    await seedLocalUser()
+    await db.products.put({
+      id: 'cached-service', workspaceId: WORKSPACE_ID, isService: true, isDeleted: false,
+    } as any)
+    await db.service_access_category_members.put({
+      id: `category-a:${TEST_USER_ID}`, workspaceId: WORKSPACE_ID, categoryId: 'category-a', userId: TEST_USER_ID,
+      createdAt: now, updatedAt: now, syncStatus: 'synced', lastSyncedAt: now, version: 1, isDeleted: false,
+    })
+    await db.service_access_category_services.put({
+      id: 'category-a:cached-service', workspaceId: WORKSPACE_ID, categoryId: 'category-a', serviceId: 'cached-service',
+      createdAt: now, updatedAt: now, syncStatus: 'synced', lastSyncedAt: now, version: 1, isDeleted: false,
+    })
+
+    await expect(fetchAccessibleServiceIds(WORKSPACE_ID, true)).resolves.toEqual(new Set(['cached-service']))
+    expect(mocks.hydrateProductCache).toHaveBeenCalledWith(WORKSPACE_ID)
+    expect(mocks.rpc).not.toHaveBeenCalled()
+  })
+
+  it('fails closed when the offline product cache has no verified snapshot', async () => {
+    mocks.online = false
+    mocks.hybridMode = true
+    mocks.productCacheEnabled = true
+    mocks.hydrateProductCache.mockResolvedValue(false)
+    await seedLocalUser()
+    await db.products.put({
+      id: 'stale-service', workspaceId: WORKSPACE_ID, isService: true, isDeleted: false,
+    } as any)
+
+    await expect(fetchAccessibleServiceIds(WORKSPACE_ID, true)).resolves.toEqual(new Set())
     expect(mocks.rpc).not.toHaveBeenCalled()
   })
 

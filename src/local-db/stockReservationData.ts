@@ -36,7 +36,7 @@ function stockPositionsExcludingVirtual(positions: readonly StockPosition[]): St
   return positions.filter(position => position.productId && position.storageId && !isVirtualStockPosition(position))
 }
 
-export async function fetchStockAvailability(workspaceId: string, positions: readonly StockPosition[], excludeOrderId?: string, signal?: AbortSignal, requireAuthoritative = false): Promise<StockAvailability[]> {
+export async function fetchStockAvailability(workspaceId: string, positions: readonly StockPosition[], excludeOrderId?: string, signal?: AbortSignal, requireAuthoritative = false, persistOfflineCache = true): Promise<StockAvailability[]> {
   const stockPositions = stockPositionsExcludingVirtual(positions)
   if (!stockPositions.length) return []
   if (isLocalWorkspaceMode(workspaceId)) return readLocalStockAvailability(workspaceId, stockPositions, excludeOrderId)
@@ -62,7 +62,11 @@ export async function fetchStockAvailability(workspaceId: string, positions: rea
       rows.push(row as StockAvailability)
     }
   }
-  await cacheOfflineStockAvailability(workspaceId, rows, excludeOrderId)
+  const returnedPositions = new Set(rows.map(stockPositionKey))
+  if (stockPositions.some(position => !returnedPositions.has(stockPositionKey(position)))) {
+    throw new Error(i18n.t('stockReservations.loadFailed'))
+  }
+  if (persistOfflineCache) await cacheOfflineStockAvailability(workspaceId, rows, excludeOrderId)
   return rows
 }
 

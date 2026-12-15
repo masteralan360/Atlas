@@ -336,6 +336,24 @@ let sqlitePromise: Promise<SqliteConnection | null> | null = null;
 let sqliteWriteQueue: Promise<void> = Promise.resolve();
 let mirroringPauseDepth = 0;
 let testConnectionOverride: SqliteConnection | undefined;
+let sqliteMaintenancePromise: Promise<void> | null = null;
+
+export interface HybridProductCacheSnapshot {
+  version: 1;
+  workspaceId: string;
+  syncedAt: string;
+  tables: Record<string, Record<string, unknown>[]>;
+}
+
+export type HybridProductCacheSyncState = 'synchronizing' | 'out_of_date' | 'up_to_date' | 'failed';
+
+export interface HybridProductCacheRecord {
+  workspaceId: string;
+  state: HybridProductCacheSyncState;
+  lastAttemptAt: string | null;
+  syncedAt: string | null;
+  snapshot: HybridProductCacheSnapshot | null;
+}
 
 // A device can still hold archived Hybrid rows when it opens SQLite for Local mode.
 const activeSqliteEntityScope = `NOT EXISTS (
@@ -624,6 +642,7 @@ export function setLocalModeSqliteConnectionForTests(
   // Replacing the disposable connection represents a process/database restart.
   hydratedWorkspaces.clear();
   sqlitePromise = connection ? Promise.resolve(connection) : null;
+  sqliteMaintenancePromise = null;
   sqliteWriteQueue = Promise.resolve();
 }
 
@@ -718,7 +737,7 @@ function deserializeValue(value: unknown): unknown {
   return value;
 }
 
-async function ensureConnection() {
+async function ensureConnection(options: { runLocalModeMaintenance?: boolean } = {}) {
   if (testConnectionOverride) {
     return testConnectionOverride;
   }
@@ -758,11 +777,15 @@ async function ensureConnection() {
       } else {
         connection = createPwaSqliteConnection();
       }
-
-      await ensureInventoryDeficitTriggers(connection);
-      await ensureCashierShiftActiveClaimsTable(connection);
-      await purgeRetiredModuleEntities(connection);
-      await purgeRetiredOperationalEntities(connection);
+      await connection.execute(`
+        CREATE TABLE IF NOT EXISTS hybrid_product_cache_snapshots (
+          workspace_id TEXT PRIMARY KEY NOT NULL,
+          state TEXT NOT NULL,
+          last_attempt_at TEXT,
+          synced_at TEXT,
+          payload TEXT
+        )
+      `);
       return connection;
     })().catch((error) => {
       sqlitePromise = null;
@@ -777,11 +800,121 @@ async function ensureConnection() {
     });
   }
 
-  return sqlitePromise;
+  const connection = await sqlitePromise;
+  if (connection && options.runLocalModeMaintenance !== false) {
+    if (!sqliteMaintenancePromise) {
+      sqliteMaintenancePromise = (async () => {
+        await ensureInventoryDeficitTriggers(connection);
+        await ensureCashierShiftActiveClaimsTable(connection);
+        await purgeRetiredModuleEntities(connection);
+        await purgeRetiredOperationalEntities(connection);
+      })().catch((error) => {
+        sqliteMaintenancePromise = null;
+        throw error;
+      });
+    }
+    await sqliteMaintenancePromise;
+  }
+  return connection;
 }
 
 export async function getLocalModeSqliteConnection() {
   return ensureConnection();
+}
+
+export async function readHybridProductCacheRecord(workspaceId: string): Promise<HybridProductCacheRecord | null> {
+  if (!workspaceId || !isHybridWorkspaceMode(workspaceId) || !isSupported()) return null;
+  const connection = await ensureConnection({ runLocalModeMaintenance: false });
+  if (!connection) return null;
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS hybrid_product_cache_snapshots (
+      workspace_id TEXT PRIMARY KEY NOT NULL,
+      state TEXT NOT NULL,
+      last_attempt_at TEXT,
+      synced_at TEXT,
+      payload TEXT
+    )
+  `);
+  const rows = await connection.select<Array<{
+    workspace_id: string;
+    state: string;
+    last_attempt_at: string | null;
+    synced_at: string | null;
+    payload: string | null;
+  }>>(
+    `SELECT workspace_id, state, last_attempt_at, synced_at, payload
+     FROM hybrid_product_cache_snapshots WHERE workspace_id = $1 LIMIT 1`,
+    [workspaceId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+
+  let snapshot: HybridProductCacheSnapshot | null = null;
+  if (row.payload) {
+    try {
+      const parsed = deserializeValue(JSON.parse(row.payload)) as HybridProductCacheSnapshot;
+      if (parsed?.version === 1 && parsed.workspaceId === workspaceId && parsed.tables && typeof parsed.tables === 'object') {
+        snapshot = parsed;
+      }
+    } catch {
+      snapshot = null;
+    }
+  }
+
+  const allowedStates: HybridProductCacheSyncState[] = ['synchronizing', 'out_of_date', 'up_to_date', 'failed'];
+  const state = allowedStates.includes(row.state as HybridProductCacheSyncState)
+    ? row.state as HybridProductCacheSyncState
+    : 'failed';
+  return {
+    workspaceId,
+    state: state === 'up_to_date' && !snapshot ? 'failed' : state,
+    lastAttemptAt: row.last_attempt_at,
+    syncedAt: snapshot ? row.synced_at ?? snapshot.syncedAt : null,
+    snapshot,
+  };
+}
+
+export async function updateHybridProductCacheRecord(input: {
+  workspaceId: string;
+  state: HybridProductCacheSyncState;
+  lastAttemptAt: string;
+  snapshot?: HybridProductCacheSnapshot;
+}) {
+  if (!input.workspaceId || !isHybridWorkspaceMode(input.workspaceId)) {
+    throw new Error('The offline product cache is available only in Hybrid mode.');
+  }
+  if (!isSupported()) throw new Error('Local SQLite storage is unavailable.');
+  if (input.snapshot && input.snapshot.workspaceId !== input.workspaceId) {
+    throw new Error('The product cache belongs to a different workspace.');
+  }
+
+  await runProductCacheSqliteTransaction(async (connection) => {
+    if (!isHybridWorkspaceMode(input.workspaceId)) {
+      throw new Error('The offline product cache is available only in Hybrid mode.');
+    }
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS hybrid_product_cache_snapshots (
+        workspace_id TEXT PRIMARY KEY NOT NULL,
+        state TEXT NOT NULL,
+        last_attempt_at TEXT,
+        synced_at TEXT,
+        payload TEXT
+      )
+    `);
+    const payload = input.snapshot
+      ? JSON.stringify(await serializeValue(input.snapshot))
+      : null;
+    await connection.execute(
+      `INSERT INTO hybrid_product_cache_snapshots (workspace_id, state, last_attempt_at, synced_at, payload)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT(workspace_id) DO UPDATE SET
+         state = excluded.state,
+         last_attempt_at = excluded.last_attempt_at,
+         synced_at = COALESCE(excluded.synced_at, hybrid_product_cache_snapshots.synced_at),
+         payload = COALESCE(excluded.payload, hybrid_product_cache_snapshots.payload)`,
+      [input.workspaceId, input.state, input.lastAttemptAt, input.snapshot?.syncedAt ?? null, payload],
+    );
+  });
 }
 
 /** Audit reads must never initialize, seed, purge, or synchronize SQLite. */
@@ -797,6 +930,7 @@ function isSqliteLockedError(error: unknown) {
 async function resetSqliteConnection() {
   const currentConnection = sqlitePromise;
   sqlitePromise = null;
+  sqliteMaintenancePromise = null;
 
   try {
     const connection = currentConnection ? await currentConnection : null;
@@ -836,6 +970,10 @@ async function retrySqliteWrite<T>(task: () => Promise<T>) {
 }
 
 export function runLocalModeSqliteWrite<T>(task: () => Promise<T>): Promise<T> {
+  return queueSqliteWrite(task, true);
+}
+
+function queueSqliteWrite<T>(task: () => Promise<T>, createUsbBackup: boolean): Promise<T> {
   const queued = sqliteWriteQueue
     .catch(() => undefined)
     .then(() => retrySqliteWrite(task));
@@ -845,12 +983,14 @@ export function runLocalModeSqliteWrite<T>(task: () => Promise<T>): Promise<T> {
     () => undefined,
   );
 
-  void queued.then(
-    () => {
-      runUsbBackupIfNeeded();
-    },
-    () => undefined,
-  );
+  if (createUsbBackup) {
+    void queued.then(
+      () => {
+        runUsbBackupIfNeeded();
+      },
+      () => undefined,
+    );
+  }
 
   return queued;
 }
@@ -891,6 +1031,16 @@ export function runLocalModeSqliteTransaction<T>(
 
     return runConnectionTransaction(connection, task);
   });
+}
+
+function runProductCacheSqliteTransaction<T>(
+  task: (connection: SqliteConnection) => Promise<T>,
+): Promise<T> {
+  return queueSqliteWrite(async () => {
+    const connection = await ensureConnection({ runLocalModeMaintenance: false });
+    if (!connection) throw new Error('Local SQLite storage is unavailable.');
+    return runConnectionTransaction(connection, task);
+  }, false);
 }
 
 /**
@@ -1796,6 +1946,10 @@ export async function clearWorkspaceSqliteData(workspaceId: string) {
   );
   await connection.execute(
     "DELETE FROM cashier_shift_active_claims WHERE workspace_id = $1",
+    [workspaceId],
+  );
+  await connection.execute(
+    "DELETE FROM hybrid_product_cache_snapshots WHERE workspace_id = $1",
     [workspaceId],
   );
 

@@ -1,4 +1,5 @@
 import { check } from "@tauri-apps/plugin-updater";
+import { isDevOfflineNetworkIsolationEnabled } from '@/lib/devOfflineNetworkAccess'
 
 type WindowsInstallerType = "msi" | "nsis";
 
@@ -22,6 +23,8 @@ export function getWindowsUpdateTarget(
  * migration. Once this code is installed, MSI and NSIS updates stay separate.
  */
 export async function checkForTauriUpdate() {
+  if (isDevOfflineNetworkIsolationEnabled()) return undefined
+
   try {
     const { getBundleType } = await import("@tauri-apps/api/app");
     const target = getWindowsUpdateTarget(await getBundleType());

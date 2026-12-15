@@ -7,7 +7,7 @@ import { Virtuoso } from 'react-virtuoso'
 import { useLocation, useRoute } from 'wouter'
 import { useAuth } from '@/auth'
 import { supabase } from '@/auth/supabase'
-import { addToOfflineMutations, adjustInventoryQuantity, assertStaffMinimumSellingPrices, calculateStockBatchUnitCost, commitStockBatchAllocations, generateLocalSaleSequenceId, getPrimaryStorageFromList, getStockBatchSalePlans, getStockBatchSalePlansForWorkspace, useActiveDiscountMap, useBatchAwareInventoryProducts, useCategories, useProductSelectionAccess, useProductUoms, useProducts, useStorages, useUnits } from '@/local-db'
+import { addToOfflineMutations, adjustInventoryQuantity, assertStaffMinimumSellingPrices, calculateStockBatchUnitCost, commitStockBatchAllocations, generateLocalSaleSequenceId, getPrimaryStorageFromList, getStockBatchSalePlans, getStockBatchSalePlansForWorkspace, useActiveDiscountMap, useBatchAwareInventoryProducts, useCategories, useHybridProductDataConsumer, useProductSelectionAccess, useProductUoms, useProducts, useStorages, useUnits } from '@/local-db'
 import { isService, SERVICES_VIRTUAL_STORAGE_ID } from '@/lib/catalogItem'
 import { getProductCategoryIds } from '@/local-db/productCategories'
 import { db } from '@/local-db/database'
@@ -926,7 +926,22 @@ export function InstantPOS() {
     const { user } = useAuth()
     const [, navigate] = useLocation()
     const [hasRestaurantTableRoute, restaurantTableRouteParams] = useRoute('/instant-pos/table/:tableNumber')
-    const { features, hasFeature, isLocalMode } = useWorkspace()
+    const { features, hasFeature, isLocalMode, isHybridMode } = useWorkspace()
+    const productCacheConsumer = useHybridProductDataConsumer(user?.workspaceId, isHybridMode)
+    const productCacheWarningShown = useRef<string | null>(null)
+    useEffect(() => {
+        if (productCacheConsumer.online || productCacheConsumer.hasOfflineSnapshot !== false) {
+            productCacheWarningShown.current = null
+            return
+        }
+        if (productCacheWarningShown.current === user?.workspaceId) return
+        productCacheWarningShown.current = user?.workspaceId ?? null
+        toast({
+            title: t('products.offlineProductCache.unavailableTitle'),
+            description: t('products.offlineProductCache.unavailableDescription'),
+            variant: 'destructive'
+        })
+    }, [productCacheConsumer.hasOfflineSnapshot, productCacheConsumer.online, t, toast, user?.workspaceId])
     const hasRemoteStockAuthority = !!user?.workspaceId && !isLocalMode && isOnline(user.workspaceId)
     const storages = useStorages(user?.workspaceId)
     const [selectedStorageId, setSelectedStorageId] = useState<string>(() => {

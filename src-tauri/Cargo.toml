@@ -56,6 +56,7 @@ windows = { version = "0.61.3", features = [
   "Win32_UI_Shell",
   "Win32_UI_Shell_PropertiesSystem",
 ] }
+webview2-com = "=0.38.2"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

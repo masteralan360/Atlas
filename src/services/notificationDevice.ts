@@ -4,6 +4,7 @@ import { normalizeNotificationLanguage } from '@/lib/notificationLocalization'
 import { isDesktop, isMobile, isTauri } from '@/lib/platform'
 import { getActiveBusinessWorkspaceId } from '@/lib/network'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { assertDevOfflineNetworkAllowed, devOfflineAwareTauriFetch } from '@/lib/devOfflineNetworkAccess'
 
 const TOKEN_STORAGE_KEY_PREFIX = 'atlas_device_token'
 
@@ -124,12 +125,12 @@ export async function registerDeviceTokenIfNeeded(userId: string, requestedLangu
         const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY
         const functionUrl = `${supabaseUrl}/functions/v1/register-device-token`
         const requestBody = JSON.stringify({ token, platform, language })
+        assertDevOfflineNetworkAllowed(functionUrl)
 
         let response: Response
 
         if (isTauri()) {
-            const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http')
-            response = await tauriFetch(functionUrl, {
+            response = await devOfflineAwareTauriFetch(functionUrl, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',

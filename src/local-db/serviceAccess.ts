@@ -5,7 +5,11 @@ import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
 import { getActiveBusinessUserId, getActiveBusinessUserRole, getActiveBusinessWorkspaceId, isOnline } from '@/lib/network'
 import { normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
 import i18n from '@/i18n/config'
-import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { isHybridWorkspaceMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import {
+  isOfflineProductCacheEnabled,
+  OFFLINE_PRODUCT_CACHE_SETTING_CHANGED_EVENT,
+} from '@/workspace/offlineProductCacheSettings'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { db } from './database'
 import type { ServiceAccessCategory as LocalServiceAccessCategory } from './models'
@@ -44,7 +48,10 @@ const accessIdCache = new Map<string, AccessIdCacheEntry>()
 const accessIdRequests = new Map<string, Promise<ReadonlySet<string> | null>>()
 
 function getAccessCacheKey(workspaceId: string) {
-  return `${workspaceId}:${getActiveBusinessUserId() ?? 'anonymous'}:${getActiveBusinessUserRole(workspaceId) ?? 'unknown'}:${isLocalWorkspaceMode(workspaceId) ? 'local' : 'remote'}`
+  const productCacheScope = isHybridWorkspaceMode(workspaceId) && isOfflineProductCacheEnabled(workspaceId)
+    ? 'offline-product-cache'
+    : 'standard'
+  return `${workspaceId}:${getActiveBusinessUserId() ?? 'anonymous'}:${getActiveBusinessUserRole(workspaceId) ?? 'unknown'}:${isLocalWorkspaceMode(workspaceId) ? 'local' : 'remote'}:${productCacheScope}`
 }
 
 function invalidateLocalAccessIdCache(workspaceId?: string) {
@@ -138,13 +145,16 @@ async function readLocalAccessibleServiceIds(workspaceId: string): Promise<Reado
     db.service_access_category_services.where('workspaceId').equals(workspaceId).toArray(),
   ])
 
-  const memberCategoryIds = new Set(memberships.map((membership) => membership.categoryId))
+  const memberCategoryIds = new Set(memberships
+    .filter((membership) => !membership.isDeleted)
+    .map((membership) => membership.categoryId))
   const serviceIds = new Set(services.map((service) => service.id))
-  const assignedServiceIds = new Set(assignments.map((assignment) => assignment.serviceId))
+  const activeAssignments = assignments.filter((assignment) => !assignment.isDeleted)
+  const assignedServiceIds = new Set(activeAssignments.map((assignment) => assignment.serviceId))
   const accessibleIds = new Set(services
     .filter((service) => !assignedServiceIds.has(service.id))
     .map((service) => service.id))
-  for (const assignment of assignments) {
+  for (const assignment of activeAssignments) {
     if (serviceIds.has(assignment.serviceId) && memberCategoryIds.has(assignment.categoryId)) {
       accessibleIds.add(assignment.serviceId)
     }
@@ -200,6 +210,22 @@ export function fetchAccessibleServiceIds(workspaceId: string, forceRefresh = fa
   }
 
   if (!isOnline(workspaceId)) {
+    if (isHybridWorkspaceMode(workspaceId) && isOfflineProductCacheEnabled(workspaceId)) {
+      const promise = (async () => {
+        const { ensureHybridProductCacheHydrated } = await import('./hybridProductCache')
+        const hasVerifiedSnapshot = await ensureHybridProductCacheHydrated(workspaceId)
+        if (!hasVerifiedSnapshot) return new Set<string>()
+        return getLocalAccessibleServiceIds(workspaceId)
+      })().finally(() => {
+        if (accessIdRequests.get(key) === promise) accessIdRequests.delete(key)
+      })
+      accessIdRequests.set(key, promise)
+      accessIdCache.set(key, { promise, expiresAt: Date.now() + ACCESS_ID_CACHE_MS })
+      void promise.catch(() => {
+        if (accessIdCache.get(key)?.promise === promise) accessIdCache.delete(key)
+      })
+      return promise
+    }
     return Promise.resolve(getActiveBusinessUserRole(workspaceId) === 'admin' ? null : new Set<string>())
   }
 
@@ -226,6 +252,7 @@ export function fetchAccessibleServiceIds(workspaceId: string, forceRefresh = fa
 export function useServiceAccessIds(workspaceId?: string, enabled = true) {
   const resolvedWorkspaceId = workspaceId ?? getActiveBusinessWorkspaceId() ?? undefined
   const networkOnline = useNetworkStatus()
+  const [offlinePreferenceRevision, setOfflinePreferenceRevision] = useState(0)
   const [state, setState] = useState<{
     key: string
     ids: ReadonlySet<string> | null
@@ -238,9 +265,34 @@ export function useServiceAccessIds(workspaceId?: string, enabled = true) {
   const key = resolvedWorkspaceId ? getAccessCacheKey(resolvedWorkspaceId) : ''
   const localMode = Boolean(resolvedWorkspaceId && isLocalWorkspaceMode(resolvedWorkspaceId))
   const activeRole = getActiveBusinessUserRole(resolvedWorkspaceId)
+  const useOfflineProductCache = Boolean(resolvedWorkspaceId
+    && isHybridWorkspaceMode(resolvedWorkspaceId)
+    && isOfflineProductCacheEnabled(resolvedWorkspaceId))
   const adminOfflineBypass = Boolean(resolvedWorkspaceId && !localMode && (!networkOnline || !isOnline(resolvedWorkspaceId))
     && activeRole === 'admin')
-  const remoteOffline = Boolean(resolvedWorkspaceId && !localMode && (!networkOnline || !isOnline(resolvedWorkspaceId)) && !adminOfflineBypass)
+  const remoteOffline = Boolean(resolvedWorkspaceId && !localMode && (!networkOnline || !isOnline(resolvedWorkspaceId))
+    && !adminOfflineBypass && !useOfflineProductCache)
+
+  useEffect(() => {
+    if (!resolvedWorkspaceId) return
+    const refreshPreference = (event?: Event) => {
+      const changedWorkspaceId = (event as CustomEvent<{ workspaceId?: string }> | undefined)?.detail?.workspaceId
+      if (!changedWorkspaceId || changedWorkspaceId === resolvedWorkspaceId) {
+        setOfflinePreferenceRevision((revision) => revision + 1)
+      }
+    }
+    const refreshStoragePreference = (event: StorageEvent) => {
+      if (event.key === `atlas_offline_product_cache:${resolvedWorkspaceId}`) {
+        setOfflinePreferenceRevision((revision) => revision + 1)
+      }
+    }
+    window.addEventListener(OFFLINE_PRODUCT_CACHE_SETTING_CHANGED_EVENT, refreshPreference)
+    window.addEventListener('storage', refreshStoragePreference)
+    return () => {
+      window.removeEventListener(OFFLINE_PRODUCT_CACHE_SETTING_CHANGED_EVENT, refreshPreference)
+      window.removeEventListener('storage', refreshStoragePreference)
+    }
+  }, [resolvedWorkspaceId])
 
   useEffect(() => {
     if (!enabled || !resolvedWorkspaceId || adminOfflineBypass) {
@@ -295,7 +347,7 @@ export function useServiceAccessIds(workspaceId?: string, enabled = true) {
       window.removeEventListener('focus', refreshOnFocus)
       document.removeEventListener('visibilitychange', refreshOnFocus)
     }
-  }, [activeRole, adminOfflineBypass, enabled, key, localMode, remoteOffline, resolvedWorkspaceId])
+  }, [activeRole, adminOfflineBypass, enabled, key, localMode, offlinePreferenceRevision, remoteOffline, resolvedWorkspaceId, useOfflineProductCache])
 
   if (!enabled || !resolvedWorkspaceId || adminOfflineBypass) {
     return { ids: null, isReady: true, status: 'ready' as const }

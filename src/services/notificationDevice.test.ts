@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
     isDesktop: vi.fn(() => false),
     isMobile: vi.fn(() => false),
     isTauri: vi.fn(() => false),
+    isWindowsTauri: vi.fn(() => false),
     requestFirebaseTokenSync: vi.fn(async () => 'web-token'),
     getSession: vi.fn(async () => ({ data: { session: { access_token: 'session-token' } } })),
     invoke: vi.fn(async (_command: string): Promise<string | string[] | null> => null),
@@ -13,7 +14,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/platform', () => ({
     isDesktop: mocks.isDesktop,
     isMobile: mocks.isMobile,
-    isTauri: mocks.isTauri
+    isTauri: mocks.isTauri,
+    isWindowsTauri: mocks.isWindowsTauri
 }))
 vi.mock('@/lib/firebase', () => ({ requestFirebaseTokenSync: mocks.requestFirebaseTokenSync }))
 vi.mock('@/auth/supabase', () => ({
@@ -36,10 +38,12 @@ describe('device token registration by platform', () => {
         mocks.isDesktop.mockReturnValue(false)
         mocks.isMobile.mockReturnValue(false)
         mocks.isTauri.mockReturnValue(false)
+        mocks.isWindowsTauri.mockReturnValue(false)
         mocks.requestFirebaseTokenSync.mockResolvedValue('web-token')
         mocks.invoke.mockResolvedValue(null)
         browserFetch.mockResolvedValue(new Response(JSON.stringify({ registered: true }), { status: 200 }))
         vi.stubGlobal('fetch', browserFetch)
+        vi.stubGlobal('Notification', { permission: 'granted' })
         vi.stubGlobal('localStorage', {
             getItem: (key: string) => stored.get(key) ?? null,
             setItem: (key: string, value: string) => stored.set(key, value)

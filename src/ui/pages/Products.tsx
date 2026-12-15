@@ -18,6 +18,7 @@ import {
     useInventoryProductIdsInStorages,
     useLocalReservedProductIds,
     useProducts,
+    useHybridProductDataConsumer,
     useProductCatalogPage,
     useProductStorageAssignments,
     useStorageAccess,
@@ -74,6 +75,7 @@ import { PriceBookManagementDialog } from '@/ui/components/PriceBookManagementDi
 import { PriceBookName } from '@/ui/components/PriceBookName'
 import { ProductImportPreviewModal } from '@/ui/components/ProductImportPreviewModal'
 import { ProductCategoryManagerDialog } from '@/ui/components/products/ProductCategoryManagerDialog'
+import { HybridProductCacheStatus } from '@/ui/components/products/HybridProductCacheStatus'
 import { CameraBarcodeScannerModal, type CameraBarcodeScanMode, type CameraBarcodeScannerTabOption } from '@/ui/components/pos/CameraBarcodeScannerModal'
 import { ProductAvatar } from '@/ui/components/ProductAvatars'
 import { StockReservationDetails } from '@/ui/components/inventory/StockReservationInfo'
@@ -429,7 +431,7 @@ export function Products() {
     const { user, session } = useAuth()
     const hideCosts = useHideCosts()
     const { permissionKeys, isLoading: permissionsLoading } = useWorkspacePermissions()
-    const { features, branchInfo, hasCapability, hasFeature, workspaceName } = useWorkspace()
+    const { features, branchInfo, hasCapability, hasFeature, workspaceName, isHybridMode } = useWorkspace()
     const { t, i18n } = useTranslation()
     const productImagePreviewSide = i18n.dir() === 'rtl' ? 'left' : 'right'
     const { toast } = useToast()
@@ -440,6 +442,7 @@ export function Products() {
         ? `products_zero_stock_images_color:${workspaceId}:${user.id}`
         : null
     const isOnline = useNetworkStatus()
+    useHybridProductDataConsumer(workspaceId || undefined, isHybridMode)
     const isRemoteCatalogBrowse = Boolean(workspaceId && isOnline && !isLocalWorkspaceMode(workspaceId))
     const categories = useCategories(user?.workspaceId)
     const storages = useStorages(user?.workspaceId)
@@ -2496,6 +2499,7 @@ export function Products() {
                     <p className="text-muted-foreground">
                         {t('products.subtitle') || 'Manage your inventory'} <ModulePageFreshness className="ms-2" tableNames={['products']} />
                     </p>
+                    <HybridProductCacheStatus workspaceId={workspaceId} isHybridMode={isHybridMode} online={isOnline} />
                 </div>
                 <div className="flex items-center gap-2">
                     {!isMobile() && (
