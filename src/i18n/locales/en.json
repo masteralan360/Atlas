@@ -2422,6 +2422,8 @@
   },
   "products": {
     "offlineProductCache": {
+      "syncNow": "Sync product cache now",
+      "syncRequiresOnline": "Connect to the internet to sync the product cache",
       "lastSuccessfulSync": "Last successful sync: {{date}}",
       "unavailableTitle": "Offline product data unavailable",
       "unavailableDescription": "This device has no verified offline product data. Product records saved here may be incomplete; reconnect to refresh them.",
@@ -12325,6 +12327,7 @@
         "cleanupFailed": "Photo cleanup could not be confirmed. Try again later."
       }
     },
+    "rowNumber": "No.",
     "shipmentId": "Shipment ID",
     "createShipmentQr": "Create Shipment QR",
     "readShipmentQr": "Read Shipment QR",
@@ -12459,6 +12462,7 @@
     "negativeAmount": "Negative Amount",
     "negativeHint": "Select this checkbox to make the COD amount negative.",
     "pieces": "Number of Pieces",
+    "piecesColumn": "Pieces",
     "fragility": "Fragility",
     "fragile": "Fragile",
     "nonFragile": "Non-Fragile",

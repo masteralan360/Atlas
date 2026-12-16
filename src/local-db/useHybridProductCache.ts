@@ -14,6 +14,8 @@ import {
 } from './hybridProductCache'
 import { isHybridWorkspaceMode } from '@/workspace/workspaceMode'
 
+export { manuallySynchronizeHybridProductCache } from './hybridProductCache'
+
 const DISABLED_STATUS: HybridProductCacheStatus = { state: 'disabled', lastSyncedAt: null }
 
 /** Mark a mounted product workflow as an active cache consumer. Reuse this

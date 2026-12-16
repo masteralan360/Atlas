@@ -16,6 +16,7 @@ import {
   type HybridProductCacheSyncState,
 } from './localModeSqlite'
 import { normalizeProductSku } from './productSku'
+import { collectStableKeysetPages } from './hybridProductCachePagination'
 
 /**
  * Tables used by product selection and selling workflows. The set is kept
@@ -85,12 +86,17 @@ const PRODUCT_CACHE_POLL_INTERVAL_MS = 60_000
 const PRODUCT_CACHE_DEXIE_CHANGE_DEBOUNCE_MS = 500
 const SUPABASE_PAGE_SIZE = 1_000
 
+function toCamelColumn(column: string) {
+  return column.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase())
+}
+
 interface ActiveConsumerState {
   consumers: number
   onlineConsumers: number
   timer: ReturnType<typeof setInterval> | null
   task: Promise<void> | null
   abortController: AbortController | null
+  forceSupabaseSyncRequested: boolean
   lastStatus: HybridProductCacheStatus | null
 }
 
@@ -126,7 +132,15 @@ function publishStatus(workspaceId: string, status: HybridProductCacheStatus) {
 function getActiveState(workspaceId: string) {
   let state = activeConsumers.get(workspaceId)
   if (!state) {
-    state = { consumers: 0, onlineConsumers: 0, timer: null, task: null, abortController: null, lastStatus: null }
+    state = {
+      consumers: 0,
+      onlineConsumers: 0,
+      timer: null,
+      task: null,
+      abortController: null,
+      forceSupabaseSyncRequested: false,
+      lastStatus: null,
+    }
     activeConsumers.set(workspaceId, state)
   }
   return state
@@ -171,48 +185,83 @@ async function fetchWorkspaceTable(
   const rows: Record<string, unknown>[] = []
   const seenIds = new Set<string>()
 
-  for (let offset = 0; ; offset += SUPABASE_PAGE_SIZE) {
-    if (signal.aborted) throw new DOMException('Product cache synchronization was cancelled.', 'AbortError')
-    let response
-    if (table === 'products') {
-      response = await getSupabaseClientForTable(table)
-        .rpc('get_visible_products_for_current_user', {
-          p_workspace_id: workspaceId,
-          p_product_ids: null,
-          p_offset: offset,
-          p_limit: SUPABASE_PAGE_SIZE,
-        })
-        .abortSignal(signal)
-    } else {
-      const orderColumns = COMPOSITE_KEY_TABLES[table]?.orderColumns ?? ['id']
-      let query = getSupabaseClientForTable(table)
-        .from(table)
-        .select('*')
-        .eq('workspace_id', workspaceId)
-      for (const column of orderColumns) query = query.order(column, { ascending: true })
-      response = await query
-        .range(offset, offset + SUPABASE_PAGE_SIZE - 1)
-        .abortSignal(signal)
+  if (table === 'products') {
+    type VisibleProductPageItem = { id: string; product: unknown }
+    const visibleProducts = await collectStableKeysetPages<VisibleProductPageItem>({
+      pageSize: SUPABASE_PAGE_SIZE,
+      getKey: (item) => item.id,
+      fetchPage: async (after) => {
+        if (signal.aborted) throw new DOMException('Product cache synchronization was cancelled.', 'AbortError')
+        const response = await getSupabaseClientForTable(table)
+          .rpc('get_visible_product_cache_page_after', {
+            p_workspace_id: workspaceId,
+            p_after_id: after?.id ?? null,
+            p_limit: SUPABASE_PAGE_SIZE,
+          })
+          .abortSignal(signal)
+        if (response.error) throw response.error
+        if (!Array.isArray(response.data) || response.data.length !== 1) {
+          throw new Error('Could not verify the visible product catalog page.')
+        }
+        const page = response.data[0] as Record<string, unknown> | null
+        if (!page || !Number.isSafeInteger(page.total_count) || !Array.isArray(page.products)) {
+          throw new Error('The visible product catalog page was incomplete.')
+        }
+        return {
+          items: page.products as VisibleProductPageItem[],
+          totalCount: page.total_count as number,
+        }
+      },
+    })
+
+    for (const responseRow of visibleProducts) {
+      const rawRow = responseRow.product
+      if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)
+        || responseRow.id !== (rawRow as Record<string, unknown>).id) {
+        throw new Error('The visible product response was incomplete.')
+      }
+      rows.push(normalizeCacheRow(table, rawRow, workspaceId, syncedAt))
     }
+    return rows
+  }
+
+  let after: Record<string, unknown> | null = null
+  for (;;) {
+    if (signal.aborted) throw new DOMException('Product cache synchronization was cancelled.', 'AbortError')
+    const orderColumns = COMPOSITE_KEY_TABLES[table]?.orderColumns ?? ['id']
+    let query = getSupabaseClientForTable(table)
+      .from(table)
+      .select('*')
+      .eq('workspace_id', workspaceId)
+    for (const column of orderColumns) query = query.order(column, { ascending: true })
+    if (after) {
+      const values = orderColumns.map((column) => after?.[toCamelColumn(column)])
+      if (values.some((value) => typeof value !== 'string')) {
+        throw new Error(`The ${table} response did not include a valid pagination cursor.`)
+      }
+      if (orderColumns.length === 1) {
+        query = query.gt(orderColumns[0], values[0] as string)
+      } else if (orderColumns.length === 2) {
+        const [firstColumn, secondColumn] = orderColumns
+        const [firstValue, secondValue] = values as [string, string]
+        query = query.or(`${firstColumn}.gt.${firstValue},and(${firstColumn}.eq.${firstValue},${secondColumn}.gt.${secondValue})`)
+      } else {
+        throw new Error(`The ${table} table has an unsupported pagination key.`)
+      }
+    }
+    const response = await query.limit(SUPABASE_PAGE_SIZE).abortSignal(signal)
     if (response.error) throw response.error
     if (!Array.isArray(response.data)) throw new Error(`Could not verify the ${table} data.`)
 
     for (const responseRow of response.data) {
-      const rawRow = table === 'products'
-        ? (responseRow && typeof responseRow === 'object' ? responseRow.product : undefined)
-        : responseRow
-      if (table === 'products'
-        && (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)
-          || (responseRow as Record<string, unknown>).id !== (rawRow as Record<string, unknown>).id)) {
-        throw new Error('The visible product response was incomplete.')
-      }
-      const row = normalizeCacheRow(table, rawRow, workspaceId, syncedAt)
+      const row = normalizeCacheRow(table, responseRow, workspaceId, syncedAt)
       const id = row.id as string
       if (seenIds.has(id)) throw new Error(`The ${table} response contained duplicate records.`)
       seenIds.add(id)
       rows.push(row)
     }
     if (response.data.length < SUPABASE_PAGE_SIZE) break
+    after = normalizeCacheRow(table, response.data[response.data.length - 1], workspaceId, syncedAt)
   }
 
   return rows
@@ -761,6 +810,10 @@ async function synchronizeWorkspaceProductCache(
 }
 
 function synchronizeForActiveConsumer(workspaceId: string, state: ActiveConsumerState) {
+  if (state.forceSupabaseSyncRequested) {
+    state.forceSupabaseSyncRequested = false
+    return synchronizeWorkspaceProductCache(workspaceId, state, 'supabase')
+  }
   const source = initialSupabaseSyncWorkspaces.has(workspaceId) ? 'dexie' : 'supabase'
   return synchronizeWorkspaceProductCache(workspaceId, state, source)
 }
@@ -876,20 +929,52 @@ export function registerHybridProductDataConsumer(workspaceId: string, online: b
   return () => {
     if (released) return
     released = true
-    state.consumers = Math.max(0, state.consumers - 1)
-    if (online) state.onlineConsumers = Math.max(0, state.onlineConsumers - 1)
-    if (state.onlineConsumers === 0) {
-      if (state.timer) clearInterval(state.timer)
-      state.timer = null
-      state.abortController?.abort()
+    releaseProductCacheConsumer(workspaceId, state, online)
+  }
+}
+
+function releaseProductCacheConsumer(workspaceId: string, state: ActiveConsumerState, online: boolean) {
+  state.consumers = Math.max(0, state.consumers - 1)
+  if (online) state.onlineConsumers = Math.max(0, state.onlineConsumers - 1)
+  if (state.onlineConsumers === 0) {
+    if (state.timer) clearInterval(state.timer)
+    state.timer = null
+    state.abortController?.abort()
+  }
+  if (state.consumers === 0 && !state.task) {
+    pendingDexieSyncWorkspaces.delete(workspaceId)
+    const timer = dexieSyncTimers.get(workspaceId)
+    if (timer) clearTimeout(timer)
+    dexieSyncTimers.delete(workspaceId)
+    activeConsumers.delete(workspaceId)
+  }
+}
+
+/** Force a cache verification from Supabase when the user requests it. */
+export async function manuallySynchronizeHybridProductCache(workspaceId: string) {
+  if (!workspaceId || !isHybridWorkspaceMode(workspaceId)
+    || !isOfflineProductCacheEnabled(workspaceId) || !isOnline(workspaceId)) return false
+
+  const state = getActiveState(workspaceId)
+  state.consumers += 1
+  state.onlineConsumers += 1
+  try {
+    // Join any in-flight automatic refresh, then honor the explicit request
+    // with a Supabase verification even if the periodic Dexie check ran first.
+    if (state.task) {
+      state.forceSupabaseSyncRequested = true
+      await state.task
     }
-    if (state.consumers === 0 && !state.task) {
-      pendingDexieSyncWorkspaces.delete(workspaceId)
-      const timer = dexieSyncTimers.get(workspaceId)
-      if (timer) clearTimeout(timer)
-      dexieSyncTimers.delete(workspaceId)
-      activeConsumers.delete(workspaceId)
+    if (!isCurrentConsumerActive(workspaceId)) return false
+    if (state.task) {
+      await state.task
+    } else {
+      state.forceSupabaseSyncRequested = false
+      await synchronizeWorkspaceProductCache(workspaceId, state, 'supabase')
     }
+    return state.lastStatus?.state === 'up_to_date'
+  } finally {
+    releaseProductCacheConsumer(workspaceId, state, true)
   }
 }
 

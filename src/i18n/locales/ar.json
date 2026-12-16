@@ -2410,6 +2410,8 @@
   },
   "products": {
     "offlineProductCache": {
+      "syncNow": "زامن المنتجات الآن",
+      "syncRequiresOnline": "اتصل بالإنترنت لمزامنة المنتجات",
       "lastSuccessfulSync": "آخر مزامنة ناجحة: {{date}}",
       "unavailableTitle": "بيانات المنتجات دون اتصال غير متاحة",
       "unavailableDescription": "لا توجد على هذا الجهاز بيانات منتجات دون اتصال تم التحقق منها. قد تكون سجلات المنتجات المحفوظة هنا غير مكتملة؛ أعد الاتصال لتحديثها.",
@@ -11998,6 +12000,7 @@
         "cleanupFailed": "تعذر تأكيد تنظيف الصور. حاول مرة أخرى لاحقاً."
       }
     },
+    "rowNumber": "م",
     "shipmentId": "معرّف الشحنة",
     "createShipmentQr": "إنشاء رمز شحنة",
     "readShipmentQr": "قراءة رمز شحنة",
@@ -12132,6 +12135,7 @@
     "negativeAmount": "مبلغ سالب",
     "negativeHint": "حدد هذا الخيار لجعل مبلغ الدفع عند الاستلام سالباً.",
     "pieces": "عدد القطع",
+    "piecesColumn": "القطع",
     "fragility": "قابلية الكسر",
     "fragile": "قابل للكسر",
     "nonFragile": "غير قابل للكسر",

@@ -154,6 +154,7 @@ import {
 } from '@/services/printService'
 import type { StoredCustomTemplateRow } from '@/lib/customTemplates'
 import { useWorkspacePermissions } from '@/permissions'
+import { loadPostalShipmentSearch, savePostalShipmentSearch } from '@/postal/shipmentSearch'
 
 type PostalShipmentPageRow = PostalShipment & {
   organization_name?: string | null
@@ -288,7 +289,18 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
   const [shipmentPrintOpen, setShipmentPrintOpen] = useState(false)
   const [preparingShipmentPrint, setPreparingShipmentPrint] = useState(false)
   const preparingShipmentPrintRef = useRef(false)
-  const [search, setSearch] = useState('')
+  const searchStorageKey = `${scope.workspaceId}:${scope.userId}`
+  const [storedSearch, setStoredSearch] = useState(() => ({
+    key: searchStorageKey,
+    value: loadPostalShipmentSearch(scope.workspaceId, scope.userId),
+  }))
+  const search = storedSearch.key === searchStorageKey
+    ? storedSearch.value
+    : loadPostalShipmentSearch(scope.workspaceId, scope.userId)
+  const setSearch = useCallback((value: string) => {
+    savePostalShipmentSearch(scope.workspaceId, scope.userId, value)
+    setStoredSearch({ key: searchStorageKey, value })
+  }, [scope.workspaceId, scope.userId, searchStorageKey])
   const [status, setStatus] = useState('all')
   const [codKind, setCodKind] = useState<
     'all' | 'collection' | 'settlement'
@@ -447,12 +459,15 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
       return
     }
 
-    const receiveDialogPromise = shipment.state === 'draft'
-      ? new Promise<void>((resolve) => {
-          autoScanReceiveResolveRef.current = resolve
-          setAutoScanReceiveShipment(shipment)
-        })
-      : null
+    if (shipment.state !== 'draft') {
+      navigate(`/post-service/shipments/${formatPostalShipmentId(shipment)}`)
+      return
+    }
+
+    const receiveDialogPromise = new Promise<void>((resolve) => {
+      autoScanReceiveResolveRef.current = resolve
+      setAutoScanReceiveShipment(shipment)
+    })
 
     try {
       let organization: { name: string; phone: string | null }
@@ -531,7 +546,7 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     } finally {
       if (receiveDialogPromise) await receiveDialogPromise
     }
-  }, [])
+  }, [navigate])
 
   const enqueueAutoScan = useCallback((raw: string) => {
     if (!autoScanEnabledRef.current) return
@@ -1325,6 +1340,15 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
             } satisfies ColumnDef<Row>]
           : []),
         {
+          id: 'rowNumber',
+          header: t('postal.rowNumber'),
+          cell: ({ row }) => (
+            <span className="tabular-nums text-muted-foreground" dir="ltr">
+              {(pagination.currentPage - 1) * pagination.pageSize + row.index + 1}
+            </span>
+          ),
+        },
+        {
           id: 'shipmentId',
           header: t('postal.shipmentId'),
           cell: ({ row }) => {
@@ -1405,6 +1429,14 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
           cell: ({ row }) => {
             const s = row.original as PostalShipment
             return `${locationLabel(s.governorate, i18n.language, undefined, locationCatalog)} / ${locationLabel(s.area, i18n.language, s.governorate, locationCatalog)}`
+          },
+        },
+        {
+          id: 'pieces',
+          header: t('postal.piecesColumn'),
+          cell: ({ row }) => {
+            const pieces = (row.original as PostalShipment).pieces
+            return pieces === null ? '—' : pieces.toLocaleString(i18n.language)
           },
         },
         {
@@ -1688,6 +1720,8 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
     selectedBulkState,
     setBulkShipmentSelected,
     query.isFetching,
+    pagination.currentPage,
+    pagination.pageSize,
   ])
   const table = useReactTable({
     data: query.data?.rows ?? [],
@@ -2193,6 +2227,13 @@ export default function PostalServicePage({ accountStatement = false, qrBatches 
                         <div className="min-w-0">
                           <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('postal.destination')}</dt>
                           <dd className="line-clamp-2">{destination || '—'}</dd>
+                        </div>
+                      </div>
+                      <div className="flex min-w-0 items-start gap-2">
+                        <PackageCheck className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('postal.piecesColumn')}</dt>
+                          <dd className="tabular-nums">{shipment.pieces === null ? '—' : shipment.pieces.toLocaleString(i18n.language)}</dd>
                         </div>
                       </div>
                     </dl>

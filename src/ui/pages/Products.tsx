@@ -113,6 +113,7 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
   CurrencySelector,
+  Progress,
   Table,
   TableBody,
   TableCell,
@@ -130,6 +131,40 @@ import {
 const DeveloperTestButton = import.meta.env.DEV && __ATLAS_DEV_TESTING__
     ? lazy(() => import('@/dev/testing/DeveloperTestButton'))
     : null
+
+function ProductCatalogLoadingProgress() {
+    const { t, i18n } = useTranslation()
+    const [percent, setPercent] = useState(4)
+
+    useEffect(() => {
+        const startedAt = Date.now()
+        const interval = window.setInterval(() => {
+            const elapsedMs = Date.now() - startedAt
+            const estimatedPercent = Math.min(95, Math.floor(96 * (1 - Math.exp(-elapsedMs / 2200))))
+            setPercent((current) => Math.max(current, estimatedPercent))
+        }, 250)
+
+        return () => window.clearInterval(interval)
+    }, [])
+
+    const loadingLabel = t('common.loading', { defaultValue: 'Loading...' })
+    const percentLabel = `${percent.toLocaleString(i18n.resolvedLanguage ?? i18n.language)}%`
+
+    return (
+        <div className="flex min-h-60 flex-col items-center justify-center gap-3 py-8 text-center text-muted-foreground">
+            <Progress
+                value={percent}
+                aria-label={loadingLabel}
+                aria-valuetext={`${loadingLabel} ${percentLabel}`}
+                className="h-2 w-full max-w-md bg-primary/15"
+            />
+            <span className="flex items-center gap-2 text-sm" role="status">
+                <span>{loadingLabel}</span>
+                <span className="font-semibold tabular-nums text-foreground">{percentLabel}</span>
+            </span>
+        </div>
+    )
+}
 
 type ProductCloneTargetStorage = {
     id: string
@@ -627,6 +662,27 @@ export function Products() {
         // This avoids an initial broad read followed by a permission refresh.
         enabled: remoteCatalogPageEnabled && storageAccess.isReady
     })
+    const isCatalogTableLoading = isRemoteCatalogBrowse
+        && (storageAccess.isReady === false || productCatalogPage.isLoading)
+    const catalogLoadingRequestKey = JSON.stringify([
+        workspaceId,
+        deferredSearch,
+        catalogType,
+        filters.category,
+        filters.storage,
+        filters.stockStorage,
+        filters.currency,
+        filters.minPrice,
+        filters.maxPrice,
+        filters.minStock,
+        filters.maxStock,
+        filters.reservationStatus,
+        filters.sort,
+        pagination.currentPage,
+        pagination.pageSize,
+        catalogRefreshKey
+    ])
+
     // Keep the full Dexie collection for offline screens and explicit bulk
     // workflows. Online browsing reads only the server page unless a local
     // scanner or cache fallback needs the full collection.
@@ -2758,11 +2814,8 @@ export function Products() {
                     </div>
                 </CardHeader>
                 <CardContent>
-                    {isRemoteCatalogBrowse && (storageAccess.isReady === false || productCatalogPage.isLoading) ? (
-                        <div className="flex min-h-60 items-center justify-center gap-2 py-8 text-center text-muted-foreground">
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                            {t('common.loading', { defaultValue: 'Loading...' })}
-                        </div>
+                    {isCatalogTableLoading ? (
+                        <ProductCatalogLoadingProgress key={catalogLoadingRequestKey} />
                     ) : filteredProducts.length === 0 ? (
                         <div className="flex items-center justify-center gap-2 py-8 text-center text-muted-foreground">
                             {t('common.noData')}

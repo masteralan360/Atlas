@@ -1,4 +1,4 @@
-import { Redirect, Route, Switch, Router, Link } from "wouter";
+import { Redirect, Route, Switch, Router, Link, useLocation } from "wouter";
 import { useHashLocation } from "@/hooks/useHashLocation";
 import { AuthProvider, useAuth } from "@/auth/AuthContext";
 import { ProtectedRoute, GuestRoute } from "@/auth/ProtectedRoute";
@@ -56,6 +56,7 @@ import { checkForTauriUpdate } from "@/lib/tauriUpdater";
 import { isDevOfflineNetworkIsolationEnabled } from "@/lib/devOfflineNetworkAccess";
 import { QueryScopeBoundary } from "@/query/QueryScopeBoundary";
 import { GlobalStockReservationConflict } from '@/ui/components/inventory/StockReservationInfo';
+import { clearPostalShipmentSearch, isPostalServiceRoute } from '@/postal/shipmentSearch';
 
 import { StartupWorkspaceProbe } from "@/dev/crud-debugger/StartupWorkspaceProbe";
 import { LoginLandingProbe, LoginWorkspaceProbe } from "@/dev/crud-debugger/LoginWorkspaceProbe";
@@ -1284,6 +1285,19 @@ function KdsSecurityGuard({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+function PostalShipmentSearchRouteObserver() {
+  const [location] = useLocation()
+  const { user } = useAuth()
+
+  useEffect(() => {
+    if (!isPostalServiceRoute(location) && user?.workspaceId && user.id) {
+      clearPostalShipmentSearch(user.workspaceId, user.id)
+    }
+  }, [location, user?.workspaceId, user?.id])
+
+  return null
+}
+
 function ClinicalPatientsAndServicePresetsGuard({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
   const registryType = useClinicalRegistryType(user?.workspaceId);
@@ -1512,6 +1526,7 @@ function App() {
                   <KdsSecurityGuard>
                     <Suspense fallback={<LoadingState />}>
                       <Router hook={useHashLocation}>
+                        <PostalShipmentSearchRouteObserver />
                         <Switch>
                       {/* Guest Routes */}
                       <Route path="/siva">
