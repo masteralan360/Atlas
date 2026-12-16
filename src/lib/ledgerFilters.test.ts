@@ -117,6 +117,17 @@ describe('general Ledger filters', () => {
         expect(applyGeneralLedgerFilters(entries, usdFilters)).toEqual([entries[0]])
     })
 
+    it('uses the transaction ID as a stable tie-breaker for equal amounts', () => {
+        const tiedEntries = [
+            { ...entries[0], transactionId: 'sale-b', date: '2026-09-10T10:00:00.000Z', amount: 50 },
+            { ...entries[1], transactionId: 'sale-a', date: '2026-09-10T10:00:00.000Z', amount: 50 },
+        ]
+
+        expect(applyGeneralLedgerFilters(tiedEntries, filters({ currency: ['usd'], sort: 'amount_asc' }))
+            .map((entry) => entry.transactionId))
+            .toEqual(['sale-b', 'sale-a'])
+    })
+
     it('rejects an inverted single-currency amount range', () => {
         expect(hasInvalidLedgerAmountRange(filters({ currency: ['usd'], minAmount: '100', maxAmount: '20' }))).toBe(true)
         expect(hasInvalidLedgerAmountRange(filters({ currency: ['usd', 'iqd'], minAmount: '100', maxAmount: '20' }))).toBe(false)

@@ -119,11 +119,27 @@ import { generateTemplatePdf, type PrintFormat } from '@/services/pdfGenerator'
 import type { TemplatePreview } from '@/lib/printPreviewEditorStore'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { PaymentAccountSelector } from '@/ui/components/payments/PaymentAccountSelector'
+import { isOnline } from '@/lib/network'
 
 interface ExpenseRow {
     item: ExpenseItem
     series: ExpenseSeries | null
 }
+
+const BUDGET_FRESHNESS_TABLES = [
+    'budget_settings',
+    'budget_allocations',
+    'expense_categories',
+    'expense_series',
+    'expense_items',
+    'employees',
+    'payroll_statuses',
+    'dividend_statuses',
+    'sales',
+    'sales_orders',
+    'exchange_transactions',
+    'payment_transactions',
+] as const
 
 function matchesMonthlySearch(query: string, ...values: unknown[]) {
     const normalizedQuery = query.trim().toLocaleLowerCase()
@@ -218,6 +234,7 @@ interface BudgetItemRowProps {
     onEdit?: () => void
     onDelete?: () => void
     canEdit?: boolean
+    syncStatus?: 'pending' | 'synced' | 'conflict'
 }
 
 function BudgetItemRow({
@@ -236,8 +253,10 @@ function BudgetItemRow({
     onLock,
     onEdit,
     onDelete,
-    canEdit = true
+    canEdit = true,
+    syncStatus = 'synced'
 }: BudgetItemRowProps) {
+    const { t } = useTranslation()
     const isPaid = status === 'paid'
     const isSnoozed = status === 'snoozed'
 
@@ -286,6 +305,19 @@ function BudgetItemRow({
                         <p className="text-base font-bold tracking-tight text-foreground">{title}</p>
                         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-xs font-bold text-muted-foreground/80 uppercase tracking-tight">
                             <span>{type}</span>
+                            {syncStatus !== 'synced' && (
+                                <span className={cn(
+                                    'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-black tracking-wide',
+                                    syncStatus === 'conflict'
+                                        ? 'bg-destructive/10 text-destructive'
+                                        : 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                )}>
+                                    <Clock className="h-3 w-3" />
+                                    {syncStatus === 'conflict'
+                                        ? t('budget.syncConflictBadge')
+                                        : t('budget.pendingSyncBadge')}
+                                </span>
+                            )}
                             {subtitle && (
                                 <>
                                     <span>/</span>
@@ -477,6 +509,15 @@ export function Budget() {
     const baseCurrency = (features.default_currency || 'usd') as CurrencyCode
     const iqdPreference = features.iqd_display_preference
     const pageDirection = getLanguageDirection(i18n.resolvedLanguage || i18n.language)
+    const currentMonthKey = monthKeyFromDate(new Date())
+    const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey)
+    const showBudgetSuccessToast = (description: string) => {
+        const pendingSync = Boolean(workspaceId && !isLocalWorkspaceMode(workspaceId) && !isOnline(workspaceId))
+        toast({
+            title: pendingSync ? t('budget.pendingSyncTitle') : t('common.success') || 'Success',
+            description: pendingSync ? t('budget.pendingSyncDescription') : description
+        })
+    }
 
     const budgetSettingsList = useBudgetSettings(workspaceId)
     const budgetSettings = budgetSettingsList?.[0]
@@ -486,8 +527,8 @@ export function Budget() {
     const expenseCategories = useExpenseCategories(workspaceId)
     const expenseSeries = useExpenseSeries(workspaceId)
     const employees = useEmployees(workspaceId)
-    const payrollStatuses = usePayrollStatuses(workspaceId)
-    const dividendStatuses = useDividendStatuses(workspaceId)
+    const payrollStatuses = usePayrollStatuses(workspaceId, selectedMonth)
+    const dividendStatuses = useDividendStatuses(workspaceId, selectedMonth)
     const rawSales = useSales(workspaceId)
     const salesOrders = useSalesOrders(workspaceId).filter((order) => !order.isArchived)
     const rawExchangeTransactions = useExchangeTransactions(workspaceId)
@@ -514,8 +555,6 @@ export function Budget() {
 
     const rates = useMemo(() => buildConversionRates(exchangeData, eurRates, tryRates), [exchangeData, eurRates, tryRates])
 
-    const currentMonthKey = monthKeyFromDate(new Date())
-    const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey)
     const [budgetSearchQuery, setBudgetSearchQuery] = useState('')
 
     const [isStartMonthModalOpen, setIsStartMonthModalOpen] = useState(false)
@@ -898,10 +937,7 @@ export function Budget() {
         if (!workspaceId) return
         try {
             await setBudgetSettings(workspaceId, startMonthInput)
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.startPoint') || 'Budget start month updated.'
-            })
+            showBudgetSuccessToast(t('budget.startPoint') || 'Budget start month updated.')
             setIsStartMonthModalOpen(false)
         } catch (error: any) {
             toast({
@@ -916,10 +952,7 @@ export function Budget() {
         if (!workspaceId) return
         try {
             await setBudgetAllocation(workspaceId, selectedMonth, currency, type, value)
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.allocationSaved') || 'Budget allocation updated.'
-            })
+            showBudgetSuccessToast(t('budget.allocationSaved') || 'Budget allocation updated.')
         } catch (error: any) {
             toast({
                 title: t('common.error') || 'Error',
@@ -1032,10 +1065,7 @@ export function Budget() {
                 }
             }
 
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.expenseSaved') || 'Expense saved.'
-            })
+            showBudgetSuccessToast(t('budget.expenseSaved') || 'Expense saved.')
             setIsExpenseModalOpen(false)
             resetExpenseForm()
         } catch (error: any) {
@@ -1071,12 +1101,9 @@ export function Budget() {
                 ...input,
                 createdBy: user?.id || null
             })
-            toast({
-                title: t('common.success') || 'Success',
-                description: settlementTarget.sourceType === 'payroll_status'
+            showBudgetSuccessToast(settlementTarget.sourceType === 'payroll_status'
                     ? 'Payroll payment recorded.'
-                    : 'Expense payment recorded.'
-            })
+                    : 'Expense payment recorded.')
             setSettlementTarget(null)
         } catch (error: any) {
             toast({
@@ -1114,10 +1141,7 @@ export function Budget() {
                     snoozedIndefinite: false
                 })
             }
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.reminder.paid') || 'Marked as paid.'
-            })
+            showBudgetSuccessToast(t('budget.reminder.paid') || 'Marked as paid.')
             setLockTarget(target)
         } catch (error: any) {
             toast({
@@ -1176,10 +1200,7 @@ export function Budget() {
                     snoozedIndefinite: false
                 })
             }
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.reminder.unpaid') || 'Marked as unpaid.'
-            })
+            showBudgetSuccessToast(t('budget.reminder.unpaid') || 'Marked as unpaid.')
             return true
         } catch (error: any) {
             toast({
@@ -1239,10 +1260,7 @@ export function Budget() {
                 ...input,
                 createdBy: user?.id || null
             })
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.reminder.unpaid') || 'Marked as unpaid.'
-            })
+            showBudgetSuccessToast(t('budget.reminder.unpaid') || 'Marked as unpaid.')
             setReverseTransaction(null)
         } catch (error: any) {
             toast({
@@ -1327,10 +1345,7 @@ export function Budget() {
         try {
             if (series.recurrence === 'one_time') {
                 await hardDeleteExpenseSeries(series.id)
-                toast({
-                    title: t('common.success') || 'Success',
-                    description: t('budget.expenseDeleted') || 'Expense deleted.'
-                })
+                showBudgetSuccessToast(t('budget.expenseDeleted') || 'Expense deleted.')
                 return
             }
 
@@ -1341,10 +1356,7 @@ export function Budget() {
                     await deleteExpenseItem(item.id)
                 }
             }
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.deleteSeries') || 'Series deleted.'
-            })
+            showBudgetSuccessToast(t('budget.deleteSeries') || 'Series deleted.')
         } catch (error: any) {
             toast({
                 title: t('common.error') || 'Error',
@@ -1357,10 +1369,7 @@ export function Budget() {
     const handleDeleteOccurrence = async (item: ExpenseItem) => {
         try {
             await deleteExpenseItem(item.id)
-            toast({
-                title: t('common.success') || 'Success',
-                description: t('budget.deletedOccurrenceKeepsSeries') || 'Deleted this month item. Recurring series is still active.'
-            })
+            showBudgetSuccessToast(t('budget.deletedOccurrenceKeepsSeries') || 'Deleted this month item. Recurring series is still active.')
         } catch (error: any) {
             toast({
                 title: t('common.error') || 'Error',
@@ -1380,7 +1389,7 @@ export function Budget() {
                 <div>
                     <h1 className="text-4xl font-bold tracking-tight">{t('budget.title') || 'Accounting and Expenses'}</h1>
                     <p className="text-base font-medium text-muted-foreground">
-                        {t('budget.subtitle') || 'Track and manage your expenses'} <ModulePageFreshness className="ms-2" />
+                        {t('budget.subtitle') || 'Track and manage your expenses'} <ModulePageFreshness className="ms-2" tableNames={BUDGET_FRESHNESS_TABLES} />
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1554,6 +1563,11 @@ export function Budget() {
                                     type="expense"
                                     isLocked={!!item.isLocked}
                                     iqdPreference={iqdPreference}
+                                    syncStatus={item.syncStatus === 'conflict' || series?.syncStatus === 'conflict'
+                                        ? 'conflict'
+                                        : item.syncStatus === 'pending' || series?.syncStatus === 'pending'
+                                            ? 'pending'
+                                            : 'synced'}
                                     canEdit={canEdit}
                                     onPay={() => handleMarkPaid({ type: 'expense', item })}
                                     onUnpay={() => requestMarkUnpaid({ type: 'expense', item })}
@@ -1603,6 +1617,7 @@ export function Budget() {
                                     type="payroll"
                                     isLocked={!!item.isLocked}
                                     iqdPreference={iqdPreference}
+                                    syncStatus={payrollStatuses.find(status => status.employeeId === item.employee.id)?.syncStatus}
                                     onPay={() => handleMarkPaid({ type: 'payroll', item })}
                                     onUnpay={() => requestMarkUnpaid({ type: 'payroll', item })}
                                     onSnooze={() => setSnoozeTarget({ type: 'payroll', item })}
@@ -1643,6 +1658,7 @@ export function Budget() {
                                     type="dividend"
                                     isLocked={!!item.isLocked}
                                     iqdPreference={iqdPreference}
+                                    syncStatus={dividendStatuses.find(status => status.employeeId === item.employee.id)?.syncStatus}
                                     onPay={() => handleMarkPaid({ type: 'dividend', item })}
                                     onUnpay={() => requestMarkUnpaid({ type: 'dividend', item })}
                                     onSnooze={() => setSnoozeTarget({ type: 'dividend', item })}

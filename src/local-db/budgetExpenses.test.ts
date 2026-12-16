@@ -6,6 +6,11 @@ const SERIES_ID = '00000000-0000-4000-8000-000000000002'
 
 let db: typeof import('./database').db
 let ensureExpenseItemsForMonth: typeof import('./hooks').ensureExpenseItemsForMonth
+let hardDeleteExpenseSeries: typeof import('./hooks').hardDeleteExpenseSeries
+let clearWorkspaceModeSnapshot: typeof import('@/workspace/workspaceMode').clearWorkspaceModeSnapshot
+let writeWorkspaceModeSnapshot: typeof import('@/workspace/workspaceMode').writeWorkspaceModeSnapshot
+let isLocalWorkspaceMode: typeof import('@/workspace/workspaceMode').isLocalWorkspaceMode
+let setNetworkStatus: typeof import('@/lib/network').setNetworkStatus
 
 function installBrowserGlobals() {
     const rows = new Map<string, string>()
@@ -52,10 +57,19 @@ describe('expense item generation', () => {
     beforeAll(async () => {
         installBrowserGlobals()
         db = (await import('./database')).db
-        ensureExpenseItemsForMonth = (await import('./hooks')).ensureExpenseItemsForMonth
+        const hooks = await import('./hooks')
+        ensureExpenseItemsForMonth = hooks.ensureExpenseItemsForMonth
+        hardDeleteExpenseSeries = hooks.hardDeleteExpenseSeries
+        const workspaceMode = await import('@/workspace/workspaceMode')
+        clearWorkspaceModeSnapshot = workspaceMode.clearWorkspaceModeSnapshot
+        writeWorkspaceModeSnapshot = workspaceMode.writeWorkspaceModeSnapshot
+        isLocalWorkspaceMode = workspaceMode.isLocalWorkspaceMode
+        setNetworkStatus = (await import('@/lib/network')).setNetworkStatus
     })
 
     beforeEach(async () => {
+        clearWorkspaceModeSnapshot(WORKSPACE_ID)
+        setNetworkStatus(false)
         await db.delete()
         await db.open()
         const now = new Date().toISOString()
@@ -105,5 +119,33 @@ describe('expense item generation', () => {
         })
         expect(mutations).toHaveLength(1)
         expect(mutations[0].entityId).toBe(items[0].id)
+    })
+
+    it('keeps generated expense occurrences local in Local mode', async () => {
+        writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'local' })
+        setNetworkStatus(true)
+        expect(isLocalWorkspaceMode(WORKSPACE_ID)).toBe(true)
+
+        await ensureExpenseItemsForMonth(WORKSPACE_ID, '2026-06')
+
+        const items = await db.expense_items.toArray()
+        const mutations = await db.offline_mutations.where('workspaceId').equals(WORKSPACE_ID).toArray()
+
+        expect(items).toHaveLength(1)
+        expect(items[0].syncStatus).toBe('synced')
+        expect(items[0].lastSyncedAt).not.toBeNull()
+        expect(mutations).toHaveLength(0)
+    })
+
+    it('deletes Local mode expense data without touching the cloud mutation queue', async () => {
+        writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'local' })
+        setNetworkStatus(true)
+        await ensureExpenseItemsForMonth(WORKSPACE_ID, '2026-06')
+
+        await hardDeleteExpenseSeries(SERIES_ID)
+
+        expect(await db.expense_series.get(SERIES_ID)).toBeUndefined()
+        expect(await db.expense_items.toArray()).toHaveLength(0)
+        expect(await db.offline_mutations.where('workspaceId').equals(WORKSPACE_ID).toArray()).toHaveLength(0)
     })
 })

@@ -4670,6 +4670,16 @@ export function useWorkspaceUsers(workspaceId: string | undefined) {
 // BUDGET HOOKS
 // ===================
 
+function getBudgetSyncMetadata(workspaceId: string, now: string) {
+    const usesCloudBusinessData = shouldUseCloudBusinessData(workspaceId)
+    const isOnlineForWorkspace = usesCloudBusinessData && isOnline(workspaceId)
+
+    return {
+        syncStatus: isOnlineForWorkspace ? 'synced' as const : usesCloudBusinessData ? 'pending' as const : 'synced' as const,
+        lastSyncedAt: isOnlineForWorkspace || !usesCloudBusinessData ? now : null
+    }
+}
+
 export function useBudgetSettings(workspaceId: string | undefined) {
     const isOnline = useNetworkStatus()
     const usesCloudBusinessData = shouldUseCloudBusinessData(workspaceId)
@@ -4733,8 +4743,7 @@ export async function setBudgetSettings(workspaceId: string, startMonth: string)
         startMonth,
         createdAt: now,
         updatedAt: now,
-        syncStatus: (isOnline() ? 'synced' : 'pending') as any,
-        lastSyncedAt: isOnline() ? now : null,
+        ...getBudgetSyncMetadata(workspaceId, now),
         version: 1,
         isDeleted: false
     }
@@ -4791,8 +4800,7 @@ export async function setBudgetAllocation(
         allocationValue,
         createdAt: now,
         updatedAt: now,
-        syncStatus: (isOnline() ? 'synced' : 'pending') as any,
-        lastSyncedAt: isOnline() ? now : null,
+        ...getBudgetSyncMetadata(workspaceId, now),
         version: 1,
         isDeleted: false
     }
@@ -4956,8 +4964,7 @@ export async function createExpenseSeries(
         workspaceId,
         createdAt: now,
         updatedAt: now,
-        syncStatus: (isOnline() ? 'synced' : 'pending') as any,
-        lastSyncedAt: isOnline() ? now : null,
+        ...getBudgetSyncMetadata(workspaceId, now),
         version: 1,
         isDeleted: false
     }
@@ -5008,8 +5015,10 @@ export async function hardDeleteExpenseSeries(id: string): Promise<void> {
     }
 
     const relatedItemIds = relatedItems.map(item => item.id)
+    const usesCloudBusinessData = shouldUseCloudBusinessData(workspaceId)
+    const shouldWriteToCloud = usesCloudBusinessData && isOnline(workspaceId)
 
-    if (isOnline()) {
+    if (shouldWriteToCloud) {
         const expenseItemsClient = getSupabaseClientForTable('expense_items')
         const expenseSeriesClient = getSupabaseClientForTable('expense_series')
 
@@ -5046,10 +5055,12 @@ export async function hardDeleteExpenseSeries(id: string): Promise<void> {
         }
     })
 
-    for (const itemId of relatedItemIds) {
-        await addToOfflineMutations('expense_items', itemId, 'delete', { id: itemId, hardDelete: true }, workspaceId)
+    if (usesCloudBusinessData) {
+        for (const itemId of relatedItemIds) {
+            await addToOfflineMutations('expense_items', itemId, 'delete', { id: itemId, hardDelete: true }, workspaceId)
+        }
+        await addToOfflineMutations('expense_series', id, 'delete', { id, hardDelete: true }, workspaceId)
     }
-    await addToOfflineMutations('expense_series', id, 'delete', { id, hardDelete: true }, workspaceId)
 }
 
 export async function deleteExpenseItem(id: string): Promise<void> {
@@ -5067,11 +5078,12 @@ export async function deleteExpenseItem(id: string): Promise<void> {
         ...existing,
         isDeleted: true,
         updatedAt: now,
-        syncStatus: (isOnline() ? 'synced' : 'pending') as any,
+        ...getBudgetSyncMetadata(existing.workspaceId, now),
         version: existing.version + 1
     } as ExpenseItem
 
-    if (isOnline()) {
+    const usesCloudBusinessData = shouldUseCloudBusinessData(existing.workspaceId)
+    if (usesCloudBusinessData && isOnline(existing.workspaceId)) {
         const client = getSupabaseClientForTable('expense_items')
         const { error } = await runMutation('expense_items.delete', () =>
             client.from('expense_items').update({ is_deleted: true, updated_at: now }).eq('id', id)
@@ -5080,7 +5092,9 @@ export async function deleteExpenseItem(id: string): Promise<void> {
         await db.expense_items.put(updated)
     } else {
         await db.expense_items.put(updated)
-        await addToOfflineMutations('expense_items', id, 'delete', { id }, existing.workspaceId)
+        if (usesCloudBusinessData) {
+            await addToOfflineMutations('expense_items', id, 'delete', { id }, existing.workspaceId)
+        }
     }
 }
 
@@ -5094,7 +5108,8 @@ export async function hardDeleteExpenseItem(id: string): Promise<void> {
         return
     }
 
-    if (isOnline()) {
+    const usesCloudBusinessData = shouldUseCloudBusinessData(existing.workspaceId)
+    if (usesCloudBusinessData && isOnline(existing.workspaceId)) {
         const client = getSupabaseClientForTable('expense_items')
         const { error } = await runMutation('expense_items.hardDelete', () =>
             client.from('expense_items').delete().eq('id', id)
@@ -5106,7 +5121,9 @@ export async function hardDeleteExpenseItem(id: string): Promise<void> {
         ])
     } else {
         await db.expense_items.delete(id)
-        await addToOfflineMutations('expense_items', id, 'delete', { id, hardDelete: true }, existing.workspaceId)
+        if (usesCloudBusinessData) {
+            await addToOfflineMutations('expense_items', id, 'delete', { id, hardDelete: true }, existing.workspaceId)
+        }
     }
 }
 
@@ -5114,7 +5131,7 @@ export function useExpenseItems(workspaceId: string | undefined, month: string |
     const isOnline = useNetworkStatus()
     const items = useLiveQuery(
         () => workspaceId && month
-            ? db.expense_items.where('workspaceId').equals(workspaceId).and(i => !i.isDeleted && !i.voidId && i.month === month).toArray()
+            ? db.expense_items.where('[workspaceId+month]').equals([workspaceId, month]).and(i => !i.isDeleted && !i.voidId).toArray()
             : [],
         [workspaceId, month]
     )
@@ -5164,8 +5181,7 @@ export async function createExpenseItem(
         workspaceId,
         createdAt: now,
         updatedAt: now,
-        syncStatus: (isOnline() ? 'synced' : 'pending') as any,
-        lastSyncedAt: isOnline() ? now : null,
+        ...getBudgetSyncMetadata(workspaceId, now),
         version: 1,
         isDeleted: false
     }
@@ -5184,11 +5200,13 @@ async function ensureExpenseItemsForMonthInternal(workspaceId: string, month: st
     const series = await db.expense_series.where('workspaceId').equals(workspaceId).and(s => !s.isDeleted && !s.voidId).toArray()
     if (series.length === 0) return
 
-    const existingItems = await db.expense_items.where('workspaceId').equals(workspaceId).and(i => i.month === month).toArray()
+    const existingItems = await db.expense_items.where('[workspaceId+month]').equals([workspaceId, month]).toArray()
     const existingKey = new Set(existingItems.map(item => `${item.seriesId}:${item.month}`))
 
     const toCreate: ExpenseItem[] = []
     const now = new Date().toISOString()
+    const usesCloudBusinessData = shouldUseCloudBusinessData(workspaceId)
+    const shouldWriteToCloud = usesCloudBusinessData && isOnline(workspaceId)
 
     for (const entry of series) {
         const seriesStart = entry.startMonth
@@ -5219,8 +5237,7 @@ async function ensureExpenseItemsForMonthInternal(workspaceId: string, month: st
             isLocked: false,
             createdAt: now,
             updatedAt: now,
-            syncStatus: (isOnline() ? 'synced' : 'pending') as any,
-            lastSyncedAt: isOnline() ? now : null,
+            ...getBudgetSyncMetadata(workspaceId, now),
             version: 1,
             isDeleted: false
         } as ExpenseItem)
@@ -5228,7 +5245,7 @@ async function ensureExpenseItemsForMonthInternal(workspaceId: string, month: st
 
     if (toCreate.length === 0) return
 
-    if (isOnline()) {
+    if (shouldWriteToCloud) {
         const payload = toCreate.map(item => toSnakeCase({ ...item, syncStatus: undefined, lastSyncedAt: undefined }))
         const client = getSupabaseClientForTable('expense_items')
         const { error } = await runMutation('expense_items.bulkCreate', () =>
@@ -5261,9 +5278,8 @@ async function ensureExpenseItemsForMonthInternal(workspaceId: string, month: st
 
         await db.transaction('rw', db.expense_items, async () => {
             const localItems = await db.expense_items
-                .where('workspaceId')
-                .equals(workspaceId)
-                .and(item => item.month === month)
+                .where('[workspaceId+month]')
+                .equals([workspaceId, month])
                 .toArray()
             const staleLocalIds = localItems
                 .filter(item => {
@@ -5283,9 +5299,8 @@ async function ensureExpenseItemsForMonthInternal(workspaceId: string, month: st
         const createdItems: ExpenseItem[] = []
         await db.transaction('rw', db.expense_items, async () => {
             const currentItems = await db.expense_items
-                .where('workspaceId')
-                .equals(workspaceId)
-                .and(item => item.month === month)
+                .where('[workspaceId+month]')
+                .equals([workspaceId, month])
                 .toArray()
             const currentKeys = new Set(currentItems.map(item => `${item.seriesId}:${item.month}`))
 
@@ -5298,8 +5313,10 @@ async function ensureExpenseItemsForMonthInternal(workspaceId: string, month: st
             }
         })
 
-        for (const item of createdItems) {
-            await addToOfflineMutations('expense_items', item.id, 'create', item as unknown as Record<string, unknown>, workspaceId)
+        if (usesCloudBusinessData) {
+            for (const item of createdItems) {
+                await addToOfflineMutations('expense_items', item.id, 'create', item as unknown as Record<string, unknown>, workspaceId)
+            }
         }
     }
 }
@@ -5318,11 +5335,17 @@ export function ensureExpenseItemsForMonth(workspaceId: string, month: string): 
     return request
 }
 
-export function usePayrollStatuses(workspaceId: string | undefined) {
+export function usePayrollStatuses(workspaceId: string | undefined, month?: string) {
     const isOnline = useNetworkStatus()
     const statuses = useLiveQuery(
-        () => workspaceId ? db.payroll_statuses.where('workspaceId').equals(workspaceId).and(s => !s.isDeleted).toArray() : [],
-        [workspaceId]
+        () => workspaceId
+            ? (month
+                ? db.payroll_statuses.where('[workspaceId+month]').equals([workspaceId, month])
+                : db.payroll_statuses.where('workspaceId').equals(workspaceId))
+                .and(s => !s.isDeleted)
+                .toArray()
+            : [],
+        [workspaceId, month]
     )
 
     useEffect(() => {
@@ -5334,11 +5357,17 @@ export function usePayrollStatuses(workspaceId: string | undefined) {
     return statuses ?? []
 }
 
-export function useDividendStatuses(workspaceId: string | undefined) {
+export function useDividendStatuses(workspaceId: string | undefined, month?: string) {
     const isOnline = useNetworkStatus()
     const statuses = useLiveQuery(
-        () => workspaceId ? db.dividend_statuses.where('workspaceId').equals(workspaceId).and(s => !s.isDeleted).toArray() : [],
-        [workspaceId]
+        () => workspaceId
+            ? (month
+                ? db.dividend_statuses.where('[workspaceId+month]').equals([workspaceId, month])
+                : db.dividend_statuses.where('workspaceId').equals(workspaceId))
+                .and(s => !s.isDeleted)
+                .toArray()
+            : [],
+        [workspaceId, month]
     )
 
     useEffect(() => {
@@ -5383,8 +5412,7 @@ async function upsertBudgetStatus<T extends PayrollStatus | DividendStatus>(
         isLocked: false,
         createdAt: now,
         updatedAt: now,
-        syncStatus: (isOnline() ? 'synced' : 'pending') as any,
-        lastSyncedAt: isOnline() ? now : null,
+        ...getBudgetSyncMetadata(workspaceId, now),
         version: 1,
         isDeleted: false,
         ...data

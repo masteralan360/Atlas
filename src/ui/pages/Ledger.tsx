@@ -2,6 +2,13 @@ import { useDeferredValue, useEffect, useMemo, useState, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { usePaginationBounds, usePaginationState } from '@/hooks/usePaginationState'
 import {
+    getCoreRowModel,
+    getPaginationRowModel,
+    useReactTable,
+    type ColumnDef,
+    type SortingState,
+} from '@tanstack/react-table'
+import {
     ArrowDownLeft,
     ArrowLeftRight,
     ArrowUpRight,
@@ -157,6 +164,11 @@ import { DateRangeBadge } from '@/ui/components/DateRangeBadge'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { useTheme } from '@/ui/components/theme-provider'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
+import {
+    getWorkspaceDataFetchSource,
+    readWorkspaceDataHydration,
+    WORKSPACE_DATA_HYDRATION_EVENT,
+} from '@/workspace/workspaceDataFreshness'
 import { FilterDropdown } from '@/ui/components/FilterDropdown'
 import { LedgerCashSummaryDashboard } from '@/ui/components/ledger/LedgerCashSummaryDashboard'
 import {
@@ -248,6 +260,13 @@ const LEDGER_FRESHNESS_TABLES = [
 
 // Set to true to restore the supplementary Ledger analytics and Gross Surplus widgets.
 const SHOW_LEDGER_ANALYTICS_WIDGETS = false
+const LEDGER_PAGE_SIZE_OPTIONS = [5, 10, 20, 50, 100] as const
+
+function readLedgerPageSizePreference() {
+    if (typeof window === 'undefined') return 50
+    const saved = Number(localStorage.getItem('ledger_page_size'))
+    return LEDGER_PAGE_SIZE_OPTIONS.includes(saved as (typeof LEDGER_PAGE_SIZE_OPTIONS)[number]) ? saved : 50
+}
 
 interface LedgerEntry {
     id: string
@@ -1964,10 +1983,30 @@ export function Ledger() {
     const summaryMode = (workspaceId ? summaryModeByWorkspace[workspaceId] : undefined) ?? persistedSummaryMode
     const [historyEntryId, setHistoryEntryId] = useState<string | null>(null)
     const [pendingScrollEntryId, setPendingScrollEntryId] = useState<string | null>(null)
+    const ledgerFetchSource = getWorkspaceDataFetchSource(features.data_mode)
+    const [isLedgerSourceHydrating, setIsLedgerSourceHydrating] = useState(() => Boolean(
+        workspaceId && readWorkspaceDataHydration(workspaceId, ledgerFetchSource, LEDGER_FRESHNESS_TABLES)?.isLoading
+    ))
+
+    useEffect(() => {
+        if (!workspaceId) {
+            setIsLedgerSourceHydrating(false)
+            return
+        }
+
+        const syncHydrationState = () => {
+            setIsLedgerSourceHydrating(
+                readWorkspaceDataHydration(workspaceId, ledgerFetchSource, LEDGER_FRESHNESS_TABLES)?.isLoading ?? false
+            )
+        }
+        syncHydrationState()
+        window.addEventListener(WORKSPACE_DATA_HYDRATION_EVENT, syncHydrationState)
+        return () => window.removeEventListener(WORKSPACE_DATA_HYDRATION_EVENT, syncHydrationState)
+    }, [ledgerFetchSource, workspaceId])
 
     const pagination = usePaginationState({
         resetOn: [dateRange, customDates.start, customDates.end, filters, summaryDrilldown],
-        initialPageSize: Number(localStorage.getItem('ledger_page_size')) || 50,
+        initialPageSize: readLedgerPageSizePreference(),
     })
 
     useEffect(() => {
@@ -2101,7 +2140,7 @@ export function Ledger() {
         return buildLedgerFinalSettlementIndex(settlementIndex, relationKeyByTransactionId)
     }, [allEntries, paymentTransactionById, settlementIndex])
 
-    const isLoading = sales === undefined
+    const isLoading = sales.isLoading || paymentTransactions.isLoading || rawExchangeTransactions.isLoading
     const [isDateLoading, setIsDateLoading] = useState(false)
     const prevDateBoundsRef = useRef(dateBounds)
 
@@ -2114,10 +2153,10 @@ export function Ledger() {
     }, [dateBounds, dateRange])
 
     useEffect(() => {
-        if (isDateLoading && !isLoading && allEntries.length > 0) {
+        if (isDateLoading && !isLoading) {
             setIsDateLoading(false)
         }
-    }, [isDateLoading, isLoading, allEntries])
+    }, [isDateLoading, isLoading])
 
     const dateScopedEntries = useMemo(
         () => allEntries.filter((entry) => isEntryInDateRange(entry.date, dateRange, customDates)),
@@ -2260,12 +2299,48 @@ export function Ledger() {
         setCurrentPage: pagination.setCurrentPage,
         totalCount: filteredEntries.length,
         pageSize: pagination.pageSize,
-        isLoading: isLoading || isDateLoading,
+        isLoading: isLoading || isDateLoading || isLedgerSourceHydrating,
     })
-    const visibleEntries = useMemo(
-        () => filteredEntries.slice((ledgerPagination.currentPage - 1) * pagination.pageSize, ledgerPagination.currentPage * pagination.pageSize),
-        [filteredEntries, ledgerPagination.currentPage, pagination.pageSize],
-    )
+    const ledgerColumns = useMemo<ColumnDef<LedgerEntry>[]>(() => [
+        { id: 'date', accessorFn: (entry) => entry.date },
+        { id: 'amount', accessorFn: (entry) => entry.amount },
+    ], [])
+    const ledgerSorting = useMemo<SortingState>(() => {
+        switch (filters.sort) {
+            case 'date_asc': return [{ id: 'date', desc: false }]
+            case 'amount_desc': return [{ id: 'amount', desc: true }]
+            case 'amount_asc': return [{ id: 'amount', desc: false }]
+            default: return [{ id: 'date', desc: true }]
+        }
+    }, [filters.sort])
+    const ledgerTable = useReactTable({
+        data: filteredEntries,
+        columns: ledgerColumns,
+        getRowId: (entry) => entry.id,
+        getCoreRowModel: getCoreRowModel(),
+        getPaginationRowModel: getPaginationRowModel(),
+        manualFiltering: true,
+        manualSorting: true,
+        rowCount: filteredEntries.length,
+        state: {
+            globalFilter: filters,
+            sorting: ledgerSorting,
+            pagination: {
+                pageIndex: ledgerPagination.currentPage - 1,
+                pageSize: pagination.pageSize,
+            },
+        },
+        onPaginationChange: (updater) => {
+            const current = {
+                pageIndex: ledgerPagination.currentPage - 1,
+                pageSize: pagination.pageSize,
+            }
+            const next = typeof updater === 'function' ? updater(current) : updater
+            if (next.pageSize !== pagination.pageSize) pagination.setPageSize(next.pageSize)
+            else pagination.setCurrentPage(next.pageIndex + 1)
+        },
+    })
+    const visibleEntries = ledgerTable.getRowModel().rows.map((row) => row.original)
     const visibleIncomingEntries = useMemo(() => visibleEntries.filter((entry) => entry.direction === 'incoming'), [visibleEntries])
     const visibleOutgoingEntries = useMemo(() => visibleEntries.filter((entry) => entry.direction === 'outgoing'), [visibleEntries])
     const visibleOpeningEntries = useMemo(() => visibleEntries.filter((entry) => entry.direction === 'opening'), [visibleEntries])
@@ -4077,8 +4152,9 @@ export function Ledger() {
                             totalCount={filteredEntries.length}
                             pageCount={ledgerPagination.pageCount}
                             pageSize={pagination.pageSize}
-                            onPageChange={pagination.setCurrentPage}
-                            onPageSizeChange={pagination.setPageSize}
+                            onPageChange={(page) => ledgerTable.setPageIndex(page - 1)}
+                            onPageSizeChange={(pageSize) => ledgerTable.setPageSize(pageSize)}
+                            pageSizeOptions={[...LEDGER_PAGE_SIZE_OPTIONS]}
                             className="w-auto"
                         />
                     </div>

@@ -182,8 +182,16 @@ export function applyGeneralLedgerFilters<
         if (filters.sort === 'date_asc') {
             return left.date.localeCompare(right.date) || left.transactionId.localeCompare(right.transactionId)
         }
-        if (filters.sort === 'amount_desc') return right.amount - left.amount || right.date.localeCompare(left.date)
-        if (filters.sort === 'amount_asc') return left.amount - right.amount || right.date.localeCompare(left.date)
+        if (filters.sort === 'amount_desc') {
+            return right.amount - left.amount
+                || right.date.localeCompare(left.date)
+                || right.transactionId.localeCompare(left.transactionId)
+        }
+        if (filters.sort === 'amount_asc') {
+            return left.amount - right.amount
+                || right.date.localeCompare(left.date)
+                || right.transactionId.localeCompare(left.transactionId)
+        }
         return right.date.localeCompare(left.date) || right.transactionId.localeCompare(left.transactionId)
     })
 }
