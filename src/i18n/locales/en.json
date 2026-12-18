@@ -93,6 +93,7 @@
       "delete": "Delete"
     },
     "entities": {
+      "workspaceSqliteExport": "Workspace SQLite export",
       "workspace": "Workspace",
       "atlasStartup": "Atlas startup",
       "product": "Product",
@@ -5530,6 +5531,36 @@
     }
   },
   "settings": {
+    "workspaceSqliteExport": {
+      "changeMode": "Change the data mode in the exported workspace",
+      "modeNote": "This changes the downloaded file only. The live workspace remains unchanged.",
+      "exportMode": "Exported data mode",
+      "mode_cloud": "Cloud",
+      "mode_hybrid": "Hybrid",
+      "mode_local": "Local",
+      "discard": "Discard checkpoint",
+      "limit": "This workspace exceeds the browser export limit. Use Atlas Desktop to download a larger database.",
+      "scope": "Restricted records and deleted partner records may be excluded.",
+      "interrupted": "The connection was interrupted. Download again to resume from the saved checkpoint on this device.",
+      "title": "Download workspace to SQLite",
+      "description": "Download a snapshot of server-confirmed workspace data. External files are excluded.",
+      "security": "The SQLite file contains business data and is unencrypted. Store it securely.",
+      "download": "Download workspace",
+      "last": "Last download: {{date}}",
+      "phase_checking": "Checking pending changes…",
+      "phase_snapshot": "Creating a workspace snapshot…",
+      "phase_downloading": "Downloading workspace data…",
+      "phase_validating": "Validating the SQLite file…",
+      "phase_saving": "Saving the SQLite file…",
+      "count": "{{completed}} of {{total}} records",
+      "pending": "{{count}} local changes need attention before export. Sync or resolve them first.",
+      "omitted": "Some data types are unavailable for this export. The file will list the omissions in its manifest.",
+      "showOmitted": "View unavailable data types",
+      "continue": "Download available data",
+      "failed": "The export could not be completed. Check your connection, permissions and available storage, then try again.",
+      "retry": "Try again",
+      "complete": "The SQLite file was prepared successfully."
+    },
     "title": "Settings",
     "subtitle": "Manage your account and application settings",
     "mutationQueue": {

@@ -45,6 +45,7 @@ import { useTranslation } from 'react-i18next'
 import { Link } from 'wouter'
 import { AdditionalStorefrontsManager } from '@/ui/components/marketplace/AdditionalStorefrontsManager'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
+import { WorkspaceSqliteExportCard } from '@/ui/components/settings/WorkspaceSqliteExportCard'
 import { Coins } from 'lucide-react'
 import type { IQDDisplayPreference, CurrencyCode, UserSelectableClinicalRegistryType } from '@/local-db/models'
 import { Settings as SettingsIcon, Database, Cloud, Trash2, RefreshCw, User, Copy, Check, CreditCard, Globe, Download, Upload, AlertCircle, Printer, Contact, Fingerprint, Store, ExternalLink, Usb, Bluetooth, Camera, CalendarClock, Menu, Table2, Crown, Loader2, PanelLeftOpen, PanelRightOpen, PanelLeftClose, CircleOff, Settings2 } from 'lucide-react'
@@ -3177,6 +3178,10 @@ export function Settings() {
 
 
                 <TabsContent value="workspace" className="space-y-6 mt-0">
+                    {isHybridMode && user?.role === 'admin' && user.workspaceId && (
+                        <WorkspaceSqliteExportCard key={`${user.id}:${user.workspaceId}`} workspaceId={user.workspaceId} userId={user.id}
+                          workspaceName={workspaceName || t('common.workspace')} sync={sync} />
+                    )}
                     {isHybridMode && user?.role === 'admin' && (
                         <Card>
                             <CardHeader>

@@ -19,6 +19,7 @@ mod kurdishtts_website_stt;
 mod android_bluetooth_printer;
 mod auto_scan_printer;
 mod local_mode_sqlite;
+mod workspace_sqlite_export;
 #[cfg(target_os = "windows")]
 mod windows_notifications;
 
@@ -624,6 +625,12 @@ pub fn run() {
             local_mode_sqlite::select_local_mode_sqlite_transaction,
             local_mode_sqlite::commit_local_mode_sqlite_transaction,
             local_mode_sqlite::rollback_local_mode_sqlite_transaction,
+            workspace_sqlite_export::workspace_export_init,
+            workspace_sqlite_export::workspace_export_write,
+            workspace_sqlite_export::workspace_export_resume,
+            workspace_sqlite_export::workspace_export_validate,
+            workspace_sqlite_export::workspace_export_save,
+            workspace_sqlite_export::workspace_export_cleanup,
             kurdishtts_website_stt::atlas_assistant_kurdishtts_website_status,
             kurdishtts_website_stt::atlas_assistant_transcribe_kurdishtts_website,
             #[cfg(all(debug_assertions, target_os = "windows"))]
