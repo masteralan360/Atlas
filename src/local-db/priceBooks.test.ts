@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -91,6 +92,8 @@ function makeProduct(): Product {
         isDeleted: false
     }
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('Price Book local data', () => {
     beforeAll(async () => {

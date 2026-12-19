@@ -4,7 +4,7 @@ import {
     useAgentCommissionMemberships,
     useAgentCommissionPlans,
     useAgents,
-    useBusinessPartners,
+    useBusinessPartnerIdentities,
     useSalesOrderAgentAssignments,
     type Agent,
     type AgentCommissionMembership,
@@ -25,7 +25,7 @@ export interface CommissionAgentDirectoryEntry {
 
 export function useCommissionAgentDirectory(workspaceId?: string) {
     const agents = useAgents(workspaceId)
-    const partners = useBusinessPartners(workspaceId, {
+    const partners = useBusinessPartnerIdentities(workspaceId, {
         roles: ['agent'],
         includeAgentRoles: true
     })

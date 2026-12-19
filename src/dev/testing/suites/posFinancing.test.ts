@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from '@/local-db/productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '@/local-db/database'
@@ -13,6 +14,8 @@ vi.mock('@/auth/supabase', () => {
 })
 
 let checkout: typeof import('@/local-db/posCheckout')
+
+useProductSqliteTestDb(POS_WORKSPACE)
 
 describe('POS financing (independent of Instant POS)', () => {
     beforeAll(async () => {

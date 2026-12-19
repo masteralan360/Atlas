@@ -1,7 +1,7 @@
+import { productRow, useProductRead } from '@/local-db/productSqlite'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertTriangle, ExternalLink, Loader2, PackageCheck, RefreshCw } from 'lucide-react'
-import { useLiveQuery } from 'dexie-react-hooks'
 import { useOptionalAuth } from '@/auth'
 import { db, INVENTORY_TRANSACTIONS_CHANGED_EVENT } from '@/local-db/database'
 import { queryClient } from '@/query/queryClient'
@@ -19,8 +19,8 @@ import { formatStockReservationQuantity, getSellableStockQuantity, type StockRes
 
 function useReservationQuantityFormatter(workspaceId?: string, productId?: string, sellingUnit?: StockReservationSellingUnit) {
   const { t, i18n } = useTranslation()
-  const unit = useLiveQuery(async () => {
-    const product = productId ? await db.products.get(productId) : undefined
+  const unit = useProductRead(workspaceId, 'reservation-unit', async () => {
+    const product = productId ? await productRow(db.products, productId, workspaceId) : undefined
     return product?.workspaceId === workspaceId ? product?.unit : undefined
   }, [workspaceId, productId])
   const unitLabel = (code?: string | null) => code ? t(`products.units.${code}`, { defaultValue: code }) : t('stockReservations.baseUnits')
@@ -141,9 +141,9 @@ export function GlobalStockReservationConflict() {
     window.addEventListener(INVENTORY_TRANSACTIONS_CHANGED_EVENT, refresh)
     return () => window.removeEventListener(INVENTORY_TRANSACTIONS_CHANGED_EVENT, refresh)
   }, [user?.workspaceId])
-  const labels = useLiveQuery(async () => conflict ? {
-    product: (await db.products.get(conflict.productId))?.name,
-    storage: (await db.storages.get(conflict.storageId))?.name,
+  const labels = useProductRead(conflict?.workspaceId, 'reservation-labels', async () => conflict ? {
+    product: (await productRow(db.products, conflict.productId, conflict.workspaceId))?.name,
+    storage: (await productRow(db.storages, conflict.storageId, conflict.workspaceId))?.name,
   } : undefined, [conflict?.productId, conflict?.storageId])
   const format = useReservationQuantityFormatter(conflict?.workspaceId, conflict?.productId)
   return <>

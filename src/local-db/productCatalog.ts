@@ -1,3 +1,9 @@
+import { queryClient } from '@/query/queryClient'
+import { catalogDefaults, catalogScope, readSqliteCatalog, readSqliteProductAutocomplete, type CatalogScope } from './productCatalogSqlite'
+import { localProductQueryOptions, localProductWorkspace, productRowsById, useLocalProductQuery } from './productSqlite'
+import { localOrderWorkspace, scanLocalOrders } from './orderSqlite'
+import { useOrderReadState } from './useOrderReadState'
+import { getCurrentStorageAccess } from './storagePermissions'
 import Dexie from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useEffect, useMemo, useState } from 'react'
@@ -136,6 +142,7 @@ export interface ProductCatalogPageQuery {
   workspaceId?: string
   search: string
   catalogType: 'all' | 'products' | 'services'
+  localScope?: CatalogScope
   categoryIds: string[]
   storageIds: string[]
   stockStorageIds: string[]
@@ -506,7 +513,7 @@ async function readLocalProductAutocompleteSuggestions(
 }
 
 /** Fetches a small typed-search result set without hydrating the product catalog. */
-export async function searchProductAutocompleteSuggestions(
+export function searchProductAutocompleteSuggestions(
   workspaceId: string,
   search: string,
   excludedCategoryIds: readonly string[],
@@ -515,14 +522,53 @@ export async function searchProductAutocompleteSuggestions(
   waitForInventoryCache = false,
   storageScope?: { storageId: string; requirePositiveStock?: boolean },
 ): Promise<ProductAutocompleteSuggestion[]> {
+  const read = (trace?: CrudTraceHandle) => readProductAutocompleteSuggestions(
+    workspaceId, search, excludedCategoryIds, excludedStorageIds, publishPartialResults,
+    waitForInventoryCache, storageScope, trace,
+  )
+  return isCrudDebuggerEnabled() && workspaceId && search.trim().length >= 2
+    ? runCrudOperation({ action: 'read', entityKey: 'product', workspaceId }, read)
+    : read()
+}
+
+async function readProductAutocompleteSuggestions(
+  workspaceId: string,
+  search: string,
+  excludedCategoryIds: readonly string[],
+  excludedStorageIds: readonly string[],
+  publishPartialResults?: (items: ProductAutocompleteSuggestion[], complete?: boolean) => void,
+  waitForInventoryCache = false,
+  storageScope?: { storageId: string; requirePositiveStock?: boolean },
+  trace?: CrudTraceHandle,
+): Promise<ProductAutocompleteSuggestion[]> {
   const normalizedSearch = search.trim().toLocaleLowerCase()
   const storageId = storageScope?.storageId.trim()
   const requirePositiveStock = storageScope?.requirePositiveStock === true
   if (!workspaceId || normalizedSearch.length < 2) return []
+  if (localProductWorkspace(workspaceId)) {
+    const readLocal = async () => {
+      const readPermissions = () => Promise.all([getCurrentStorageAccess(workspaceId), fetchAccessibleServiceIds(workspaceId)])
+      const [access, services] = trace
+        ? await trace.measure('crudDebugger.stages.productAutocompletePermissions', 'application', readPermissions)
+        : await readPermissions()
+      if (access.isReady === false) return []
+      const scope: CatalogScope = {
+        ...catalogScope(access, services), mode: 'autocomplete', storageId, requirePositiveStock, excludedCategoryIds,
+        excludedStorageIds: [...new Set([...access.excludedStorageIds, ...excludedStorageIds])].sort(),
+        isAdmin: access.isAdmin && !excludedStorageIds.length,
+      }
+      return queryClient.fetchQuery(localProductQueryOptions(workspaceId, 'autocomplete-search', { normalizedSearch, scope },
+        async id => {
+          const readSql = () => readSqliteProductAutocomplete(id, normalizedSearch, scope)
+          return trace ? trace.measure('crudDebugger.stages.productAutocompleteSql', 'data', readSql) : readSql()
+        }))
+    }
+    return trace ? trace.measure('crudDebugger.stages.productAutocompleteLocal', 'data', readLocal) : readLocal()
+  }
 
   if (isOnline(workspaceId) && !isLocalWorkspaceMode(workspaceId)) {
     const supabase = getSupabaseClientForTable('products')
-    const response = await runSupabaseAction('products.autocompleteSearch', () => storageId
+    const fetchRemote = () => runSupabaseAction('products.autocompleteSearch', () => storageId
       ? supabase.rpc('search_products_for_autocomplete_in_storage', {
         p_workspace_id: workspaceId,
         p_search: search.trim(),
@@ -539,27 +585,36 @@ export async function searchProductAutocompleteSuggestions(
         p_excluded_storage_ids: [...excludedStorageIds],
         p_limit: 8,
       }))
-    if (response.error) throw normalizeSupabaseActionError(response.error)
-    const result = response.data as { products?: unknown[]; inventory?: unknown[] } | null
-    if (!result || !Array.isArray(result.products)) {
-      throw new Error('The product autocomplete response was invalid.')
-    }
+    const response = trace
+      ? await trace.measure('crudDebugger.stages.productAutocompleteRemote', 'network', fetchRemote)
+      : await fetchRemote()
+    const normalizeResponse = async () => {
+      if (response.error) throw normalizeSupabaseActionError(response.error)
+      const result = response.data as { products?: unknown[]; inventory?: unknown[] } | null
+      if (!result || !Array.isArray(result.products)) {
+        throw new Error('The product autocomplete response was invalid.')
+      }
 
-    const syncedAt = new Date().toISOString()
-    const productRows = result.products as Array<Record<string, unknown>>
-    const familySupportIds = new Set(productRows.flatMap((row) => (
-      row.autocomplete_is_support === true && typeof row.id === 'string' ? [row.id] : []
-    )))
-    const rawProducts = productRows.map((value) => normalizeRemoteProduct(value, workspaceId, syncedAt))
-    const categoryAssignments = await fetchProductCategoryAssignments(workspaceId, rawProducts.map((product) => product.id))
-    const products = attachProductCategoryIds(rawProducts, categoryAssignments)
-    const inventoryRows = (Array.isArray(result.inventory) ? result.inventory : [])
-      .map((value) => normalizeAutocompleteInventory(value, workspaceId, syncedAt))
+      const syncedAt = new Date().toISOString()
+      const productRows = result.products as Array<Record<string, unknown>>
+      const familySupportIds = new Set(productRows.flatMap((row) => (
+        row.autocomplete_is_support === true && typeof row.id === 'string' ? [row.id] : []
+      )))
+      const rawProducts = productRows.map((value) => normalizeRemoteProduct(value, workspaceId, syncedAt))
+      const categoryAssignments = await fetchProductCategoryAssignments(workspaceId, rawProducts.map((product) => product.id))
+      const products = attachProductCategoryIds(rawProducts, categoryAssignments)
+      const inventoryRows = (Array.isArray(result.inventory) ? result.inventory : [])
+        .map((value) => normalizeAutocompleteInventory(value, workspaceId, syncedAt))
 
-    if (products.some((product) => product.workspaceId !== workspaceId || !product.id)
-      || inventoryRows.some((row) => row.workspaceId !== workspaceId || !row.id)) {
-      throw new Error('The product autocomplete returned a record outside the active workspace.')
+      if (products.some((product) => product.workspaceId !== workspaceId || !product.id)
+        || inventoryRows.some((row) => row.workspaceId !== workspaceId || !row.id)) {
+        throw new Error('The product autocomplete returned a record outside the active workspace.')
+      }
+      return { products, inventoryRows, familySupportIds }
     }
+    const { products, inventoryRows, familySupportIds } = trace
+      ? await trace.measure('crudDebugger.stages.productResponse', 'response', normalizeResponse)
+      : await normalizeResponse()
 
     const inventoryCacheFailure: { current: { error: unknown } | null } = { current: null }
     const cacheInventoryPromise = (async () => {
@@ -642,24 +697,27 @@ export async function searchProductAutocompleteSuggestions(
     return mergedProducts.slice(0, 16)
   }
 
-  if (!isOnline(workspaceId)) {
-    await ensureHybridProductCacheHydrated(workspaceId).catch((error) => {
-      console.error('[Products] Could not load the last verified Hybrid product cache:', error)
-    })
+  const readCache = async () => {
+    if (!isOnline(workspaceId)) {
+      await ensureHybridProductCacheHydrated(workspaceId).catch((error) => {
+        console.error('[Products] Could not load the last verified Hybrid product cache:', error)
+      })
+    }
+    const suggestions = await readLocalProductAutocompleteSuggestions(
+      workspaceId,
+      normalizedSearch,
+      excludedCategoryIds,
+      8,
+      false,
+      storageId,
+      requirePositiveStock,
+    )
+    const accessibleServiceIds = await fetchAccessibleServiceIds(workspaceId)
+    return accessibleServiceIds === null
+      ? suggestions
+      : suggestions.filter((product) => !isService(product) || accessibleServiceIds.has(product.id))
   }
-  const suggestions = await readLocalProductAutocompleteSuggestions(
-    workspaceId,
-    normalizedSearch,
-    excludedCategoryIds,
-    8,
-    false,
-    storageId,
-    requirePositiveStock,
-  )
-  const accessibleServiceIds = await fetchAccessibleServiceIds(workspaceId)
-  return accessibleServiceIds === null
-    ? suggestions
-    : suggestions.filter((product) => !isService(product) || accessibleServiceIds.has(product.id))
+  return trace ? trace.measure('crudDebugger.stages.productAutocompleteCache', 'data', readCache) : readCache()
 }
 
 async function readProductCatalogPage(query: ProductCatalogPageQuery, trace?: CrudTraceHandle): Promise<ProductCatalogPage> {
@@ -847,6 +905,12 @@ async function loadProductCatalogPage(query: ProductCatalogPageQuery, trace?: Cr
 export function fetchProductCatalogPage(query: ProductCatalogPageQuery): Promise<ProductCatalogPage> {
   if (!query.workspaceId) return loadProductCatalogPage(query)
 
+  if (localProductWorkspace(query.workspaceId)) {
+    if (query.localScope) return readSqliteCatalog(query, query.localScope)
+    return Promise.all([getCurrentStorageAccess(query.workspaceId), fetchAccessibleServiceIds(query.workspaceId)])
+      .then(([access, ids]) => access.isReady === false ? EMPTY_PAGE : readSqliteCatalog(query, catalogScope(access, ids)))
+  }
+
   // StrictMode can replay the catalog effect in development. Share the active
   // request for the same page so the replay does not issue another RPC. Keep
   // refreshKey in the key so an explicit refresh can supersede an older read.
@@ -919,6 +983,10 @@ export async function fetchAllProductCatalogMatchesWithInventory(
 }
 
 export function useProductCatalogPage(query: ProductCatalogPageQuery) {
+  const local = localProductWorkspace(query.workspaceId)
+  const { enabled, refreshKey: _refreshKey, ...criteria } = query
+  const sqlitePage = useLocalProductQuery(query.workspaceId, 'catalog', criteria,
+    () => fetchProductCatalogPage(query), !!enabled)
   const [page, setPage] = useState<ProductCatalogPage>(EMPTY_PAGE)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<unknown>(null)
@@ -927,7 +995,7 @@ export function useProductCatalogPage(query: ProductCatalogPageQuery) {
   const request = useMemo(() => JSON.parse(queryKey) as ProductCatalogPageQuery, [queryKey])
 
   useEffect(() => {
-    if (!request.enabled || !request.workspaceId) {
+    if (local || !request.enabled || !request.workspaceId) {
       setIsLoading(false)
       setError(null)
       return
@@ -954,8 +1022,12 @@ export function useProductCatalogPage(query: ProductCatalogPageQuery) {
       cancelled = true
     }
     // request is stable across renders with the same serialized query.
-  }, [queryKey, request])
+  }, [queryKey, request, local])
 
+  if (local) return {
+    ...(sqlitePage.data ?? EMPTY_PAGE), error: sqlitePage.error, isLoading: !!enabled && sqlitePage.isPending,
+    isReady: sqlitePage.isSuccess,
+  }
   return { ...page, isLoading, error, isReady: loadedQueryKey === queryKey }
 }
 
@@ -977,28 +1049,30 @@ export function useLocalReservedProductIds(
     [excludedStorageIdsKey]
   )
 
-  return useLiveQuery(async () => {
+  const result = useOrderReadState<ReadonlySet<string>>(workspaceId, 'reserved-product-ids', async () => {
     if (!enabled || !workspaceId) return EMPTY_RESERVED_PRODUCT_IDS
 
     const candidateProductIds = new Set<string>()
-    await db.sales_orders
-      .where('[workspaceId+status]')
-      .equals([workspaceId, 'pending'])
-      .each((order) => {
+    const collect = (order: import('./models').SalesOrder) => {
         if (order.isDeleted) return
         for (const item of order.items ?? []) {
           const storageId = item.storageId || order.sourceStorageId
           if (!storageId || (!isAdmin && excludedStorageIdSet.has(storageId))) continue
           if (item.productId && getOrderLineInventoryQuantity(item) > 0) candidateProductIds.add(item.productId)
         }
-      })
+    }
+    if (localOrderWorkspace(workspaceId)) {
+      for await (const order of scanLocalOrders('sales_orders', workspaceId, undefined, undefined, undefined,
+        { workspaceId, orderType: 'sales', status: 'pending', page: 1, pageSize: 250 })) collect(order as import('./models').SalesOrder)
+    } else await db.sales_orders.where('[workspaceId+status]').equals([workspaceId, 'pending']).each(collect)
     if (candidateProductIds.size === 0) return EMPTY_RESERVED_PRODUCT_IDS
 
-    const products = await db.products.bulkGet(Array.from(candidateProductIds))
+    const products = await productRowsById(db.products, Array.from(candidateProductIds), workspaceId)
     return new Set(products
       .filter((product) => product?.workspaceId === workspaceId && !product.isDeleted && !isService(product))
       .map((product) => product!.id))
-  }, [enabled, excludedStorageIdSet, isAdmin, workspaceId], EMPTY_RESERVED_PRODUCT_IDS)
+  }, [enabled, excludedStorageIdsKey, isAdmin, workspaceId])
+  return result.data ?? EMPTY_RESERVED_PRODUCT_IDS
 }
 
 export function useServicesCatalogPage(
@@ -1021,15 +1095,22 @@ export function useServicesCatalogPage(
     [categoryKey]
   )
 
+  const local = localProductWorkspace(request.workspaceId)
+  const serviceScope: CatalogScope = { mode: 'services', isAdmin: true, excludedStorageIds: [],
+    serviceIds: serviceAccess.ids ? [...serviceAccess.ids].sort() : null }
+  const sqlitePage = useLocalProductQuery(request.workspaceId, 'services', {
+    search: request.search, page: request.page, pageSize: request.pageSize, serviceScope,
+  }, id => readSqliteCatalog({ ...catalogDefaults(id), catalogType: 'services',
+    search: request.search, page: request.page, pageSize: request.pageSize }, serviceScope), serviceAccess.isReady)
   const localPage = useLiveQuery(
-    () => request.enabled || !serviceAccess.isReady
+    () => local || request.enabled || !serviceAccess.isReady
       ? undefined
       : readLocalServicesPage(request, categoryNameById, serviceAccess.ids),
     [queryKey, categoryKey, serviceAccess.ids, serviceAccess.isReady]
   )
 
   useEffect(() => {
-    if (!request.enabled || !request.workspaceId) {
+    if (local || !request.enabled || !request.workspaceId) {
       setIsLoading(false)
       setError(null)
       return
@@ -1058,8 +1139,13 @@ export function useServicesCatalogPage(
     return () => {
       cancelled = true
     }
-  }, [queryKey, request])
+  }, [queryKey, request, local])
 
+  if (local) return {
+    services: sqlitePage.data?.products ?? [], totalCount: sqlitePage.data?.totalCount ?? 0,
+    pageCount: sqlitePage.data?.pageCount ?? 1, isLoading: sqlitePage.isPending, error: sqlitePage.error,
+    isReady: sqlitePage.isSuccess,
+  }
   const remoteIsReady = settledQueryKey === queryKey
   if (request.enabled) {
     return {

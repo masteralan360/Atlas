@@ -20,7 +20,7 @@ import {
     useRealEstateTransaction,
     useRealEstateTransactions,
     usePaymentTransactions,
-    useBusinessPartners,
+    useBusinessPartnerIdentities,
     useWorkspaceContacts,
 } from '@/local-db'
 import { fetchCachedCustomTemplates } from '@/lib/cachedCustomTemplates'
@@ -492,7 +492,7 @@ function RealEstateDetails({
     const transaction = useRealEstateTransaction(transactionId)
     const installments = useRealEstateInstallments(transactionId, transaction?.workspaceId)
     const payments = useRealEstatePayments(transactionId, transaction?.workspaceId)
-    const businessPartners = useBusinessPartners(transaction?.workspaceId, { includeRealEstateRoles: true })
+    const businessPartners = useBusinessPartnerIdentities(transaction?.workspaceId, { includeRealEstateRoles: true })
     const workspaceContacts = useWorkspaceContacts(transaction?.workspaceId)
     const commissionTransactions = usePaymentTransactions(transaction?.workspaceId, {
         sourceModule: 'real_estate',

@@ -1,3 +1,5 @@
+import { readOrderForOperation } from './orderSqlite'
+import { productRow, productRows, productRowsById } from './productSqlite'
 import { awaitStockDependency } from './offlineStockContext'
 import { currentStockOperation, usesLocalStockExecution } from './offlineStockContext'
 import { useEffect, useMemo } from 'react'
@@ -1309,7 +1311,8 @@ async function applySalesAccountAgentStatementCredits(
   if (candidatePartnerIds.size === 0) return obligations
 
   const [rawPartners, agents, loanPayments, orderReturns, orderReturnItems, commissionEntries, productCommissionEntries, installmentSales, settlementOperations] = await Promise.all([
-    db.business_partners.where('workspaceId').equals(workspaceId).toArray(),
+    productRowsById(db.business_partners, [...candidatePartnerIds], workspaceId)
+      .then(rows => rows.filter((row): row is NonNullable<typeof row> => Boolean(row))),
     db.agents.where('workspaceId').equals(workspaceId).toArray(),
     db.loan_payments.where('workspaceId').equals(workspaceId).toArray(),
     db.order_returns.where('workspaceId').equals(workspaceId).toArray(),
@@ -1891,7 +1894,7 @@ export async function appendPaymentTransaction(
       : undefined
     const metadataOrderId = getMetadataString(input.metadata, 'orderId')
     const orderId = linkedEntry?.orderId ?? metadataOrderId
-    const order = orderId ? await db.sales_orders.get(orderId) : undefined
+    const order = orderId ? await readOrderForOperation('sales_orders', orderId) : undefined
 
     if (
       (linkedEntry && isTrackedCommissionEntry(linkedEntry))
@@ -2770,7 +2773,7 @@ async function recordDirectTransactionInternal(workspaceId: string, input: Recor
     if (!await canAccessBusinessPartnerInLocalCache(workspaceId, businessPartnerId)) {
       throw new Error('Business partner not found')
     }
-    let partner = await db.business_partners.get(businessPartnerId)
+    let partner = await productRow(db.business_partners, businessPartnerId, workspaceId)
     if (!partner || partner.isDeleted || partner.mergedIntoBusinessPartnerId) {
       throw new Error('Business partner not found')
     }
@@ -2856,7 +2859,7 @@ async function resolveSettlementPartner(workspaceId: string, partnerId: string) 
   if (!await canAccessBusinessPartnerInLocalCache(workspaceId, partnerId)) {
     throw new Error('Business partner not found')
   }
-  const partner = await db.business_partners.get(partnerId)
+  const partner = await productRow(db.business_partners, partnerId, workspaceId)
   if (!partner || partner.isDeleted || partner.mergedIntoBusinessPartnerId || partner.workspaceId !== workspaceId) {
     throw new Error('Business partner not found')
   }
@@ -2883,7 +2886,8 @@ export async function buildAgentCommissionObligations(
 ): Promise<PaymentObligation[]> {
   const [agents, rawPartners, entries, orders, assignments] = await Promise.all([
     db.agents.where('workspaceId').equals(workspaceId).toArray(),
-    db.business_partners.where('workspaceId').equals(workspaceId).toArray(),
+    productRows(db.business_partners, workspaceId, { isDeleted: false },
+      () => db.business_partners.where('workspaceId').equals(workspaceId).toArray()),
     db.agent_commission_entries.where('workspaceId').equals(workspaceId).toArray(),
     db.sales_orders.where('workspaceId').equals(workspaceId).toArray(),
     db.sales_order_agent_assignments.where('workspaceId').equals(workspaceId).toArray()

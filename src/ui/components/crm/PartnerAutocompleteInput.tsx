@@ -11,6 +11,8 @@ import { Input } from '@/ui/components/input'
 import { cn } from '@/lib/utils'
 import { AutocompletePopover } from '@/ui/components/AutocompletePopover'
 import { useDebouncedAutocompleteSearch } from '@/ui/components/useDebouncedAutocompleteSearch'
+import { useLocalAutocompleteSearch } from '@/ui/components/useLocalAutocompleteSearch'
+import { isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { activatePartnerCreation, canDisplayPartnerAutocompleteResults, type PartnerAutocompleteAddPartnerConfig } from './partnerAutocompleteAddPartner'
 import { PartnerCreationTrigger } from './PartnerCreationTrigger'
 
@@ -30,6 +32,7 @@ interface PartnerAutocompleteInputProps {
     id?: string
     /** Optional scoped source; default partner searches are unchanged. */
     searchProvider?: (search: string) => Promise<BusinessPartner[]>
+    localSearchScopeKey?: unknown
     value: string
     onChange: (value: string) => void
     onSelectPartner: (partner: BusinessPartner) => void
@@ -55,6 +58,7 @@ interface PartnerAutocompleteInputProps {
 export function PartnerAutocompleteInput({
     id,
     searchProvider,
+    localSearchScopeKey,
     value,
     onChange,
     onSelectPartner,
@@ -146,19 +150,23 @@ export function PartnerAutocompleteInput({
             publishPartialResults,
         )
     ), [searchProvider, searchConstraints, searchOptions, viewer, workspaceId])
-    const remoteSearch = useDebouncedAutocompleteSearch(
+    const local = isStrictLocalWorkspaceMode(workspaceId)
+    const searchEnabled = canDisplayPartnerAutocompleteResults(isFocused, justSelected, Boolean(addPartner?.active))
+        && Boolean(workspaceId) && !groupVisibility.isLoading && !groupVisibility.error
+    const remoteResult = useDebouncedAutocompleteSearch(
         query,
-        canDisplayPartnerAutocompleteResults(isFocused, justSelected, Boolean(addPartner?.active))
-            && Boolean(workspaceId)
-            && !groupVisibility.isLoading,
+        !local && searchEnabled,
         searchPartners,
         250,
         3,
         JSON.stringify([groupVisibility.scopeKey, searchOptions, searchConstraints]),
     )
+    const localResult = useLocalAutocompleteSearch(workspaceId, 'partners', query, local && searchEnabled,
+        [groupVisibility.scopeKey, searchOptions, searchConstraints, localSearchScopeKey], searchPartners, 250, 3)
+    const remoteSearch = local ? localResult : remoteResult
     const partners = remoteSearch.items
     const isSearchLoading = remoteSearch.isLoading || (groupVisibility.isLoading && isFocused && query.length >= 3)
-    const searchError = remoteSearch.error
+    const searchError = remoteSearch.error || groupVisibility.error
 
     const filtered = useMemo(() => {
         const eligiblePartners = partners
@@ -199,15 +207,15 @@ export function PartnerAutocompleteInput({
     )
 
     const handleSelect = useCallback((partner: BusinessPartner) => {
-        if (groupVisibility.isLoading || (groupVisibility.visiblePartnerIds !== null && !groupVisibility.visiblePartnerIds.has(partner.id))) return
-        void cacheBusinessPartnerAutocompleteSelection(partner).catch((error) => {
+        if (groupVisibility.isLoading || groupVisibility.error || (groupVisibility.visiblePartnerIds !== null && !groupVisibility.visiblePartnerIds.has(partner.id))) return
+        if (!local) void cacheBusinessPartnerAutocompleteSelection(partner).catch((error) => {
             console.error('[BusinessPartners] Failed to cache selected autocomplete result:', error)
         })
         setJustSelected(true)
         setIsFocused(false)
         onChange(partner.partnerName)
         onSelectPartner(partner)
-    }, [groupVisibility.isLoading, groupVisibility.visiblePartnerIds, onChange, onSelectPartner])
+    }, [local, groupVisibility.isLoading, groupVisibility.error, groupVisibility.visiblePartnerIds, onChange, onSelectPartner])
 
     const handleSelectAdditionalOption = useCallback((option: PartnerAutocompleteAdditionalOption) => {
         setJustSelected(true)

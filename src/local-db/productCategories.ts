@@ -1,4 +1,4 @@
-import { useLiveQuery } from 'dexie-react-hooks'
+import { productRowsById, productRow, productRows, useProductRead } from '@/local-db/productSqlite'
 
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
 import { normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
@@ -56,27 +56,30 @@ export async function getProductCategoryAssignments(
 ) {
   if (productIds && productIds.length === 0) return []
   const rows = productIds
-    ? await db.product_categories
+    ? await productRows(db.product_categories, workspaceId, { productId: productIds, isDeleted: false },
+        () => db.product_categories
       .where('[workspaceId+productId]')
       .anyOf(productIds.map((productId) => [workspaceId, productId]))
       .and((row) => !row.isDeleted)
-      .toArray()
-    : await db.product_categories
+      .toArray())
+    : await productRows(db.product_categories, workspaceId, { isDeleted: false },
+        () => db.product_categories
       .where('workspaceId')
       .equals(workspaceId)
       .and((row) => !row.isDeleted)
-      .toArray()
+      .toArray())
   return rows
 }
 
 export function useProductCategoryAssignments(workspaceId: string | undefined) {
-  const assignments = useLiveQuery(
+  const assignments = useProductRead(workspaceId, 'categories-by-product',
     () => workspaceId
-      ? db.product_categories
+      ? productRows(db.product_categories, workspaceId, { isDeleted: false },
+          () => db.product_categories
         .where('workspaceId')
         .equals(workspaceId)
         .and((row) => !row.isDeleted)
-        .toArray()
+        .toArray())
       : [],
     [workspaceId],
   )
@@ -89,7 +92,7 @@ export async function assertProductCategoryIdsAvailable(
 ) {
   const categoryIds = [...new Set(requestedCategoryIds.filter(Boolean))]
   if (categoryIds.length === 0) return
-  const categories = await db.categories.bulkGet(categoryIds)
+  const categories = await productRowsById(db.categories, categoryIds, workspaceId)
   const activeIds = new Set(categories
     .filter((category) => category?.workspaceId === workspaceId && !category.isDeleted)
     .map((category) => category!.id))
@@ -173,7 +176,7 @@ export async function replaceProductCategoryAssignments(
   productId: string,
   requestedCategoryIds: readonly string[],
 ) {
-  const product = await db.products.get(productId)
+  const product = await productRow(db.products, productId, workspaceId)
   if (!product || product.workspaceId !== workspaceId || product.isDeleted) {
     throw new Error(i18n.t('products.form.productUnavailable'))
   }
@@ -196,10 +199,11 @@ export async function replaceProductCategoryAssignments(
     if (error) throw normalizeSupabaseActionError(error)
   }
 
-  const currentRows = await db.product_categories
+  const currentRows = await productRows(db.product_categories, workspaceId, { productId },
+      () => db.product_categories
     .where('[workspaceId+productId]')
     .equals([workspaceId, productId])
-    .toArray()
+    .toArray())
   const currentByCategoryId = new Map(currentRows.map((row) => [row.categoryId, row]))
   const desiredIds = new Set(categoryIds)
   const updates: ProductCategoryAssignment[] = []

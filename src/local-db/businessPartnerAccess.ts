@@ -1,6 +1,8 @@
 import { db } from './database'
 import { getActiveBusinessUserId, getActiveBusinessUserRole, hasBusinessPartnerGroupPrivacyAccess } from '@/lib/network'
 import { getVisibleBusinessPartnerIdsByGroup } from '@/lib/businessPartnerGroupPrivacy'
+import { productRow, productRowsById, localProductWorkspace } from './productSqlite'
+import { readBusinessPartnerGroupVisibility } from './businessPartnerGroups'
 
 import type { BusinessPartner, BusinessPartnerRole } from './models'
 
@@ -19,7 +21,7 @@ export async function canAccessBusinessPartnerInLocalCache(
         return true
     }
 
-    const partner = await db.business_partners.get(businessPartnerId)
+    const partner = await productRow(db.business_partners, businessPartnerId, workspaceId)
     const validPartner = Boolean(
         partner
         && !partner.isDeleted
@@ -39,6 +41,10 @@ export async function filterBusinessPartnersByGroupPrivacy(
         userId: getActiveBusinessUserId(),
         role: getActiveBusinessUserRole(workspaceId),
         featureEnabled: true
+    }
+    if (localProductWorkspace(workspaceId)) {
+        const ids = await readBusinessPartnerGroupVisibility(workspaceId, viewer)
+        return ids === null ? [...partners] : partners.filter(partner => ids.has(partner.id))
     }
     const [groups, memberships, assignments] = await Promise.all([
         db.business_partner_groups.where('workspaceId').equals(workspaceId).toArray(),
@@ -62,7 +68,7 @@ export async function getAccessibleBusinessPartnerIdsInLocalCache(
     const ids = [...new Set(businessPartnerIds.filter((id): id is string => Boolean(id)))]
     if (ids.length === 0) return new Set()
 
-    const partners = (await db.business_partners.bulkGet(ids)).filter((partner): partner is BusinessPartner => Boolean(
+    const partners = (await productRowsById(db.business_partners, ids, workspaceId)).filter((partner): partner is BusinessPartner => Boolean(
         partner
         && !partner.isDeleted
         && partner.workspaceId === workspaceId
@@ -81,8 +87,10 @@ export async function getAccessibleBusinessPartnerFacetIdsInLocalCache(
     const ids = [...new Set(facetIds.filter((id): id is string => Boolean(id)))]
     if (ids.length === 0) return new Set()
 
-    const table = scope === 'supplier' ? db.suppliers : db.customers
-    const facets = (await table.bulkGet(ids)).filter((facet): facet is NonNullable<typeof facet> => Boolean(
+    const rows = scope === 'supplier'
+        ? await productRowsById(db.suppliers, ids, workspaceId)
+        : await productRowsById(db.customers, ids, workspaceId)
+    const facets = rows.filter((facet): facet is NonNullable<typeof facet> => Boolean(
         facet
         && !facet.isDeleted
         && facet.workspaceId === workspaceId
@@ -97,6 +105,12 @@ export async function getAccessibleBusinessPartnerFacetIdsInLocalCache(
 
 async function canViewBusinessPartnerByGroupPrivacy(workspaceId: string, partner: BusinessPartner) {
     if (!hasBusinessPartnerGroupPrivacyAccess(workspaceId)) return true
+    if (localProductWorkspace(workspaceId)) {
+        const ids = await readBusinessPartnerGroupVisibility(workspaceId, {
+            userId: getActiveBusinessUserId(), role: getActiveBusinessUserRole(workspaceId), featureEnabled: true,
+        })
+        return ids === null || ids.has(partner.id)
+    }
     const [groups, memberships, assignments] = await Promise.all([
         db.business_partner_groups.where('workspaceId').equals(workspaceId).toArray(),
         db.business_partner_group_users.where('workspaceId').equals(workspaceId).toArray(),
@@ -120,8 +134,8 @@ export async function canAccessBusinessPartnerFacetInLocalCache(
     }
 
     const facet = scope === 'supplier'
-        ? await db.suppliers.get(facetId)
-        : await db.customers.get(facetId)
+        ? await productRow(db.suppliers, facetId, workspaceId)
+        : await productRow(db.customers, facetId, workspaceId)
     if (!facet || facet.isDeleted || facet.workspaceId !== workspaceId) {
         return false
     }

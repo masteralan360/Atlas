@@ -1,3 +1,4 @@
+import { useLocalProductMatches } from '@/local-db/productSelectionSqlite'
 import { StockReservationInfo } from '@/ui/components/inventory/StockReservationInfo'
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { ChevronDown, LayoutGrid, Package, Search, Warehouse } from 'lucide-react'
@@ -179,7 +180,11 @@ export function ProductsViewModal({
         [filterProducts, open, selectableProducts, selectedStorageId]
     )
 
+    const localMatches = useLocalProductMatches(user?.workspaceId, storageProducts, {
+        search, includeDescription: true
+    }, open)
     const visibleProducts = useMemo(() => {
+        if (localMatches) return localMatches
         if (!open) return []
         const query = search.trim().toLocaleLowerCase()
 
@@ -190,7 +195,7 @@ export function ProductsViewModal({
             || product.sku?.toLocaleLowerCase().includes(query)
             || product.description?.toLocaleLowerCase().includes(query)
         )
-    }, [open, search, storageProducts])
+    }, [localMatches, open, search, storageProducts])
 
     const getStockSources = (product: Product) => {
         const productStock = getProductStockOption?.(product, selectedStorageId)

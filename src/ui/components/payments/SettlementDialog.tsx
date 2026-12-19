@@ -2,7 +2,7 @@ import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Loader2, X } from 'lucide-react'
 
-import { type BusinessPartner, type PaymentObligation, type WorkspacePaymentMethod, useBusinessPartners } from '@/local-db'
+import { type BusinessPartner, type PaymentObligation, type WorkspacePaymentMethod, useBusinessPartnerIdentities } from '@/local-db'
 import { formatCurrency, formatDate, formatLocalDateTimeValue, formatNumericInput, generateId, parseFormattedNumber, parseLocalDateTimeValue, sanitizeNumericInput } from '@/lib/utils'
 import { getPaymentMethodLabel, LOAN_ADJUSTMENT_PAYMENT_METHOD, STANDARD_PAYMENT_METHODS } from '@/lib/paymentMethods'
 import { Input } from '@/ui/components/input'
@@ -83,7 +83,7 @@ export function SettlementDialog({
         || obligation?.sourceType === 'clinical_appointment'
         || obligation?.sourceType === 'agent_commission_payout'
         || obligation?.sourceType === 'agent_commission_recovery'
-    const businessPartners = useBusinessPartners(showsCounterpartyPicker ? obligation?.workspaceId : undefined, { includeRealEstateRoles: true })
+    const businessPartners = useBusinessPartnerIdentities(showsCounterpartyPicker ? obligation?.workspaceId : undefined, { includeRealEstateRoles: true })
 
     const businessPartnerById = useMemo(() => new Map((businessPartners ?? []).map((partner) => [partner.id, partner])), [businessPartners])
     const defaultBusinessPartnerId = getMetadataString(obligation?.metadata, 'businessPartnerId')

@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { useLocation } from 'wouter'
 import { useAuth } from '@/auth'
 import { Sale } from '@/types'
-import { applySalesOrderReturnQuantities, useCategories, useProducts, useSales, useSalesOrderReturnItemsForWorkspace, useSalesOrders, useStorages, useExchangeTransactions, usePaymentTransactions, useClinicalAppointments, useActivityTransactions, useActivityTransactionLinesForWorkspace, useWorkspaceUsers, useBusinessPartners, useAgents, useRentalContracts, useRentalVehicles, useExpenseItemsForWorkspace } from '@/local-db'
+import { applySalesOrderReturnQuantities, useCategories, useProducts, useSales, useSalesOrderReturnItemsForWorkspace, useSalesOrders, useStorages, useExchangeTransactions, usePaymentTransactions, useClinicalAppointments, useActivityTransactions, useActivityTransactionLinesForWorkspace, useWorkspaceUsers, useBusinessPartnerIdentities, useAgents, useRentalContracts, useRentalVehicles, useExpenseItemsForWorkspace } from '@/local-db'
 import { formatCurrency, formatDateTime, formatDate, formatTime } from '@/lib/utils'
 import { buildRevenueSourceSales } from '@/lib/revenueSourceSales'
 import { isActiveSale } from '@/lib/saleArchiving'
@@ -633,7 +633,7 @@ export function Revenue() {
     const rawSalesOrders = useSalesOrders(user?.workspaceId, dateBounds.startDate, dateBounds.endDate)
     const salesOrderReturnItems = useSalesOrderReturnItemsForWorkspace(user?.workspaceId)
 
-    const businessPartners = useBusinessPartners(user?.workspaceId, {
+    const businessPartners = useBusinessPartnerIdentities(user?.workspaceId, {
         includeRealEstateRoles: true,
         includeAgentRoles: true,
     })

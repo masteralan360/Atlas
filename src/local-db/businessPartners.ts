@@ -1,3 +1,6 @@
+import { localProductWorkspace, productRow, productRowsById, useProductReadState, productRows, ProductSql, productSource, selectProductSql, productPayload } from '@/local-db/productSqlite'
+import { localOrderWorkspace, scanLocalOrders } from './orderSqlite'
+import { readSqlitePartnerSearch } from './autocompleteSqlite'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -24,10 +27,11 @@ import { assignNewBusinessPartnerToCreatorGroups, readBusinessPartnerGroupVisibi
 import { getVisibleBusinessPartnerIdsByGroup, type BusinessPartnerGroupPrivacyViewer } from '@/lib/businessPartnerGroupPrivacy'
 import { useAuth } from '@/auth/AuthContext'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
-import { getActiveBusinessUserId, getActiveBusinessUserRole, hasBusinessPartnerGroupPrivacyAccess } from '@/lib/network'
+import { getActiveBusinessUserId, getActiveBusinessUserRole, getActiveBusinessWorkspaceId, hasBusinessPartnerGroupPrivacyAccess } from '@/lib/network'
 import { getSchemaMismatchError, getSyncIntegrityError } from '@/sync/syncErrors'
 
 import { db } from './database'
+import { PartnerLocalWrites, type PartnerReadTable } from './partnerLocalWrites'
 import { serializePartnerSummaryRefresh } from './partnerSummaryRefresh'
 import { invalidatePartnerSummaries, stripPartnerSummaryFields } from './partnerSummaryState'
 import { toLiveCollection, useLiveCollection } from './liveCollection'
@@ -53,6 +57,8 @@ import type {
   Customer,
   Inventory,
   Loan,
+  InstallmentSale,
+  PaymentTransaction,
   Product,
   PurchaseOrder,
   SalesOrder,
@@ -62,6 +68,16 @@ import type {
 import { supportsSalesAgentWorkflows, isRealEstateBusinessPartnerRole } from './models'
 
 type PartnerTableName = 'business_partners' | 'customers' | 'suppliers' | 'agents' | 'agent_types' | 'agent_excluded_categories'
+type PartnerEntity = { id: string; workspaceId: string; version: number }
+
+async function putPartnerRow<T extends PartnerEntity>(table: PartnerReadTable<T>, row: NoInfer<T>, writes?: PartnerLocalWrites) {
+  if (writes) writes.put(table, row)
+  else await db.table<T, string>(table.name).put(row)
+}
+
+function readPartnerRow<T extends PartnerEntity>(table: PartnerReadTable<T>, id: string, workspaceId: string, writes?: PartnerLocalWrites) {
+  return writes ? writes.get(table, id) : productRow(table, id, workspaceId)
+}
 type PartnerFacetType = 'customer' | 'supplier'
 type SyncEntity = { id: string; version: number } & Record<string, unknown>
 type PartnerFilterOptions = {
@@ -159,6 +175,8 @@ function shouldUseCloudBusinessData(workspaceId?: string | null) {
 
 function invalidateBusinessPartnerDirectory(workspaceId?: string | null) {
   if (!workspaceId) return
+  // Local SQLite commits notify the shared query cache after the transaction.
+  if (localProductWorkspace(workspaceId)) return
   void appQueryClient.invalidateQueries({
     queryKey: queryKeys.businessPartners.all(workspaceId),
   })
@@ -462,11 +480,11 @@ async function syncSoftDelete(
   }
 }
 
-async function retireSupplierFacet(partner: BusinessPartner, timestamp: string, trace?: CrudTraceHandle) {
+async function retireSupplierFacet(partner: BusinessPartner, timestamp: string, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
   const supplierId = partner.supplierFacetId
   if (!supplierId) return
 
-  const supplier = await db.suppliers.get(supplierId)
+  const supplier = await productRow(db.suppliers, supplierId, partner.workspaceId)
   if (supplier && !supplier.isDeleted) {
     const retiredSupplier = {
       ...supplier,
@@ -475,7 +493,9 @@ async function retireSupplierFacet(partner: BusinessPartner, timestamp: string, 
       version: supplier.version + 1,
       ...getSyncMetadata(partner.workspaceId, timestamp)
     }
-    if (trace) {
+    if (writes) {
+      await putPartnerRow(db.suppliers, retiredSupplier, writes)
+    } else if (trace) {
       await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.suppliers.put(retiredSupplier), 'crudDebugger.details.dexiePersistence')
     } else {
       await db.suppliers.put(retiredSupplier)
@@ -485,6 +505,7 @@ async function retireSupplierFacet(partner: BusinessPartner, timestamp: string, 
   // A failed update from an older client must not replay after the supplier
   // facet is retired. Replacing it with a tombstone also repairs stale role
   // changes that have already reached the server.
+  if (localProductWorkspace(partner.workspaceId)) return
   await removeOfflineMutationsForEntityIds('suppliers', [supplierId])
   await syncSoftDelete('suppliers', supplierId, partner.workspaceId, {
     businessPartnerId: partner.id
@@ -603,12 +624,36 @@ function partnerToSupplier(partner: BusinessPartner): Supplier {
   }
 }
 
-async function getPartnerByAnyId(id: string) {
+async function getPartnerByAnyId(id: string, requestedWorkspaceId?: string) {
   const normalizePartner = (partner: BusinessPartner | undefined) => {
     if (!partner) return undefined
     return normalizeRuntimePartnerName(partner)
   }
 
+  // The cache may provide a workspace hint before the active workspace is set.
+  // Once Local is known, resolve every identity and facet from SQLite.
+  const activeWorkspaceId = requestedWorkspaceId ?? getActiveBusinessWorkspaceId()
+  const hint = activeWorkspaceId ? undefined
+    : (await db.business_partners.get(id))?.workspaceId
+      ?? (await db.customers.get(id))?.workspaceId
+      ?? (await db.suppliers.get(id))?.workspaceId
+      ?? (await db.agents.get(id))?.workspaceId
+  const workspaceId = activeWorkspaceId ?? hint
+  if (workspaceId && localProductWorkspace(workspaceId)) {
+    const direct = await productRow(db.business_partners, id, workspaceId)
+    if (direct && !direct.isDeleted) return normalizePartner(direct)
+    const facets = await Promise.all([
+      productRow(db.customers, id, workspaceId),
+      productRow(db.suppliers, id, workspaceId),
+      productRow(db.agents, id, workspaceId),
+    ])
+    for (const facet of facets) {
+      if (!facet?.businessPartnerId || facet.isDeleted) continue
+      const partner = await productRow(db.business_partners, facet.businessPartnerId, workspaceId)
+      if (partner && !partner.isDeleted) return normalizePartner(partner)
+    }
+    return undefined
+  }
   const direct = await db.business_partners.get(id)
   if (direct && !direct.isDeleted) {
     return normalizePartner(direct)
@@ -641,8 +686,8 @@ async function getPartnerByAnyId(id: string) {
   return undefined
 }
 
-export async function getBusinessPartnerByAnyId(id: string) {
-  const partner = await getPartnerByAnyId(id)
+export async function getBusinessPartnerByAnyId(id: string, workspaceId?: string) {
+  const partner = await getPartnerByAnyId(id, workspaceId)
   if (!partner || !hasBusinessPartnerGroupPrivacyAccess(partner.workspaceId)) return partner
   const viewer: BusinessPartnerGroupPrivacyViewer = {
     userId: getActiveBusinessUserId(),
@@ -652,8 +697,10 @@ export async function getBusinessPartnerByAnyId(id: string) {
   return await canViewPartnerForGroupPrivacy(partner, viewer) ? partner : undefined
 }
 
-async function syncCustomerFacet(customer: Customer, trace?: CrudTraceHandle) {
-  if (trace) {
+async function syncCustomerFacet(customer: Customer, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
+  if (writes) {
+    await putPartnerRow(db.customers, customer, writes)
+  } else if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.customers.put(customer), 'crudDebugger.details.dexiePersistence')
   } else {
     await db.customers.put(customer)
@@ -661,8 +708,10 @@ async function syncCustomerFacet(customer: Customer, trace?: CrudTraceHandle) {
   await syncUpsertEntities('customers', [customer as unknown as SyncEntity], customer.workspaceId, trace)
 }
 
-async function syncSupplierFacet(supplier: Supplier, trace?: CrudTraceHandle) {
-  if (trace) {
+async function syncSupplierFacet(supplier: Supplier, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
+  if (writes) {
+    await putPartnerRow(db.suppliers, supplier, writes)
+  } else if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.suppliers.put(supplier), 'crudDebugger.details.dexiePersistence')
   } else {
     await db.suppliers.put(supplier)
@@ -685,11 +734,11 @@ function isPartnerFacetInSync(facet: Customer | Supplier, partner: BusinessPartn
     && !facet.isDeleted
 }
 
-async function mirrorPartnerToFacets(partner: BusinessPartner, trace?: CrudTraceHandle) {
+async function mirrorPartnerToFacets(partner: BusinessPartner, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
   const updates: Promise<void>[] = []
 
   if (partner.customerFacetId) {
-    const customer = await db.customers.get(partner.customerFacetId)
+    const customer = await readPartnerRow(db.customers, partner.customerFacetId, partner.workspaceId, writes)
     if (customer && !customer.isDeleted) {
       const creditLimit = partner.receivableCreditLimit ?? partner.creditLimit ?? 0
       if (!isPartnerFacetInSync(customer, partner, creditLimit)) {
@@ -708,13 +757,13 @@ async function mirrorPartnerToFacets(partner: BusinessPartner, trace?: CrudTrace
           version: Math.max(customer.version + 1, partner.version),
           ...getSyncMetadata(partner.workspaceId, partner.updatedAt)
         }
-        updates.push(syncCustomerFacet(mirroredCustomer, trace))
+        updates.push(syncCustomerFacet(mirroredCustomer, trace, writes))
       }
     }
   }
 
   if (roleIncludesSupplier(partner.role) && partner.supplierFacetId) {
-    const supplier = await db.suppliers.get(partner.supplierFacetId)
+    const supplier = await readPartnerRow(db.suppliers, partner.supplierFacetId, partner.workspaceId, writes)
     if (supplier && !supplier.isDeleted) {
       const creditLimit = partner.payableCreditLimit ?? partner.creditLimit ?? 0
       if (!isPartnerFacetInSync(supplier, partner, creditLimit)) {
@@ -733,7 +782,7 @@ async function mirrorPartnerToFacets(partner: BusinessPartner, trace?: CrudTrace
           version: Math.max(supplier.version + 1, partner.version),
           ...getSyncMetadata(partner.workspaceId, partner.updatedAt)
         }
-        updates.push(syncSupplierFacet(mirroredSupplier, trace))
+        updates.push(syncSupplierFacet(mirroredSupplier, trace, writes))
       }
     }
   }
@@ -741,6 +790,18 @@ async function mirrorPartnerToFacets(partner: BusinessPartner, trace?: CrudTrace
   await Promise.all(updates)
 }
 async function getPartnerSalesOrders(partner: BusinessPartner) {
+  if (localOrderWorkspace(partner.workspaceId)) {
+    const found = new Map<string, SalesOrder>()
+    for (const filter of [
+      { field: 'businessPartnerId' as const, value: partner.id },
+      ...(partner.customerFacetId ? [{ field: 'customerId' as const, value: partner.customerFacetId }] : [])
+    ]) {
+      for await (const row of scanLocalOrders('sales_orders', partner.workspaceId, undefined, undefined, filter)) {
+        if (!row.isDeleted) found.set(row.id, row as SalesOrder)
+      }
+    }
+    return [...found.values()]
+  }
   const rows = await db.sales_orders
     .where('workspaceId')
     .equals(partner.workspaceId)
@@ -761,6 +822,18 @@ async function getPartnerSalesOrders(partner: BusinessPartner) {
 }
 
 async function getPartnerPurchaseOrders(partner: BusinessPartner) {
+  if (localOrderWorkspace(partner.workspaceId)) {
+    const found = new Map<string, PurchaseOrder>()
+    for (const filter of [
+      { field: 'businessPartnerId' as const, value: partner.id },
+      ...(partner.supplierFacetId ? [{ field: 'supplierId' as const, value: partner.supplierFacetId }] : [])
+    ]) {
+      for await (const row of scanLocalOrders('purchase_orders', partner.workspaceId, undefined, undefined, filter)) {
+        if (!row.isDeleted) found.set(row.id, row as PurchaseOrder)
+      }
+    }
+    return [...found.values()]
+  }
   const rows = await db.purchase_orders
     .where('workspaceId')
     .equals(partner.workspaceId)
@@ -781,6 +854,10 @@ async function getPartnerPurchaseOrders(partner: BusinessPartner) {
 }
 
 async function getPartnerLoans(partner: BusinessPartner) {
+  if (localProductWorkspace(partner.workspaceId)) {
+    return (await productRows(db.loans, partner.workspaceId, { linkedPartyId: partner.id, isDeleted: false },
+      () => Promise.resolve([]))).filter(row => row.linkedPartyType === 'business_partner')
+  }
   const rows = await db.loans
     .where('workspaceId')
     .equals(partner.workspaceId)
@@ -796,8 +873,10 @@ async function getPartnerLoans(partner: BusinessPartner) {
   return rows as Loan[]
 }
 
-async function syncAgentFacet(agent: Agent, trace?: CrudTraceHandle) {
-  if (trace) {
+async function syncAgentFacet(agent: Agent, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
+  if (writes) {
+    await putPartnerRow(db.agents, agent, writes)
+  } else if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.agents.put(agent), 'crudDebugger.details.dexiePersistence')
   } else {
     await db.agents.put(agent)
@@ -805,20 +884,23 @@ async function syncAgentFacet(agent: Agent, trace?: CrudTraceHandle) {
   await syncUpsertEntities('agents', [agent as unknown as SyncEntity], agent.workspaceId, trace)
 }
 
-export function useAgentExcludedCategories(workspaceId: string | undefined, agentId?: string | null) {
+const EMPTY_AGENT_EXCLUSIONS: import('./models').AgentExcludedCategory[] = []
+
+function useAgentExcludedCategoriesState(workspaceId: string | undefined, agentId?: string | null) {
   const online = useNetworkStatus()
   const exclusions =
-    useLiveQuery(
+    useProductReadState(workspaceId, 'agent-exclusions',
       () =>
         workspaceId
-          ? db.agent_excluded_categories
-              .where('workspaceId')
-              .equals(workspaceId)
-              .and((row) => !row.isDeleted && (!agentId || row.agentId === agentId))
-              .toArray()
+          ? productRows(db.agent_excluded_categories, workspaceId, { agentId: agentId || undefined, isDeleted: false },
+              () => db.agent_excluded_categories
+                .where('workspaceId')
+                .equals(workspaceId)
+                .and((row) => !row.isDeleted && (!agentId || row.agentId === agentId))
+                .toArray())
           : [],
       [agentId, workspaceId]
-    ) ?? []
+    )
 
   useEffect(() => {
     if (!online || !workspaceId || !shouldUseCloudBusinessData(workspaceId)) {
@@ -833,6 +915,10 @@ export function useAgentExcludedCategories(workspaceId: string | undefined, agen
   }, [online, workspaceId])
 
   return exclusions
+}
+
+export function useAgentExcludedCategories(workspaceId: string | undefined, agentId?: string | null) {
+  return useAgentExcludedCategoriesState(workspaceId, agentId).data ?? EMPTY_AGENT_EXCLUSIONS
 }
 
 export function useProductSelectionAccess(
@@ -851,39 +937,42 @@ export function useProductSelectionAccess(
     () => candidateProductIdsKey ? candidateProductIdsKey.split('|') : [],
     [candidateProductIdsKey]
   )
-  const agents = useLiveQuery(
-    () =>
-      workspaceId
-        ? db.agents
-            .where('workspaceId')
-            .equals(workspaceId)
-            .and((agent) => !agent.isDeleted)
-            .toArray()
-        : [],
+  const agentsState = useProductReadState(workspaceId, 'selection-agents',
+    () => workspaceId
+      ? productRows(db.agents, workspaceId, { isDeleted: false },
+          () => db.agents.where('workspaceId').equals(workspaceId).and(agent => !agent.isDeleted).toArray())
+      : [],
     [workspaceId]
   )
-  const exclusions = useAgentExcludedCategories(workspaceId)
+  const exclusionsState = useAgentExcludedCategoriesState(workspaceId)
+  const agents = agentsState.data
+  const exclusions = exclusionsState.data ?? EMPTY_AGENT_EXCLUSIONS
+  const local = Boolean(workspaceId && localProductWorkspace(workspaceId))
+  const categoryAccessReady = !local || (agentsState.isReady && exclusionsState.isReady)
+  const categoryAccessError = local ? agentsState.error ?? exclusionsState.error : null
   const storageId = options.storageId?.trim()
-  const inventoryRows = useLiveQuery<Inventory[]>(
+  const inventoryState = useProductReadState<Inventory[]>(workspaceId, 'selection-inventory',
     () => {
       if (!workspaceId || options.storageId === null) return []
       if (!needsStorageRows) return []
       if (candidateProductIdsKey !== null) {
         if (candidateProductIds.length === 0) return []
-        return db.inventory
+        return productRows(db.inventory, workspaceId, { productId: candidateProductIds, isDeleted: false },
+            () => db.inventory
           .where('[workspaceId+productId]')
           .anyOf(candidateProductIds.map((productId) => [workspaceId, productId]))
           .and((row) => !row.isDeleted)
-          .toArray()
+          .toArray())
       }
       const query = storageId
         ? db.inventory.where('[workspaceId+storageId]').equals([workspaceId, storageId])
         : db.inventory.where('workspaceId').equals(workspaceId)
-      return query.and((row) => !row.isDeleted).toArray()
+      return productRows(db.inventory, workspaceId, { storageId: storageId || undefined, isDeleted: false },
+        () => query.and((row) => !row.isDeleted).toArray())
     },
     [candidateProductIdsKey, candidateProductIds, needsStorageRows, options.storageId, storageId, workspaceId]
   )
-  const assignmentRows = useLiveQuery(
+  const assignmentState = useProductReadState(workspaceId, 'selection-assignments',
     () => {
       if (!workspaceId || options.storageId === null || !needsStorageRows) return []
       return getProductStorageAssignments(
@@ -892,6 +981,16 @@ export function useProductSelectionAccess(
       )
     },
     [candidateProductIdsKey, candidateProductIds, needsStorageRows, options.storageId, workspaceId]
+  )
+  const inventoryRows = inventoryState.data
+  const assignmentRows = assignmentState.data
+  const selectionReady = !local || (categoryAccessReady && storageAccess.isReady !== false && serviceAccess.isReady
+    && (!needsStorageRows || (inventoryState.isReady && assignmentState.isReady)))
+  const selectionError = local && (categoryAccessError || storageAccess.unavailable || inventoryState.error || assignmentState.error
+    || serviceAccess.status === 'unavailable')
+  const serviceAccessKey = useMemo(
+    () => serviceAccess.ids === null ? null : [...serviceAccess.ids].sort(),
+    [serviceAccess.ids]
   )
 
   useEffect(() => {
@@ -923,17 +1022,17 @@ export function useProductSelectionAccess(
     [agents, exclusions, userId]
   )
   const canSelectProduct = useCallback(
-    (product: Product) => (
+    (product: Product) => selectionReady && (
       (serviceAccess.ids === null || !isService(product) || serviceAccess.ids.has(product.id))
       &&
       canSelectProductForExcludedCategories(product, excludedCategoryIds)
       && filterProductsByStorageAccess([product], inventoryRows ?? [], storageAccess, assignmentRows ?? []).length > 0
     ),
-    [assignmentRows, excludedCategoryIds, inventoryRows, serviceAccess.ids, storageAccess]
+    [assignmentRows, excludedCategoryIds, inventoryRows, serviceAccess.ids, storageAccess, selectionReady]
   )
   const filterProducts = useCallback(
     <T extends Product>(products: readonly T[]) =>
-      filterProductsByStorageAccess(
+      !selectionReady ? [] : filterProductsByStorageAccess(
         filterSelectableProducts(
           serviceAccess.ids === null
             ? products
@@ -944,7 +1043,7 @@ export function useProductSelectionAccess(
         storageAccess,
         assignmentRows ?? []
       ),
-    [assignmentRows, excludedCategoryIds, inventoryRows, serviceAccess.ids, storageAccess]
+    [assignmentRows, excludedCategoryIds, inventoryRows, serviceAccess.ids, storageAccess, selectionReady]
   )
   const canSelectServiceId = useCallback(
     (serviceId: string) => serviceAccess.ids === null || (serviceAccess.isReady && serviceAccess.ids.has(serviceId)),
@@ -956,6 +1055,11 @@ export function useProductSelectionAccess(
     && candidateProductIds.length > 0
     && inventoryRows === undefined
   return useMemo(() => ({
+    categoryAccessReady,
+    categoryAccessError,
+    selectionReady,
+    selectionError,
+    serviceAccessKey,
     excludedCategoryIds,
     storageAccess,
     canSelectProduct,
@@ -963,7 +1067,8 @@ export function useProductSelectionAccess(
     serviceAccessReady: serviceAccess.isReady,
     filterProducts,
     inventoryLoading,
-  }), [canSelectProduct, canSelectServiceId, excludedCategoryIds, filterProducts, inventoryLoading, serviceAccess.isReady, storageAccess])
+  }), [canSelectProduct, canSelectServiceId, categoryAccessReady, categoryAccessError, excludedCategoryIds,
+    filterProducts, inventoryLoading, selectionReady, selectionError, serviceAccess.isReady, serviceAccessKey, storageAccess])
 }
 
 export async function replaceAgentExcludedCategories(
@@ -971,20 +1076,22 @@ export async function replaceAgentExcludedCategories(
   agentId: string,
   categoryIds: readonly string[]
 ) {
-  const agent = await db.agents.get(agentId)
+  const agent = await productRow(db.agents, agentId, workspaceId)
   if (!agent || agent.isDeleted || agent.workspaceId !== workspaceId) {
     throw new Error('Agent not found in this workspace')
   }
 
   const requestedCategoryIds = [...new Set(categoryIds.filter(Boolean))]
-  const categories = await db.categories.where('workspaceId').equals(workspaceId).toArray()
+  const categories = await productRows(db.categories, workspaceId, { id: requestedCategoryIds, isDeleted: false },
+    () => db.categories.where('workspaceId').equals(workspaceId).toArray())
   const validCategoryIds = new Set(categories.filter((category) => !category.isDeleted).map((category) => category.id))
   const invalidCategoryId = requestedCategoryIds.find((categoryId) => !validCategoryIds.has(categoryId))
   if (invalidCategoryId) {
     throw new Error('Excluded categories must belong to the agent workspace')
   }
 
-  const current = await db.agent_excluded_categories.where('agentId').equals(agentId).toArray()
+  const current = await productRows(db.agent_excluded_categories, workspaceId, { agentId },
+    () => db.agent_excluded_categories.where('agentId').equals(agentId).toArray())
   const currentByCategoryId = new Map(current.map((row) => [row.categoryId, row]))
   const requestedIds = new Set(requestedCategoryIds)
   const now = new Date().toISOString()
@@ -1023,6 +1130,7 @@ export async function replaceAgentExcludedCategories(
 
   await db.transaction('rw', db.agent_excluded_categories, async () => {
     if (removed.length > 0) {
+      if (localProductWorkspace(workspaceId)) await db.agent_excluded_categories.bulkPut(removed)
       await db.agent_excluded_categories.bulkDelete(removed.map((existing) => existing.id))
     }
     if (updates.length > 0) {
@@ -1046,7 +1154,7 @@ async function normalizeAgentFacetInput(
   const customAgentTypeId = String(input?.customAgentTypeId === undefined
     ? (existing?.customAgentTypeId ?? '')
     : (input.customAgentTypeId ?? '')).trim() || null
-  const customAgentType = customAgentTypeId ? await db.agent_types.get(customAgentTypeId) : undefined
+  const customAgentType = customAgentTypeId ? await productRow(db.agent_types, customAgentTypeId, workspaceId) : undefined
   if (customAgentTypeId && (
     !customAgentType
     || customAgentType.isDeleted
@@ -1105,7 +1213,10 @@ async function assertAgentLinkedUserAvailable(
     return
   }
 
-  const linkedAgent = await db.agents
+  const linkedAgent = localProductWorkspace(workspaceId)
+    ? (await productRows(db.agents, workspaceId, { linkedUserId, isDeleted: false }, () => Promise.resolve([])))
+      .find(item => item.id !== currentAgentId)
+    : await db.agents
     .where('linkedUserId')
     .equals(linkedUserId)
     .and((item) => item.workspaceId === workspaceId && !item.isDeleted && item.id !== currentAgentId)
@@ -1116,10 +1227,25 @@ async function assertAgentLinkedUserAvailable(
   }
 }
 
-async function createOrUpdateAgentFacet(partner: BusinessPartner, input?: Partial<AgentFacetInput>, trace?: CrudTraceHandle) {
+function validateLocalAgentLink(writes: PartnerLocalWrites | undefined, userId?: string | null, agentId?: string) {
+  if (!writes || !userId) return
+  writes.validate(async connection => {
+    const rows = await connection.select<Array<{ entity_id: string }>>(
+      `SELECT entity_id FROM local_entities WHERE entity_type='agents' AND workspace_id=?
+       AND coalesce(json_extract(payload,'$.isDeleted'),0)=0
+       AND json_extract(payload,'$.linkedUserId')=? AND (? IS NULL OR entity_id<>?) LIMIT 1`,
+      [writes.workspaceId, userId, agentId ?? null, agentId ?? null]
+    )
+    if (rows.length) throw new Error('Workspace user is already linked to another agent')
+  })
+}
+
+async function createOrUpdateAgentFacet(partner: BusinessPartner, input?: Partial<AgentFacetInput>, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
   const existing = partner.agentFacetId
-    ? await db.agents.get(partner.agentFacetId)
-    : await db.agents.where('businessPartnerId').equals(partner.id).first()
+    ? await productRow(db.agents, partner.agentFacetId, partner.workspaceId)
+    : localProductWorkspace(partner.workspaceId)
+      ? (await productRows(db.agents, partner.workspaceId, { businessPartnerId: partner.id }, () => Promise.resolve([])))[0]
+      : await db.agents.where('businessPartnerId').equals(partner.id).first()
   const agentData = await normalizeAgentFacetInput(partner.workspaceId, input, existing)
   await assertAgentLinkedUserAvailable(partner.workspaceId, agentData.linkedUserId, existing?.id)
 
@@ -1138,7 +1264,7 @@ async function createOrUpdateAgentFacet(partner: BusinessPartner, input?: Partia
       && existing.status === agentData.status
 
     if (agentFieldsUnchanged) {
-      await ensureDriverFleetAssignment(existing)
+      await ensureDriverFleetAssignment(existing, writes)
       return existing
     }
 
@@ -1152,8 +1278,8 @@ async function createOrUpdateAgentFacet(partner: BusinessPartner, input?: Partia
       version: existing.version + 1,
       ...getSyncMetadata(partner.workspaceId, now)
     }
-    await syncAgentFacet(updated, trace)
-    await ensureDriverFleetAssignment(updated)
+    await syncAgentFacet(updated, trace, writes)
+    await ensureDriverFleetAssignment(updated, writes)
     return updated
   }
 
@@ -1161,17 +1287,17 @@ async function createOrUpdateAgentFacet(partner: BusinessPartner, input?: Partia
     businessPartnerId: partner.id,
     ...agentData
   }) as Agent
-  await syncAgentFacet(agent, trace)
-  await ensureDriverFleetAssignment(agent)
+  await syncAgentFacet(agent, trace, writes)
+  await ensureDriverFleetAssignment(agent, writes)
   return agent
 }
 
-async function setAgentFacetInactive(partner: BusinessPartner, trace?: CrudTraceHandle) {
+async function setAgentFacetInactive(partner: BusinessPartner, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
   if (!partner.agentFacetId) {
     return
   }
 
-  const agent = await db.agents.get(partner.agentFacetId)
+  const agent = await readPartnerRow(db.agents, partner.agentFacetId, partner.workspaceId, writes)
   if (!agent || agent.isDeleted || agent.status === 'inactive') {
     return
   }
@@ -1183,8 +1309,8 @@ async function setAgentFacetInactive(partner: BusinessPartner, trace?: CrudTrace
     updatedAt: now,
     version: agent.version + 1,
     ...getSyncMetadata(agent.workspaceId, now)
-  }, trace)
-  await endActiveFleetAssignmentsForAgent(agent.id)
+  }, trace, writes)
+  await endActiveFleetAssignmentsForAgent(agent.id, agent.workspaceId, writes)
 }
 
 function assertBusinessPartnerRoleAllowed(
@@ -1253,6 +1379,10 @@ async function getPartnerDirectAccountEffects(workspaceId: string, partner: Busi
     )
     .toArray()
 
+  return calculatePartnerDirectAccountEffects(transactions, partner)
+}
+
+function calculatePartnerDirectAccountEffects(transactions: PaymentTransaction[], partner: BusinessPartner) {
   let receivable = 0
   let payable = 0
 
@@ -1287,7 +1417,81 @@ async function getPartnerDirectAccountEffects(workspaceId: string, partner: Busi
   return { receivable, payable }
 }
 
+// Merged partners retain immutable payment and installment references. Resolve
+// their IDs for read models without rewriting the financial history.
+async function readLocalPartnerAliases(workspaceId: string, ids: string[]) {
+  const sql = new ProductSql()
+  const source = productSource('business_partners', workspaceId, sql)
+  const roots = sql.bind(JSON.stringify(ids))
+  const rows = await selectProductSql<{ root: string; id: string }>(workspaceId,
+    `WITH RECURSIVE aliases(root,id) AS (
+       SELECT value,value FROM json_each(${roots})
+       UNION
+       SELECT a.root,p.entity_id FROM ${source} p JOIN aliases a
+         ON json_extract(p.payload,'$.mergedIntoBusinessPartnerId')=a.id
+       WHERE coalesce(json_extract(p.payload,'$.isDeleted'),0)=0
+     ) SELECT root,id FROM aliases`, sql.values)
+  const aliases = new Map<string, Set<string>>()
+  for (const row of rows) {
+    if (!aliases.has(row.root)) aliases.set(row.root, new Set())
+    aliases.get(row.root)!.add(row.id)
+  }
+  return aliases
+}
+
+/** Read the Local read model in batches without modifying partner records. */
+export async function readLocalPartnerSummaries(workspaceId: string, partners: BusinessPartner[]) {
+  if (!partners.length) return []
+  const aliases = await readLocalPartnerAliases(workspaceId, partners.map(partner => partner.id))
+  const partnerIds = [...new Set([...aliases.values()].flatMap(ids => [...ids]))]
+  const customerIds = partners.flatMap(partner => partner.customerFacetId ? [partner.customerFacetId] : [])
+  const supplierIds = partners.flatMap(partner => partner.supplierFacetId ? [partner.supplierFacetId] : [])
+  const read = async <T,>(table: string, fields: Array<[string, string[]]>) => {
+    const sql = new ProductSql()
+    const source = productSource(table, workspaceId, sql)
+    const matches = fields.filter(([, ids]) => ids.length).map(([field, ids]) => {
+      if (!/^[A-Za-z]+(?:\.[A-Za-z]+)?$/.test(field)) throw new Error('Invalid summary field')
+      return `json_extract(payload,'$.${field}') IN ${sql.list(ids)}`
+    })
+    if (!matches.length) return [] as T[]
+    const result: T[] = []
+    let cursor = ''
+    for (;;) {
+      // Keep the source bindings stable while paging by the unique entity ID.
+      const rows = await selectProductSql<{ entity_id: string; payload: string }>(workspaceId,
+        `SELECT entity_id,payload FROM ${source} WHERE coalesce(json_extract(payload,'$.isDeleted'),0)=0
+         AND (${matches.join(' OR ')}) AND entity_id > ?${sql.values.length + 1} ORDER BY entity_id LIMIT 256`,
+        [...sql.values, cursor])
+      if (!rows.length) break
+      result.push(...rows.map(row => productPayload<T>(row.payload, workspaceId, row.entity_id)))
+      if (rows.length < 256) break
+      cursor = rows[rows.length - 1].entity_id
+    }
+    return result
+  }
+  const [sales, purchases, loans, installments, transactions] = await Promise.all([
+    read<SalesOrder>('sales_orders', [['businessPartnerId', partnerIds], ['customerId', customerIds]]),
+    read<PurchaseOrder>('purchase_orders', [['businessPartnerId', partnerIds], ['supplierId', supplierIds]]),
+    read<Loan>('loans', [['linkedPartyId', partnerIds]]),
+    read<InstallmentSale>('installment_sales', [['customerBusinessPartnerId', partnerIds]]),
+    read<PaymentTransaction>('payment_transactions', [['metadata.businessPartnerId', partnerIds]]),
+  ])
+  return partners.map(partner => {
+    const ids = aliases.get(partner.id) ?? new Set([partner.id])
+    const partnerSales = sales.filter(row => Boolean(row.businessPartnerId && ids.has(row.businessPartnerId)) || Boolean(partner.customerFacetId && row.customerId === partner.customerFacetId))
+    const partnerPurchases = purchases.filter(row => Boolean(row.businessPartnerId && ids.has(row.businessPartnerId)) || Boolean(partner.supplierFacetId && row.supplierId === partner.supplierFacetId))
+    const partnerLoans = loans.filter(row => row.linkedPartyType === 'business_partner' && Boolean(row.linkedPartyId && ids.has(row.linkedPartyId)))
+    const partnerInstallments = installments.filter(row => row.customerBusinessPartnerId && ids.has(row.customerBusinessPartnerId))
+      .map(row => ({ ...row, customerBusinessPartnerId: partner.id }))
+    const effects = calculatePartnerDirectAccountEffects(transactions.filter(row => row.sourceType === 'direct_transaction' && typeof row.metadata?.businessPartnerId === 'string' && ids.has(row.metadata.businessPartnerId)), partner)
+    return { ...partner, summarySource: undefined, summaryDefaultCurrency: undefined,
+      receivableCurrencyTotals: undefined, payableCurrencyTotals: undefined,
+      ...deriveBusinessPartnerSummary(partner, partnerSales, partnerPurchases, partnerLoans, partnerInstallments, effects) }
+  })
+}
+
 export function recalculateBusinessPartnerSummary(workspaceId: string, partnerId: string, options?: { ensureSync?: boolean }) {
+  if (localProductWorkspace(workspaceId)) return productRow(db.business_partners, partnerId, workspaceId)
   if (shouldUseCloudBusinessData(workspaceId)) {
     invalidatePartnerSummaries(workspaceId)
     return db.business_partners.get(partnerId)
@@ -1314,6 +1518,40 @@ async function calculateBusinessPartnerSummary(workspaceId: string, partnerId: s
       getPartnerInstallmentSales(workspaceId, partner.id),
       getPartnerDirectAccountEffects(workspaceId, partner)
     ])
+
+  const { totalSalesOrders, totalSalesValue, receivableBalance, totalPurchaseOrders, totalPurchaseValue,
+    payableBalance, totalLoanCount, loanOutstandingBalance, netExposure } =
+    deriveBusinessPartnerSummary(partner, salesOrders, purchaseOrders, loans, installmentSales, directAccountEffects)
+
+  if (
+    partner.totalSalesOrders === totalSalesOrders && partner.totalSalesValue === totalSalesValue &&
+    partner.receivableBalance === receivableBalance && partner.totalPurchaseOrders === totalPurchaseOrders &&
+    partner.totalPurchaseValue === totalPurchaseValue && partner.payableBalance === payableBalance &&
+    partner.totalLoanCount === totalLoanCount && partner.loanOutstandingBalance === loanOutstandingBalance &&
+    partner.netExposure === netExposure && partner.summarySource !== 'server'
+  ) {
+    if (options?.ensureSync) await syncUpsertEntities('business_partners', [partner as unknown as SyncEntity], workspaceId)
+    return partner
+  }
+
+  const now = new Date().toISOString()
+  const updated: BusinessPartner = {
+    ...partner, summarySource: undefined, summaryDefaultCurrency: undefined,
+    receivableCurrencyTotals: undefined, payableCurrencyTotals: undefined,
+    totalSalesOrders, totalSalesValue, receivableBalance, totalPurchaseOrders, totalPurchaseValue,
+    payableBalance, totalLoanCount, loanOutstandingBalance, netExposure,
+    updatedAt: now, version: partner.version + 1, ...getSyncMetadata(workspaceId, now),
+  }
+  await db.business_partners.put(updated)
+  await syncUpsertEntities('business_partners', [updated as unknown as SyncEntity], workspaceId)
+  return updated
+}
+
+function deriveBusinessPartnerSummary(
+  partner: BusinessPartner, salesOrders: SalesOrder[], purchaseOrders: PurchaseOrder[], loans: Loan[],
+  installmentSales: Awaited<ReturnType<typeof getPartnerInstallmentSales>>,
+  directAccountEffects: { receivable: number; payable: number },
+) {
 
   const activeSalesOrders = salesOrders.filter((order) => order.status !== 'cancelled')
   const activePurchaseOrders = purchaseOrders.filter((order) => order.status !== 'cancelled')
@@ -1417,52 +1655,12 @@ async function calculateBusinessPartnerSummary(workspaceId: string, partnerId: s
     partner.defaultCurrency
   )
   const netExposure = roundAmount(receivableBalance - payableBalance, partner.defaultCurrency)
-
-  if (
-    partner.totalSalesOrders === totalSalesOrders &&
-    partner.totalSalesValue === totalSalesValue &&
-    partner.receivableBalance === receivableBalance &&
-    partner.totalPurchaseOrders === totalPurchaseOrders &&
-    partner.totalPurchaseValue === totalPurchaseValue &&
-    partner.payableBalance === payableBalance &&
-    partner.totalLoanCount === totalLoanCount &&
-    partner.loanOutstandingBalance === loanOutstandingBalance &&
-    partner.netExposure === netExposure &&
-    partner.summarySource !== 'server'
-  ) {
-    if (options?.ensureSync) {
-      await syncUpsertEntities('business_partners', [partner as unknown as SyncEntity], workspaceId)
-    }
-    return partner
-  }
-
-  const now = new Date().toISOString()
-  const updated: BusinessPartner = {
-    ...partner,
-    summarySource: undefined,
-    summaryDefaultCurrency: undefined,
-    receivableCurrencyTotals: undefined,
-    payableCurrencyTotals: undefined,
-    totalSalesOrders,
-    totalSalesValue,
-    receivableBalance,
-    totalPurchaseOrders,
-    totalPurchaseValue,
-    payableBalance,
-    totalLoanCount,
-    loanOutstandingBalance,
-    netExposure,
-    updatedAt: now,
-    version: partner.version + 1,
-    ...getSyncMetadata(workspaceId, now)
-  }
-
-  await db.business_partners.put(updated)
-  await syncUpsertEntities('business_partners', [updated as unknown as SyncEntity], workspaceId)
-  return updated
+  return { totalSalesOrders, totalSalesValue, receivableBalance, totalPurchaseOrders, totalPurchaseValue,
+    payableBalance, totalLoanCount, loanOutstandingBalance, netExposure }
 }
 
 export async function recalculateAllBusinessPartnerSummaries(workspaceId: string) {
+  if (localProductWorkspace(workspaceId)) return
   if (shouldUseCloudBusinessData(workspaceId)) {
     invalidatePartnerSummaries(workspaceId)
     return
@@ -1502,7 +1700,41 @@ async function assertRoleRemovalAllowed(partner: BusinessPartner, nextRole: Busi
   }
 }
 
-async function createFacetFromPartner(partner: BusinessPartner, facetType: PartnerFacetType, trace?: CrudTraceHandle) {
+async function assertLocalHistoryAtCommit(
+  connection: import('./localModeSqlite').SqliteConnection,
+  partner: BusinessPartner,
+  scope: 'all' | 'customer' | 'supplier',
+) {
+  const checks: Array<[string, string, unknown[]]> = []
+  if (scope !== 'supplier') {
+    checks.push(['sales_orders', "(json_extract(payload,'$.businessPartnerId') IN (SELECT id FROM ids) OR json_extract(payload,'$.customerId')=?)",
+      [partner.customerFacetId ?? null]])
+    checks.push(['loans', "json_extract(payload,'$.linkedPartyId') IN (SELECT id FROM ids) AND json_extract(payload,'$.linkedPartyType')='business_partner'", []])
+  }
+  if (scope !== 'customer') {
+    checks.push(['purchase_orders', "(json_extract(payload,'$.businessPartnerId') IN (SELECT id FROM ids) OR json_extract(payload,'$.supplierId')=?)",
+      [partner.supplierFacetId ?? null]])
+  }
+  if (scope === 'all') {
+    checks.push(['installment_sales', "json_extract(payload,'$.customerBusinessPartnerId') IN (SELECT id FROM ids)", []])
+    checks.push(['payment_transactions', "json_extract(payload,'$.metadata.businessPartnerId') IN (SELECT id FROM ids)", []])
+  }
+  for (const [table, condition, values] of checks) {
+    const rows = await connection.select<Array<{ found: number }>>(
+      `WITH RECURSIVE ids(id) AS (
+         SELECT ? UNION SELECT p.entity_id FROM local_entities p JOIN ids
+           ON json_extract(p.payload,'$.mergedIntoBusinessPartnerId')=ids.id
+         WHERE p.entity_type='business_partners' AND p.workspace_id=? AND coalesce(json_extract(p.payload,'$.isDeleted'),0)=0
+       ) SELECT 1 AS found FROM local_entities WHERE entity_type=? AND workspace_id=?
+       AND coalesce(json_extract(payload,'$.isDeleted'),0)=0 AND (${condition}) LIMIT 1`,
+      [partner.id, partner.workspaceId, table, partner.workspaceId, ...values]
+    )
+    if (rows.length) throw new Error(scope === 'all' ? 'Business partner with transaction history cannot be deleted'
+      : `Cannot remove ${scope} role while transactions exist`)
+  }
+}
+
+async function createFacetFromPartner(partner: BusinessPartner, facetType: PartnerFacetType, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
   const base = buildBaseEntity(partner.workspaceId, {
     businessPartnerId: partner.id,
     partnerName: partner.partnerName,
@@ -1525,7 +1757,7 @@ async function createFacetFromPartner(partner: BusinessPartner, facetType: Partn
       totalSpent: 0,
       outstandingBalance: 0
     }
-    await syncCustomerFacet(customer, trace)
+    await syncCustomerFacet(customer, trace, writes)
     return customer
   }
 
@@ -1534,30 +1766,30 @@ async function createFacetFromPartner(partner: BusinessPartner, facetType: Partn
     totalPurchases: 0,
     totalSpent: 0
   }
-  await syncSupplierFacet(supplier, trace)
+  await syncSupplierFacet(supplier, trace, writes)
   return supplier
 }
-export async function ensurePartnerFacet(partnerId: string, facetType: PartnerFacetType) {
-  const partner = await db.business_partners.get(partnerId)
+async function ensurePartnerFacetInternal(partnerId: string, facetType: PartnerFacetType, writes?: PartnerLocalWrites) {
+  const partner = await getPartnerByAnyId(partnerId)
   if (!partner || partner.isDeleted || partner.mergedIntoBusinessPartnerId) {
     throw new Error('Business partner not found')
   }
 
   if (facetType === 'customer' && partner.customerFacetId) {
-    const existing = await db.customers.get(partner.customerFacetId)
+    const existing = await productRow(db.customers, partner.customerFacetId, partner.workspaceId)
     if (existing && !existing.isDeleted) {
       return existing
     }
   }
 
   if (facetType === 'supplier' && partner.supplierFacetId) {
-    const existing = await db.suppliers.get(partner.supplierFacetId)
+    const existing = await productRow(db.suppliers, partner.supplierFacetId, partner.workspaceId)
     if (existing && !existing.isDeleted) {
       return existing
     }
   }
 
-  const facet = await createFacetFromPartner(partner, facetType)
+  const facet = await createFacetFromPartner(partner, facetType, undefined, writes)
   const now = new Date().toISOString()
   const updatedPartner: BusinessPartner = {
     ...partner,
@@ -1569,10 +1801,57 @@ export async function ensurePartnerFacet(partnerId: string, facetType: PartnerFa
     ...getSyncMetadata(partner.workspaceId, now)
   }
 
-  await db.business_partners.put(updatedPartner)
+  await putPartnerRow(db.business_partners, updatedPartner, writes)
   await syncUpsertEntities('business_partners', [updatedPartner as unknown as SyncEntity], partner.workspaceId)
   invalidateBusinessPartnerDirectory(partner.workspaceId)
   return facet
+}
+
+// The existing Dexie adapter collects writes and commits them in one SQLite
+// transaction. Include the dependent role and fleet tables in the same scope.
+async function runLocalPartnerTransaction<T>(workspaceId: string, operation: (writes?: PartnerLocalWrites) => Promise<T>, trace?: CrudTraceHandle) {
+  if (!localProductWorkspace(workspaceId)) return operation()
+  const writes = new PartnerLocalWrites(workspaceId)
+  const result = await operation(writes)
+  if (trace) {
+    await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => writes.commit(), 'crudDebugger.details.dexiePersistence')
+  } else await writes.commit()
+  return result
+}
+
+async function runPartnerMutation<T>(id: string, operation: (writes?: PartnerLocalWrites) => Promise<T>) {
+  const partner = await getPartnerByAnyId(id)
+  return partner ? runLocalPartnerTransaction(partner.workspaceId, writes => {
+    if (writes) validateLocalPartnerVisibility(writes, partner.id)
+    return operation(writes)
+  }) : operation()
+}
+
+function validateLocalPartnerVisibility(writes: PartnerLocalWrites, partnerId: string) {
+  if (!hasBusinessPartnerGroupPrivacyAccess(writes.workspaceId)) return
+  const userId = getActiveBusinessUserId()
+  const role = getActiveBusinessUserRole(writes.workspaceId)
+  writes.validate(async connection => {
+    if (userId !== getActiveBusinessUserId() || role !== getActiveBusinessUserRole(writes.workspaceId)) {
+      throw new Error('Business partner access changed')
+    }
+    const read = async <T,>(table: string): Promise<T[]> => {
+      const rows = await connection.select<Array<{ payload: string }>>(
+        'SELECT payload FROM local_entities WHERE entity_type=? AND workspace_id=?', [table, writes.workspaceId])
+      return rows.map(row => JSON.parse(row.payload) as T)
+    }
+    const [groups, users, partners] = await Promise.all([
+      read<import('./models').BusinessPartnerGroup>('business_partner_groups'),
+      read<import('./models').BusinessPartnerGroupUser>('business_partner_group_users'),
+      read<import('./models').BusinessPartnerGroupPartner>('business_partner_group_partners'),
+    ])
+    const ids = getVisibleBusinessPartnerIdsByGroup(groups, users, partners, { userId, role, featureEnabled: true })
+    if (ids && !ids.has(partnerId)) throw new Error('Business partner not found')
+  })
+}
+
+export function ensurePartnerFacet(partnerId: string, facetType: PartnerFacetType) {
+  return runPartnerMutation(partnerId, writes => ensurePartnerFacetInternal(partnerId, facetType, writes))
 }
 
 async function readBusinessPartners(
@@ -1669,13 +1948,35 @@ function directoryPartnerMatches(
   return true
 }
 
-async function readLocalBusinessPartnerDirectoryPage(
+export async function readLocalBusinessPartnerDirectoryPage(
   workspaceId: string | undefined,
   options: BusinessPartnerDirectoryPageOptions,
   viewer: BusinessPartnerGroupPrivacyViewer,
   collectAll = false,
+  includeSummaries = true,
+  summaryOnly = false,
 ): Promise<BusinessPartnerDirectoryPage> {
   if (!workspaceId) return { items: [], totalCount: 0, summary: { ...EMPTY_BUSINESS_PARTNER_DIRECTORY_SUMMARY } }
+
+  if (localProductWorkspace(workspaceId) && !collectAll && !summaryOnly) {
+    const page = await readSqlitePartnerSearch(workspaceId, {
+      search: options.search ?? '', viewer, options, page: options.page, pageSize: options.pageSize,
+    })
+    const partners = page.items.map(item => normalizeRuntimePartnerName(item.partner))
+    const items = includeSummaries ? await readLocalPartnerSummaries(workspaceId, partners) : partners
+    // The dashboard totals cover the role/visibility scope before text search.
+    // Cache this aggregate independently of page and search navigation.
+    const { page: _page, pageSize: _size, search: _search, ...scope } = options
+    const summary = includeSummaries
+      ? await appQueryClient.fetchQuery({
+          queryKey: [...queryKeys.businessPartners.all(workspaceId), 'sqlite-directory-totals', scope, viewer],
+          queryFn: async () => (await readLocalBusinessPartnerDirectoryPage(workspaceId,
+            { ...scope, page: 1, pageSize: 100 }, viewer, true, true, true)).summary,
+          networkMode: 'always',
+        })
+      : { ...EMPTY_BUSINESS_PARTNER_DIRECTORY_SUMMARY }
+    return { items, totalCount: page.totalCount, summary }
+  }
 
   const page = Math.max(1, Math.floor(options.page) || 1)
   const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize) || 20))
@@ -1693,12 +1994,16 @@ async function readLocalBusinessPartnerDirectoryPage(
 
   let visiblePartnerIds: Set<string> | null = null
   if (viewer.featureEnabled && viewer.role !== 'admin') {
-    const [groups, groupUsers, groupPartners] = await Promise.all([
-      db.business_partner_groups.where('workspaceId').equals(workspaceId).toArray(),
-      db.business_partner_group_users.where('workspaceId').equals(workspaceId).toArray(),
-      db.business_partner_group_partners.where('workspaceId').equals(workspaceId).toArray(),
-    ])
-    visiblePartnerIds = getVisibleBusinessPartnerIdsByGroup(groups, groupUsers, groupPartners, viewer)
+    if (localProductWorkspace(workspaceId)) {
+      visiblePartnerIds = await readBusinessPartnerGroupVisibility(workspaceId, viewer)
+    } else {
+      const [groups, groupUsers, groupPartners] = await Promise.all([
+        db.business_partner_groups.where('workspaceId').equals(workspaceId).toArray(),
+        db.business_partner_group_users.where('workspaceId').equals(workspaceId).toArray(),
+        db.business_partner_group_partners.where('workspaceId').equals(workspaceId).toArray(),
+      ])
+      visiblePartnerIds = getVisibleBusinessPartnerIdsByGroup(groups, groupUsers, groupPartners, viewer)
+    }
   }
 
   // The compound index keeps the read workspace-scoped and in stable name/id
@@ -1708,7 +2013,7 @@ async function readLocalBusinessPartnerDirectoryPage(
     .where('[workspaceId+partnerName+id]')
     .between([workspaceId, '', ''], [workspaceId, '\uffff', '\uffff'])
 
-  await partners.each(async (candidate) => {
+  const processCandidate = async (candidate: BusinessPartner) => {
     if (!directoryPartnerMatches(candidate, options)) return
     if (visiblePartnerIds && !visiblePartnerIds.has(candidate.id)) return
 
@@ -1722,12 +2027,14 @@ async function readLocalBusinessPartnerDirectoryPage(
     receivableByCurrency.set(currency, (receivableByCurrency.get(currency) ?? 0) + Number(partner.receivableBalance || 0))
     payableByCurrency.set(currency, (payableByCurrency.get(currency) ?? 0) + Number(partner.payableBalance || 0))
 
+    if (summaryOnly) return
+
     let matchesSearch = true
     if (search) {
       const partnerFields = [partner.partnerName, partner.phone, partner.city]
       matchesSearch = partnerFields.some((value) => typeof value === 'string' && value.toLocaleLowerCase().includes(search))
       if (!matchesSearch && partner.role === 'agent' && partner.agentFacetId) {
-        const agent = await db.agents.get(partner.agentFacetId)
+        const agent = await productRow(db.agents, partner.agentFacetId, workspaceId)
         matchesSearch = Boolean(agent && !agent.isDeleted && [agent.zone, agent.agentType, agent.status]
           .some((value) => typeof value === 'string' && value.toLocaleLowerCase().includes(search)))
       }
@@ -1736,7 +2043,31 @@ async function readLocalBusinessPartnerDirectoryPage(
 
     totalCount += 1
     if (collectAll || (totalCount > offset && items.length < pageSize)) items.push(partner)
-  })
+  }
+
+  if (localProductWorkspace(workspaceId)) {
+    const sql = new ProductSql()
+    const source = productSource('business_partners', workspaceId, sql)
+    let lastName = ''
+    let lastId = ''
+    for (;;) {
+      const rows = await selectProductSql<{ entity_id: string; payload: string; name: string }>(workspaceId,
+        `SELECT entity_id,payload,coalesce(json_extract(payload,'$.partnerName'),'') name FROM ${source}
+         WHERE (coalesce(json_extract(payload,'$.partnerName'),'') > ?${sql.values.length + 1}
+           OR (coalesce(json_extract(payload,'$.partnerName'),'') = ?${sql.values.length + 1} AND entity_id > ?${sql.values.length + 2}))
+         ORDER BY name,entity_id LIMIT 100`, [...sql.values, lastName, lastId])
+      if (!rows.length) break
+      const candidates = rows.map(row => productPayload<BusinessPartner>(row.payload, workspaceId, row.entity_id))
+        .filter(candidate => directoryPartnerMatches(candidate, options) && (!visiblePartnerIds || visiblePartnerIds.has(candidate.id)))
+      const rowsWithSummaries = includeSummaries ? await readLocalPartnerSummaries(workspaceId, candidates) : candidates
+      for (const partner of rowsWithSummaries) await processCandidate(partner)
+      if (rows.length < 100) break
+      lastName = rows[rows.length - 1].name
+      lastId = rows[rows.length - 1].entity_id
+    }
+  } else {
+    await partners.each(processCandidate)
+  }
 
   summary.receivableTotals = [...receivableByCurrency.entries()]
     .map(([totalCurrency, amount]) => ({ currency: totalCurrency, amount }))
@@ -1921,6 +2252,15 @@ export async function searchBusinessPartnerAutocompleteSuggestions(
     includeEcommerce: options.includeEcommerce ?? true,
   }
 
+  if (localProductWorkspace(workspaceId)) {
+    const result = await readSqlitePartnerSearch(workspaceId, {
+      search, viewer, options: request, pageSize,
+      constraints: { allowedPartnerIds: constraints.allowedPartnerIds,
+        excludedPartnerIds, eligibleAgentPartnerIds },
+    })
+    return result.items.map(({ partner }) => normalizeRuntimePartnerName(partner))
+  }
+
   if (isOnline(workspaceId) && shouldUseCloudBusinessData(workspaceId)) {
     const visiblePartnerIds = await readBusinessPartnerGroupVisibility(workspaceId, viewer)
     const remoteItems: BusinessPartner[] = []
@@ -2040,6 +2380,16 @@ export function useBusinessPartnerDirectoryPage(
     queryFn: ({ signal }) => fetchRemoteBusinessPartnerDirectoryPage(workspaceId!, requestOptions, true, true, signal),
     enabled: useRemote && !groupVisibility.isLoading,
   })
+  const localSqlite = Boolean(workspaceId && localProductWorkspace(workspaceId))
+  const sqlitePageQuery = useQuery({
+    queryKey: [...queryKeys.businessPartners.directoryPage(workspaceId, requestOptions, {
+      ...viewer, groupVisibilityScope: groupVisibility.scopeKey,
+    }), 'sqlite'],
+    queryFn: () => readLocalBusinessPartnerDirectoryPage(workspaceId, requestOptions, viewer),
+    enabled: enabled && localSqlite && !groupVisibility.isLoading,
+    networkMode: 'always',
+    placeholderData: undefined,
+  })
   const matchingRemotePage = useMemo(() => {
     if (!useRemote || !remotePageQuery.data || groupVisibility.isLoading) return null
     return {
@@ -2052,6 +2402,7 @@ export function useBusinessPartnerDirectoryPage(
   const remoteErrorKey = remotePageQuery.isError ? queryKey : null
 
   const localPageResult = useLiveQuery(async () => {
+    if (localSqlite) return undefined
     if (groupVisibility.isLoading) return undefined
     if (!enabled || !workspaceId) return {
       scopeKey: queryKey,
@@ -2083,10 +2434,10 @@ export function useBusinessPartnerDirectoryPage(
       if (remoteErrorKey !== queryKey) return undefined
     }
     return { scopeKey: queryKey, page: await readLocalBusinessPartnerDirectoryPage(workspaceId, requestOptions, viewer) }
-  }, [enabled, groupVisibility.isLoading, requestOptionsKey, queryKey, matchingRemotePage, remoteErrorKey, useRemote, viewer.featureEnabled, viewer.role, viewer.userId, workspaceId])
+  }, [enabled, groupVisibility.isLoading, requestOptionsKey, queryKey, matchingRemotePage, remoteErrorKey, useRemote, localSqlite, viewer.featureEnabled, viewer.role, viewer.userId, workspaceId])
   const localOrCachedPage = localPageResult?.scopeKey === queryKey ? localPageResult.page : undefined
 
-  const page = localOrCachedPage ?? matchingRemotePage
+  const page = localSqlite ? sqlitePageQuery.data : localOrCachedPage ?? matchingRemotePage
   const items = page?.items ?? []
   const pageIdsKey = items.map((item) => item.id).join(',')
   const pageIds = useMemo(() => pageIdsKey ? pageIdsKey.split(',') : [], [pageIdsKey])
@@ -2186,7 +2537,7 @@ export function useBusinessPartnerDirectoryPage(
       queryKey: queryKeys.businessPartners.all(workspaceId),
     })
   }, [queryClient, workspaceId])
-  const isLoading = useRemote
+  const isLoading = localSqlite ? enabled && (groupVisibility.isLoading || sqlitePageQuery.isPending) : useRemote
     ? matchingRemotePage
       ? false
       : remotePageQuery.isError
@@ -2202,7 +2553,7 @@ export function useBusinessPartnerDirectoryPage(
     workspaceUsers: workspaceUsers ?? [],
     isLoading,
     isHydrating: useRemote && isLoading,
-    hydrationFailed: useRemote && remotePageQuery.isError,
+    hydrationFailed: localSqlite ? sqlitePageQuery.isError : useRemote && remotePageQuery.isError,
     visibilityScopeKey: groupVisibility.scopeKey,
     isVisibilityLoading: groupVisibility.isLoading,
     refresh,
@@ -2237,14 +2588,32 @@ export async function loadAllBusinessPartnerDirectoryRows(
 
 export function useBusinessPartnersByIds(workspaceId: string | undefined, partnerIds: string[]) {
   const online = useNetworkStatus()
+  const { user } = useAuth()
+  const { hasCapability } = useWorkspace()
+  const viewer = { userId: user?.id, role: user?.role, featureEnabled: hasCapability('businessPartnerGroupPrivacy') }
+  const visibility = useBusinessPartnerGroupVisibility(workspaceId, viewer)
   const normalizedIdsKey = [...new Set(partnerIds.filter(Boolean))].sort().join(',')
   const normalizedIds = useMemo(() => normalizedIdsKey ? normalizedIdsKey.split(',') : [], [normalizedIdsKey])
-  const partners = useLiveQuery(
-    async () => (await db.business_partners.bulkGet(normalizedIds))
+  const local = Boolean(workspaceId && localProductWorkspace(workspaceId))
+  const localPartners = useQuery({
+    queryKey: [...queryKeys.businessPartners.all(workspaceId), 'sqlite-by-ids', normalizedIds, viewer, visibility.scopeKey],
+    queryFn: async () => {
+      const rows = (await productRowsById(db.business_partners, normalizedIds, workspaceId))
+        .filter((row): row is BusinessPartner => Boolean(row && !row.isDeleted))
+      const visible = rows.filter(row => visibility.visiblePartnerIds === null || visibility.visiblePartnerIds.has(row.id))
+      const summaries: BusinessPartner[] = []
+      for (let i = 0; i < visible.length; i += 100) summaries.push(...await readLocalPartnerSummaries(workspaceId!, visible.slice(i, i + 100)))
+      return summaries.map(normalizeRuntimePartnerName)
+    },
+    enabled: local && !visibility.isLoading && !visibility.error, networkMode: 'always',
+  })
+  const cachedPartners = useLiveQuery(
+    async () => local ? undefined : (await db.business_partners.bulkGet(normalizedIds))
       .filter((partner): partner is BusinessPartner => Boolean(partner && !partner.isDeleted && partner.workspaceId === workspaceId))
       .map(normalizeRuntimePartnerName),
-    [normalizedIdsKey, workspaceId]
+    [local, normalizedIdsKey, workspaceId]
   )
+  const partners = local ? localPartners.data : cachedPartners
 
   useEffect(() => {
     if (!workspaceId || !normalizedIds.length || !online || !shouldUseCloudBusinessData(workspaceId)) return
@@ -2279,7 +2648,7 @@ export function useBusinessPartnersByIds(workspaceId: string | undefined, partne
   return partners ?? []
 }
 
-export function useBusinessPartners(workspaceId: string | undefined, filters?: PartnerFilterOptions) {
+export function useBusinessPartners(workspaceId: string | undefined, filters?: PartnerFilterOptions, includeFinancialSummaries = true) {
   const { user } = useAuth()
   const { hasCapability } = useWorkspace()
   const online = useNetworkStatus()
@@ -2292,10 +2661,18 @@ export function useBusinessPartners(workspaceId: string | undefined, filters?: P
     featureEnabled: hasCapability('businessPartnerGroupPrivacy'),
   }), [hasCapability, user?.id, user?.role])
 
-  const partners = useLiveQuery(
-    () => readBusinessPartners(workspaceId, filters, viewer),
-    [filtersKey, workspaceId, viewer.featureEnabled, viewer.role, viewer.userId]
+  const local = Boolean(workspaceId && localProductWorkspace(workspaceId))
+  const localPartners = useQuery({
+    queryKey: [...queryKeys.businessPartners.all(workspaceId), includeFinancialSummaries ? 'sqlite-collection' : 'sqlite-identities', filtersKey, viewer],
+    queryFn: () => readLocalBusinessPartnerDirectoryPage(workspaceId, { ...filters, page: 1, pageSize: 100 }, viewer, true, includeFinancialSummaries),
+    enabled: local,
+    networkMode: 'always',
+  })
+  const cachedPartners = useLiveQuery(
+    () => local ? undefined : readBusinessPartners(workspaceId, filters, viewer),
+    [local, filtersKey, workspaceId, viewer.featureEnabled, viewer.role, viewer.userId]
   )
+  const partners = local ? localPartners.data?.items : cachedPartners
 
   useEffect(() => {
     if (!workspaceId) {
@@ -2342,7 +2719,7 @@ export function useBusinessPartners(workspaceId: string | undefined, filters?: P
 
     const finishHydration = async () => {
       if (!shouldHydrate) {
-        await recalculateAllBusinessPartnerSummaries(workspaceId)
+        if (!localProductWorkspace(workspaceId)) await recalculateAllBusinessPartnerSummaries(workspaceId)
         return
       }
 
@@ -2378,6 +2755,11 @@ export function useBusinessPartners(workspaceId: string | undefined, filters?: P
   )
 }
 
+/** Identity-only collections avoid calculating financial summaries for pickers and name lookups. */
+export function useBusinessPartnerIdentities(workspaceId: string | undefined, filters?: PartnerFilterOptions) {
+  return useBusinessPartners(workspaceId, filters, false)
+}
+
 export function useBusinessPartnersLoading(workspaceId: string | undefined, filters?: PartnerFilterOptions) {
   const { user } = useAuth()
   const { hasCapability } = useWorkspace()
@@ -2387,12 +2769,17 @@ export function useBusinessPartnersLoading(workspaceId: string | undefined, filt
     role: user?.role,
     featureEnabled: hasCapability('businessPartnerGroupPrivacy'),
   }
+  const local = Boolean(workspaceId && localProductWorkspace(workspaceId))
+  const localResult = useQuery({
+    queryKey: [...queryKeys.businessPartners.all(workspaceId), 'sqlite-loading', filtersKey, viewer],
+    queryFn: () => readSqlitePartnerSearch(workspaceId!, { search: '', viewer, options: filters ?? {}, pageSize: 1 }),
+    enabled: local, networkMode: 'always',
+  })
   const partners = useLiveQuery(
-    () => readBusinessPartners(workspaceId, filters, viewer),
-    [filtersKey, workspaceId, viewer.featureEnabled, viewer.role, viewer.userId]
+    () => local ? undefined : readBusinessPartners(workspaceId, filters, viewer),
+    [local, filtersKey, workspaceId, viewer.featureEnabled, viewer.role, viewer.userId]
   )
-
-  return Boolean(workspaceId) && partners === undefined
+  return Boolean(workspaceId) && (local ? localResult.isPending : partners === undefined)
 }
 
 export function useBusinessPartner(partnerId: string | undefined) {
@@ -2405,14 +2792,28 @@ export function useBusinessPartner(partnerId: string | undefined) {
     role: user?.role,
     featureEnabled: hasCapability('businessPartnerGroupPrivacy'),
   }
-  const partner = useLiveQuery(async () => {
+  const local = Boolean(activeWorkspaceId && localProductWorkspace(activeWorkspaceId))
+  const cachedPartner = useLiveQuery(async () => {
+    if (local) return undefined
     if (!partnerId) return undefined
     const candidate = await getPartnerByAnyId(partnerId)
     if (!candidate || candidate.workspaceId !== activeWorkspaceId || !await canViewPartnerForGroupPrivacy(candidate, viewer)) return undefined
     return candidate
-  }, [activeWorkspaceId, partnerId, viewer.featureEnabled, viewer.role, viewer.userId])
+  }, [activeWorkspaceId, local, partnerId, viewer.featureEnabled, viewer.role, viewer.userId])
 
   const visibility = useBusinessPartnerGroupVisibility(activeWorkspaceId, viewer)
+  const localPartner = useQuery({
+    queryKey: [...queryKeys.businessPartners.all(activeWorkspaceId), 'sqlite-identity', partnerId,
+      viewer, visibility.scopeKey],
+    queryFn: async () => {
+      const candidate = await getPartnerByAnyId(partnerId!, activeWorkspaceId)
+      return candidate && candidate.workspaceId === activeWorkspaceId
+        && await canViewPartnerForGroupPrivacy(candidate, viewer) ? candidate : null
+    },
+    enabled: local && Boolean(partnerId) && !visibility.isLoading,
+    networkMode: 'always', placeholderData: undefined,
+  })
+  const partner = local ? localPartner.data ?? undefined : cachedPartner
   const summary = useQuery({
     queryKey: queryKeys.businessPartners.summary(activeWorkspaceId, partner?.id, {
       ...viewer, groupVisibilityScope: visibility.scopeKey,
@@ -2420,6 +2821,19 @@ export function useBusinessPartner(partnerId: string | undefined) {
     enabled: Boolean(partner?.id && partner.workspaceId === activeWorkspaceId && activeWorkspaceId && online
       && shouldUseCloudBusinessData(activeWorkspaceId) && !visibility.isLoading),
     queryFn: ({ signal }) => fetchBusinessPartnerSummary(activeWorkspaceId!, partner!.id, signal),
+  })
+  const localSummary = useQuery({
+    queryKey: [...queryKeys.businessPartners.summary(activeWorkspaceId, partner?.id, {
+      ...viewer, groupVisibilityScope: visibility.scopeKey,
+    }), 'sqlite'],
+    queryFn: async () => {
+      const current = await productRow(db.business_partners, partner!.id, activeWorkspaceId)
+      if (!current || current.isDeleted || current.workspaceId !== activeWorkspaceId) return null
+      return (await readLocalPartnerSummaries(activeWorkspaceId!, [current]))[0]
+    },
+    enabled: Boolean(activeWorkspaceId && localProductWorkspace(activeWorkspaceId) && partner?.id && !visibility.isLoading),
+    networkMode: 'always',
+    placeholderData: undefined,
   })
 
   useEffect(() => {
@@ -2436,11 +2850,12 @@ export function useBusinessPartner(partnerId: string | undefined) {
 
   return useMemo(() => {
     if (partner && partner.workspaceId !== activeWorkspaceId) return undefined
+    if (localProductWorkspace(activeWorkspaceId)) return localSummary.data ?? undefined
     if (!partner || !shouldUseCloudBusinessData(activeWorkspaceId)) return partner
     const confirmed = summary.data ?? (partner.summarySource === 'server' ? partner : undefined)
     return confirmed ? { ...partner, ...pickPartnerSummary(confirmed),
       defaultCurrency: confirmed.summaryDefaultCurrency ?? confirmed.defaultCurrency } : partner
-  }, [activeWorkspaceId, partner, summary.data])
+  }, [activeWorkspaceId, partner, summary.data, localSummary.data])
 }
 
 export function pickPartnerSummary(partner: BusinessPartner): Partial<BusinessPartner> {
@@ -2495,6 +2910,10 @@ async function canViewPartnerForGroupPrivacy(
   viewer: BusinessPartnerGroupPrivacyViewer,
 ) {
   if (!viewer.featureEnabled || viewer.role === 'admin') return true
+  if (localProductWorkspace(partner.workspaceId)) {
+    const ids = await readBusinessPartnerGroupVisibility(partner.workspaceId, viewer)
+    return ids === null || ids.has(partner.id)
+  }
   const [groups, groupUsers, groupPartners] = await Promise.all([
     db.business_partner_groups.where('workspaceId').equals(partner.workspaceId).toArray(),
     db.business_partner_group_users.where('workspaceId').equals(partner.workspaceId).toArray(),
@@ -2505,31 +2924,19 @@ async function canViewPartnerForGroupPrivacy(
 }
 
 export function useAgents(workspaceId: string | undefined) {
-  const agents = useLiveQuery(
-    () =>
-      workspaceId
-        ? db.agents
-            .where('workspaceId')
-            .equals(workspaceId)
-            .and((item) => !item.isDeleted)
-            .toArray()
-        : [],
+  const result = useProductReadState(workspaceId, 'partner-agents',
+    () => workspaceId ? productRows(db.agents, workspaceId, { isDeleted: false },
+      () => db.agents.where('workspaceId').equals(workspaceId).and(item => !item.isDeleted).toArray()) : [],
     [workspaceId]
   )
-
-  return useLiveCollection(agents, Boolean(workspaceId) && agents === undefined)
+  return useLiveCollection(result.data, Boolean(workspaceId) && !result.isReady)
 }
 
 export function useCustomAgentTypes(workspaceId: string | undefined) {
   const online = useNetworkStatus()
-  const customAgentTypes = useLiveQuery(
-    () => workspaceId
-      ? db.agent_types
-          .where('workspaceId')
-          .equals(workspaceId)
-          .and((item) => !item.isDeleted)
-          .toArray()
-      : [],
+  const result = useProductReadState(workspaceId, 'partner-agent-types',
+    () => workspaceId ? productRows(db.agent_types, workspaceId, { isDeleted: false },
+      () => db.agent_types.where('workspaceId').equals(workspaceId).and(item => !item.isDeleted).toArray()) : [],
     [workspaceId]
   )
 
@@ -2540,7 +2947,7 @@ export function useCustomAgentTypes(workspaceId: string | undefined) {
     })
   }, [online, workspaceId])
 
-  return useLiveCollection(customAgentTypes, Boolean(workspaceId) && customAgentTypes === undefined)
+  return useLiveCollection(result.data, Boolean(workspaceId) && !result.isReady)
 }
 
 function normalizeCustomAgentTypeInput(input: CustomAgentTypeInput): CustomAgentTypeInput {
@@ -2635,20 +3042,21 @@ export async function deleteCustomAgentType(id: string): Promise<void> {
 }
 
 export function useAgent(agentId: string | null | undefined) {
-  return useLiveQuery(async () => {
-    if (!agentId) {
-      return undefined
-    }
-    const agent = await db.agents.get(agentId)
+  const { activeWorkspace } = useWorkspace()
+  const workspaceId = activeWorkspace?.id
+  return useProductReadState(workspaceId, 'partner-agent', async () => {
+    if (!agentId) return undefined
+    const agent = await productRow(db.agents, agentId, workspaceId)
     return agent && !agent.isDeleted ? agent : undefined
-  }, [agentId])
+  }, [agentId, workspaceId]).data
 }
 
 async function createBusinessPartnerInternal(
   workspaceId: string,
   data: BusinessPartnerCreateInput,
   options?: BusinessPartnerRoleAccessOptions,
-  trace?: CrudTraceHandle
+  trace?: CrudTraceHandle,
+  writes?: PartnerLocalWrites
 ) {
   if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerPreparation', 'application', () => assertBusinessPartnerRoleAllowed(data.role, options))
@@ -2678,6 +3086,7 @@ async function createBusinessPartnerInternal(
   const normalizedAgentInput = roleIncludesAgent(data.role)
     ? await normalizeAgentFacetInput(workspaceId, agentInput)
     : undefined
+  validateLocalAgentLink(writes, normalizedAgentInput?.linkedUserId)
   if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLookup', 'data', () => assertAgentLinkedUserAvailable(workspaceId, normalizedAgentInput?.linkedUserId))
   } else {
@@ -2718,7 +3127,11 @@ async function createBusinessPartnerInternal(
   }) as BusinessPartner
   trace?.setEntityId(partner.id)
 
-  if (trace) {
+  if (writes) {
+    await putPartnerRow(db.business_partners, partner, writes)
+    await assignNewBusinessPartnerToCreatorGroups(workspaceId, partner.id, partner,
+      rows => rows.forEach(row => writes.put(db.business_partner_group_partners, row)))
+  } else if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.business_partners.put(partner), 'crudDebugger.details.dexiePersistence')
     await trace.measure('crudDebugger.stages.businessPartnerGroupAssignment', 'data', () => assignNewBusinessPartnerToCreatorGroups(workspaceId, partner.id), 'crudDebugger.details.businessPartnerGroupAssignment')
   } else {
@@ -2729,21 +3142,21 @@ async function createBusinessPartnerInternal(
 
   let workingPartner = partner
   if (roleIncludesCustomer(partner.role)) {
-    const customer = await createFacetFromPartner(workingPartner, 'customer', trace)
+    const customer = await createFacetFromPartner(workingPartner, 'customer', trace, writes)
     workingPartner = {
       ...workingPartner,
       customerFacetId: customer.id
     }
   }
   if (roleIncludesSupplier(partner.role)) {
-    const supplier = await createFacetFromPartner(workingPartner, 'supplier', trace)
+    const supplier = await createFacetFromPartner(workingPartner, 'supplier', trace, writes)
     workingPartner = {
       ...workingPartner,
       supplierFacetId: supplier.id
     }
   }
   if (roleIncludesAgent(partner.role)) {
-    const agent = await createOrUpdateAgentFacet(workingPartner, normalizedAgentInput, trace)
+    const agent = await createOrUpdateAgentFacet(workingPartner, normalizedAgentInput, trace, writes)
     workingPartner = {
       ...workingPartner,
       agentFacetId: agent.id
@@ -2762,7 +3175,9 @@ async function createBusinessPartnerInternal(
       version: workingPartner.version + 1,
       ...getSyncMetadata(workspaceId, now)
     }
-    if (trace) {
+    if (writes) {
+      await putPartnerRow(db.business_partners, workingPartner, writes)
+    } else if (trace) {
       await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.business_partners.put(workingPartner), 'crudDebugger.details.dexiePersistence')
     } else {
       await db.business_partners.put(workingPartner)
@@ -2783,15 +3198,19 @@ export function createBusinessPartner(
   data: BusinessPartnerCreateInput,
   options?: BusinessPartnerRoleAccessOptions
 ): Promise<BusinessPartner> {
-  if (!isCrudDebuggerEnabled()) return createBusinessPartnerInternal(workspaceId, data, options)
-  return runCrudOperation({ action: 'create', entityKey: 'businessPartner', workspaceId }, (trace) => createBusinessPartnerInternal(workspaceId, data, options, trace))
+  if (!isCrudDebuggerEnabled()) {
+    return runLocalPartnerTransaction(workspaceId, writes => createBusinessPartnerInternal(workspaceId, data, options, undefined, writes))
+  }
+  return runCrudOperation({ action: 'create', entityKey: 'businessPartner', workspaceId }, trace =>
+    runLocalPartnerTransaction(workspaceId, writes => createBusinessPartnerInternal(workspaceId, data, options, trace, writes), trace))
 }
 
 async function updateBusinessPartnerInternal(
   id: string,
   data: BusinessPartnerUpdateInput,
   options?: BusinessPartnerRoleAccessOptions,
-  trace?: CrudTraceHandle
+  trace?: CrudTraceHandle,
+  writes?: PartnerLocalWrites
 ) {
   const visiblePartner = trace
     ? await trace.measure('crudDebugger.stages.businessPartnerLookup', 'data', () => getPartnerByAnyId(id))
@@ -2849,12 +3268,21 @@ async function updateBusinessPartnerInternal(
     assertBusinessPartnerRoleAllowed(nextRole, options)
     await assertRoleRemovalAllowed(existing, nextRole)
   }
+  if (writes && roleIncludesCustomer(existing.role) && !roleIncludesCustomer(nextRole)) {
+    writes.validate(connection => assertLocalHistoryAtCommit(connection, existing, 'customer'))
+  }
+  if (writes && roleIncludesSupplier(existing.role) && !roleIncludesSupplier(nextRole)) {
+    writes.validate(connection => assertLocalHistoryAtCommit(connection, existing, 'supplier'))
+  }
   const existingAgent = existing.agentFacetId
-    ? await db.agents.get(existing.agentFacetId)
-    : await db.agents.where('businessPartnerId').equals(existing.id).first()
+    ? await productRow(db.agents, existing.agentFacetId, existing.workspaceId)
+    : localProductWorkspace(existing.workspaceId)
+      ? (await productRows(db.agents, existing.workspaceId, { businessPartnerId: existing.id }, () => Promise.resolve([])))[0]
+      : await db.agents.where('businessPartnerId').equals(existing.id).first()
   const normalizedAgentInput = roleIncludesAgent(nextRole)
     ? await normalizeAgentFacetInput(existing.workspaceId, agentInput, existingAgent)
     : undefined
+  validateLocalAgentLink(writes, normalizedAgentInput?.linkedUserId, existingAgent?.id)
   if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLookup', 'data', () => assertAgentLinkedUserAvailable(existing.workspaceId, normalizedAgentInput?.linkedUserId, existingAgent?.id))
   } else {
@@ -2893,10 +3321,12 @@ async function updateBusinessPartnerInternal(
   }
 
   if (!roleIncludesSupplier(nextRole) && existing.supplierFacetId) {
-    await retireSupplierFacet(existing, now, trace)
+    await retireSupplierFacet(existing, now, trace, writes)
   }
 
-  if (trace) {
+  if (writes) {
+    await putPartnerRow(db.business_partners, updated, writes)
+  } else if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.business_partners.put(updated), 'crudDebugger.details.dexiePersistence')
   } else {
     await db.business_partners.put(updated)
@@ -2904,7 +3334,7 @@ async function updateBusinessPartnerInternal(
   let partnerSyncSucceeded = await syncUpsertEntities('business_partners', [updated as unknown as SyncEntity], existing.workspaceId, trace)
 
   if (roleIncludesCustomer(nextRole) && !updated.customerFacetId) {
-    const customer = await createFacetFromPartner(updated, 'customer', trace)
+    const customer = await createFacetFromPartner(updated, 'customer', trace, writes)
     updated = {
       ...updated,
       customerFacetId: customer.id,
@@ -2913,7 +3343,7 @@ async function updateBusinessPartnerInternal(
   }
 
   if (roleIncludesSupplier(nextRole) && !updated.supplierFacetId) {
-    const supplier = await createFacetFromPartner(updated, 'supplier', trace)
+    const supplier = await createFacetFromPartner(updated, 'supplier', trace, writes)
     updated = {
       ...updated,
       supplierFacetId: supplier.id,
@@ -2921,13 +3351,13 @@ async function updateBusinessPartnerInternal(
     }
   }
   if (roleIncludesAgent(nextRole)) {
-    const agent = await createOrUpdateAgentFacet(updated, normalizedAgentInput, trace)
+    const agent = await createOrUpdateAgentFacet(updated, normalizedAgentInput, trace, writes)
     updated = {
       ...updated,
       agentFacetId: agent.id
     }
   } else if (roleIncludesAgent(existing.role)) {
-    await setAgentFacetInactive(existing, trace)
+    await setAgentFacetInactive(existing, trace, writes)
   }
 
   if (
@@ -2942,7 +3372,9 @@ async function updateBusinessPartnerInternal(
       version: updated.version + 1,
       ...getSyncMetadata(existing.workspaceId, timestamp)
     }
-    if (trace) {
+    if (writes) {
+      await putPartnerRow(db.business_partners, updated, writes)
+    } else if (trace) {
       await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.business_partners.put(updated), 'crudDebugger.details.dexiePersistence')
     } else {
       await db.business_partners.put(updated)
@@ -2950,7 +3382,7 @@ async function updateBusinessPartnerInternal(
     partnerSyncSucceeded = await syncUpsertEntities('business_partners', [updated as unknown as SyncEntity], existing.workspaceId, trace)
   }
 
-  await mirrorPartnerToFacets(updated, trace)
+  await mirrorPartnerToFacets(updated, trace, writes)
   // Contact details, limits and Price Book assignments do not change ledger
   // totals. Transaction mutations already refresh their affected summaries.
   const summaryInputsChanged = updated.defaultCurrency !== existing.defaultCurrency
@@ -2958,7 +3390,7 @@ async function updateBusinessPartnerInternal(
     || updated.customerFacetId !== existing.customerFacetId
     || updated.supplierFacetId !== existing.supplierFacetId
     || updated.agentFacetId !== existing.agentFacetId
-  if (summaryInputsChanged) {
+  if (summaryInputsChanged && !localProductWorkspace(existing.workspaceId)) {
     if (trace) {
       await trace.measure('crudDebugger.stages.businessPartnerSummary', 'unknown', () => recalculateBusinessPartnerSummary(existing.workspaceId, updated.id), 'crudDebugger.details.businessPartnerSummaryBoundary')
     } else {
@@ -2982,11 +3414,13 @@ export function updateBusinessPartner(
   data: BusinessPartnerUpdateInput,
   options?: BusinessPartnerRoleAccessOptions
 ): Promise<BusinessPartner> {
-  if (!isCrudDebuggerEnabled()) return updateBusinessPartnerInternal(id, data, options)
-  return runCrudOperation({ action: 'update', entityKey: 'businessPartner', entityId: id }, (trace) => updateBusinessPartnerInternal(id, data, options, trace))
+  return runPartnerMutation(id, writes => {
+    if (!isCrudDebuggerEnabled()) return updateBusinessPartnerInternal(id, data, options, undefined, writes)
+    return runCrudOperation({ action: 'update', entityKey: 'businessPartner', entityId: id }, (trace) => updateBusinessPartnerInternal(id, data, options, trace, writes))
+  })
 }
 
-async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle) {
+async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
   const partner = trace
     ? await trace.measure('crudDebugger.stages.businessPartnerLookup', 'data', () => getBusinessPartnerByAnyId(id))
     : await getBusinessPartnerByAnyId(id)
@@ -3004,9 +3438,13 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
     ? await trace.measure('crudDebugger.stages.businessPartnerLookup', 'data', loadRelatedHistory)
     : await loadRelatedHistory()
 
-  if (salesOrders.length > 0 || purchaseOrders.length > 0 || loans.length > 0) {
+  const otherHistory = localProductWorkspace(partner.workspaceId)
+    ? await hasLocalPartnerFinancialHistory(partner)
+    : false
+  if (salesOrders.length > 0 || purchaseOrders.length > 0 || loans.length > 0 || otherHistory) {
     throw new Error('Business partner with transaction history cannot be deleted')
   }
+  if (writes) writes.validate(connection => assertLocalHistoryAtCommit(connection, partner, 'all'))
 
   const now = new Date().toISOString()
   const deletedPartner: BusinessPartner = {
@@ -3016,14 +3454,16 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
     version: partner.version + 1,
     ...getSyncMetadata(partner.workspaceId, now)
   }
-  if (trace) {
+  if (writes) {
+    await putPartnerRow(db.business_partners, deletedPartner, writes)
+  } else if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.business_partners.put(deletedPartner), 'crudDebugger.details.dexiePersistence')
   } else {
     await db.business_partners.put(deletedPartner)
   }
 
   if (partner.customerFacetId) {
-    const customer = await db.customers.get(partner.customerFacetId)
+    const customer = await productRow(db.customers, partner.customerFacetId, partner.workspaceId)
     if (customer && !customer.isDeleted) {
       const deletedCustomer = {
         ...customer,
@@ -3032,7 +3472,9 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
         version: customer.version + 1,
         ...getSyncMetadata(customer.workspaceId, now)
       }
-      if (trace) {
+      if (writes) {
+        await putPartnerRow(db.customers, deletedCustomer, writes)
+      } else if (trace) {
         await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.customers.put(deletedCustomer), 'crudDebugger.details.dexiePersistence')
       } else {
         await db.customers.put(deletedCustomer)
@@ -3042,7 +3484,7 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
   }
 
   if (partner.supplierFacetId) {
-    const supplier = await db.suppliers.get(partner.supplierFacetId)
+    const supplier = await productRow(db.suppliers, partner.supplierFacetId, partner.workspaceId)
     if (supplier && !supplier.isDeleted) {
       const deletedSupplier = {
         ...supplier,
@@ -3051,7 +3493,9 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
         version: supplier.version + 1,
         ...getSyncMetadata(supplier.workspaceId, now)
       }
-      if (trace) {
+      if (writes) {
+        await putPartnerRow(db.suppliers, deletedSupplier, writes)
+      } else if (trace) {
         await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.suppliers.put(deletedSupplier), 'crudDebugger.details.dexiePersistence')
       } else {
         await db.suppliers.put(deletedSupplier)
@@ -3061,7 +3505,7 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
   }
 
   if (partner.agentFacetId) {
-    const agent = await db.agents.get(partner.agentFacetId)
+    const agent = await productRow(db.agents, partner.agentFacetId, partner.workspaceId)
     if (agent && !agent.isDeleted) {
       const deletedAgent = {
         ...agent,
@@ -3070,7 +3514,9 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
         version: agent.version + 1,
         ...getSyncMetadata(agent.workspaceId, now)
       }
-      if (trace) {
+      if (writes) {
+        await putPartnerRow(db.agents, deletedAgent, writes)
+      } else if (trace) {
         await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.agents.put(deletedAgent), 'crudDebugger.details.dexiePersistence')
       } else {
         await db.agents.put(deletedAgent)
@@ -3087,12 +3533,31 @@ async function deleteBusinessPartnerInternal(id: string, trace?: CrudTraceHandle
   invalidateBusinessPartnerDirectory(deletedPartner.workspaceId)
 }
 
-export function deleteBusinessPartner(id: string): Promise<void> {
-  if (!isCrudDebuggerEnabled()) return deleteBusinessPartnerInternal(id)
-  return runCrudOperation({ action: 'delete', entityKey: 'businessPartner', entityId: id }, (trace) => deleteBusinessPartnerInternal(id, trace))
+async function hasLocalPartnerFinancialHistory(partner: BusinessPartner) {
+  const aliases = await readLocalPartnerAliases(partner.workspaceId, [partner.id])
+  for (const [table, field] of [
+    ['installment_sales', 'customerBusinessPartnerId'],
+    ['payment_transactions', 'metadata.businessPartnerId'],
+  ] as const) {
+    const sql = new ProductSql()
+    const source = productSource(table, partner.workspaceId, sql)
+    const ids = sql.list([...(aliases.get(partner.id) ?? [partner.id])])
+    const rows = await selectProductSql<{ found: number }>(partner.workspaceId,
+      `SELECT 1 AS found FROM ${source} WHERE coalesce(json_extract(payload,'$.isDeleted'),0)=0
+        AND json_extract(payload,'$.${field}') IN ${ids} LIMIT 1`, sql.values)
+    if (rows.length) return true
+  }
+  return false
 }
 
-async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondaryPartnerId: string, trace?: CrudTraceHandle) {
+export function deleteBusinessPartner(id: string): Promise<void> {
+  return runPartnerMutation(id, writes => {
+    if (!isCrudDebuggerEnabled()) return deleteBusinessPartnerInternal(id, undefined, writes)
+    return runCrudOperation({ action: 'delete', entityKey: 'businessPartner', entityId: id }, (trace) => deleteBusinessPartnerInternal(id, trace, writes))
+  })
+}
+
+async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondaryPartnerId: string, trace?: CrudTraceHandle, writes?: PartnerLocalWrites) {
   const loadPartners = () => Promise.all([
     getBusinessPartnerByAnyId(primaryPartnerId),
     getBusinessPartnerByAnyId(secondaryPartnerId)
@@ -3106,6 +3571,8 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
   if (primary.workspaceId !== secondary.workspaceId) {
     throw new Error('Partners must belong to the same workspace')
   }
+  if (writes && primary.id === secondary.id) throw new Error('Cannot merge a partner with itself')
+  if (writes) validateLocalPartnerVisibility(writes, secondary.id)
   trace?.setWorkspaceMode(getWorkspaceDataMode(primary.workspaceId))
   if (roleIncludesAgent(primary.role) !== roleIncludesAgent(secondary.role)) {
     throw new Error('Agents can only be merged with other agents')
@@ -3142,7 +3609,10 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
     ...getSyncMetadata(secondary.workspaceId, now)
   }
 
-  if (trace) {
+  if (writes) {
+    writes.put(db.business_partners, mergedPrimary)
+    writes.put(db.business_partners, mergedSecondary)
+  } else if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerLocalWrite', 'persistence', () => db.business_partners.bulkPut([mergedPrimary, mergedSecondary]), 'crudDebugger.details.dexiePersistence')
   } else {
     await db.business_partners.bulkPut([mergedPrimary, mergedSecondary])
@@ -3155,7 +3625,7 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
   )
 
   if (secondary.customerFacetId) {
-    const customer = await db.customers.get(secondary.customerFacetId)
+    const customer = await productRow(db.customers, secondary.customerFacetId, secondary.workspaceId)
     if (customer) {
       await syncCustomerFacet({
         ...customer,
@@ -3163,12 +3633,12 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
         updatedAt: now,
         version: customer.version + 1,
         ...getSyncMetadata(primary.workspaceId, now)
-      }, trace)
+      }, trace, writes)
     }
   }
 
   if (secondary.supplierFacetId) {
-    const supplier = await db.suppliers.get(secondary.supplierFacetId)
+    const supplier = await productRow(db.suppliers, secondary.supplierFacetId, secondary.workspaceId)
     if (supplier) {
       await syncSupplierFacet({
         ...supplier,
@@ -3176,12 +3646,12 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
         updatedAt: now,
         version: supplier.version + 1,
         ...getSyncMetadata(primary.workspaceId, now)
-      }, trace)
+      }, trace, writes)
     }
   }
 
   if (secondary.agentFacetId) {
-    const agent = await db.agents.get(secondary.agentFacetId)
+    const agent = await productRow(db.agents, secondary.agentFacetId, secondary.workspaceId)
     if (agent) {
       await syncAgentFacet({
         ...agent,
@@ -3190,25 +3660,31 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
         updatedAt: now,
         version: agent.version + 1,
         ...getSyncMetadata(primary.workspaceId, now)
-      }, trace)
+      }, trace, writes)
     }
   }
 
   if (mergedRole !== 'agent') {
-    await setAgentFacetInactive(mergedPrimary)
+    await setAgentFacetInactive(mergedPrimary, undefined, writes)
   }
 
-  const salesOrders = await db.sales_orders
+  const salesOrders = localOrderWorkspace(primary.workspaceId)
+    ? await getPartnerSalesOrders(secondary)
+    : await db.sales_orders
     .where('workspaceId')
     .equals(primary.workspaceId)
     .and((item) => !item.isDeleted && item.businessPartnerId === secondary.id)
     .toArray()
-  const purchaseOrders = await db.purchase_orders
+  const purchaseOrders = localOrderWorkspace(primary.workspaceId)
+    ? await getPartnerPurchaseOrders(secondary)
+    : await db.purchase_orders
     .where('workspaceId')
     .equals(primary.workspaceId)
     .and((item) => !item.isDeleted && item.businessPartnerId === secondary.id)
     .toArray()
-  const loans = await db.loans
+  const loans = localProductWorkspace(primary.workspaceId)
+    ? await getPartnerLoans(secondary)
+    : await db.loans
     .where('workspaceId')
     .equals(primary.workspaceId)
     .and((item) => !item.isDeleted && item.linkedPartyId === secondary.id)
@@ -3217,7 +3693,11 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
   const remapRelatedRecords = async () => {
     await Promise.all(
       salesOrders.map((order) =>
-        db.sales_orders.update(order.id, {
+        localOrderWorkspace(primary.workspaceId)
+          ? putPartnerRow(db.sales_orders, { ...order, businessPartnerId: primary.id,
+            customerId: mergedPrimary.customerFacetId || order.customerId,
+            updatedAt: now, version: order.version + 1 }, writes)
+          : db.sales_orders.update(order.id, {
           businessPartnerId: primary.id,
           customerId: mergedPrimary.customerFacetId || order.customerId
         })
@@ -3225,7 +3705,11 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
     )
     await Promise.all(
       purchaseOrders.map((order) =>
-        db.purchase_orders.update(order.id, {
+        localOrderWorkspace(primary.workspaceId)
+          ? putPartnerRow(db.purchase_orders, { ...order, businessPartnerId: primary.id,
+            supplierId: mergedPrimary.supplierFacetId || order.supplierId,
+            updatedAt: now, version: order.version + 1 }, writes)
+          : db.purchase_orders.update(order.id, {
           businessPartnerId: primary.id,
           supplierId: mergedPrimary.supplierFacetId || order.supplierId
         })
@@ -3233,7 +3717,10 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
     )
     await Promise.all(
       loans.map((loan) =>
-        db.loans.update(loan.id, {
+        localProductWorkspace(primary.workspaceId)
+          ? putPartnerRow(db.loans, { ...loan, linkedPartyId: primary.id, linkedPartyType: 'business_partner',
+            updatedAt: now, version: loan.version + 1 }, writes)
+          : db.loans.update(loan.id, {
           linkedPartyId: primary.id,
           linkedPartyType: 'business_partner'
         })
@@ -3246,7 +3733,7 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
     await remapRelatedRecords()
   }
 
-  await mirrorPartnerToFacets(mergedPrimary, trace)
+  await mirrorPartnerToFacets(mergedPrimary, trace, writes)
   if (trace) {
     await trace.measure('crudDebugger.stages.businessPartnerSummary', 'unknown', () => recalculateBusinessPartnerSummary(primary.workspaceId, primary.id), 'crudDebugger.details.businessPartnerSummaryBoundary')
   } else {
@@ -3257,22 +3744,45 @@ async function mergeBusinessPartnersInternal(primaryPartnerId: string, secondary
 }
 
 export function mergeBusinessPartners(primaryPartnerId: string, secondaryPartnerId: string): Promise<BusinessPartner> {
-  if (!isCrudDebuggerEnabled()) return mergeBusinessPartnersInternal(primaryPartnerId, secondaryPartnerId)
-  return runCrudOperation({ action: 'update', entityKey: 'businessPartner', entityId: primaryPartnerId }, (trace) => mergeBusinessPartnersInternal(primaryPartnerId, secondaryPartnerId, trace))
+  return runPartnerMutation(primaryPartnerId, writes => {
+    if (!isCrudDebuggerEnabled()) return mergeBusinessPartnersInternal(primaryPartnerId, secondaryPartnerId, undefined, writes)
+    return runCrudOperation({ action: 'update', entityKey: 'businessPartner', entityId: primaryPartnerId }, (trace) => mergeBusinessPartnersInternal(primaryPartnerId, secondaryPartnerId, trace, writes))
+  })
 }
 
 export function useCustomers(workspaceId: string | undefined) {
-  const partners = useBusinessPartners(workspaceId, { roles: ['customer'] })
+  const partners = useBusinessPartners(workspaceId, { roles: ['customer'] }, true)
   return partners.filter((partner) => roleIncludesCustomer(partner.role)).map(partnerToCustomer)
 }
 
 export function useSuppliers(workspaceId: string | undefined) {
-  const partners = useBusinessPartners(workspaceId, { roles: ['supplier'] })
+  const partners = useBusinessPartners(workspaceId, { roles: ['supplier'] }, true)
   return partners.filter((partner) => roleIncludesSupplier(partner.role)).map(partnerToSupplier)
 }
 
+function useLocalPartnerProjection(id: string | undefined) {
+  const { activeWorkspace, hasCapability } = useWorkspace()
+  const { user } = useAuth()
+  const workspaceId = activeWorkspace?.id ?? user?.workspaceId
+  const enabled = Boolean(workspaceId && localProductWorkspace(workspaceId))
+  const query = useQuery({
+    queryKey: [...queryKeys.businessPartners.all(workspaceId), 'sqlite-projection', id,
+      user?.id, user?.role, hasCapability('businessPartnerGroupPrivacy')],
+    queryFn: async () => {
+      const partner = await getBusinessPartnerByAnyId(id!, workspaceId)
+      if (!partner || partner.workspaceId !== workspaceId) return null
+      const current = await productRow(db.business_partners, partner.id, workspaceId)
+      return current && !current.isDeleted ? (await readLocalPartnerSummaries(workspaceId!, [current]))[0] : null
+    },
+    enabled: enabled && Boolean(id), networkMode: 'always',
+  })
+  return { enabled, partner: query.data }
+}
+
 export function useCustomer(customerId: string | undefined) {
-  return useLiveQuery(async () => {
+  const local = useLocalPartnerProjection(customerId)
+  const cached = useLiveQuery(async () => {
+    if (local.enabled) return undefined
     if (!customerId) {
       return undefined
     }
@@ -3283,11 +3793,14 @@ export function useCustomer(customerId: string | undefined) {
     }
 
     return partnerToCustomer(partner)
-  }, [customerId])
+  }, [customerId, local.enabled])
+  return local.enabled ? local.partner && roleIncludesCustomer(local.partner.role) ? partnerToCustomer(local.partner) : undefined : cached
 }
 
 export function useSupplier(supplierId: string | undefined) {
-  return useLiveQuery(async () => {
+  const local = useLocalPartnerProjection(supplierId)
+  const cached = useLiveQuery(async () => {
+    if (local.enabled) return undefined
     if (!supplierId) {
       return undefined
     }
@@ -3298,7 +3811,8 @@ export function useSupplier(supplierId: string | undefined) {
     }
 
     return partnerToSupplier(partner)
-  }, [supplierId])
+  }, [supplierId, local.enabled])
+  return local.enabled ? local.partner && roleIncludesSupplier(local.partner.role) ? partnerToSupplier(local.partner) : undefined : cached
 }
 
 export async function createCustomer(

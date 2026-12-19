@@ -1,3 +1,4 @@
+import { localProductWorkspace, firstProductRow, productRow, productRows } from '@/local-db/productSqlite'
 import { db } from './database'
 import type { Product, ProductBarcode } from './models'
 import { normalizeBarcodeScannerText } from '@/lib/barcodeScanner'
@@ -54,11 +55,12 @@ export async function findActiveProductBarcodeByValue(
         return undefined
     }
 
-    return db.product_barcodes
+    return firstProductRow(db.product_barcodes, workspaceId, { barcode: normalizedBarcode, isDeleted: false, excludeId: options?.excludeId },
+        () => db.product_barcodes
         .where('[workspaceId+barcode]')
         .equals([workspaceId, normalizedBarcode])
         .and((row) => !row.isDeleted && row.id !== options?.excludeId)
-        .first()
+        .first())
 }
 
 function buildProductBarcodeCache(rows: ProductBarcode[]) {
@@ -81,8 +83,9 @@ export async function syncProductBarcodeCache(productId: string): Promise<void> 
     }
 
     const [product, barcodeRows] = await Promise.all([
-        db.products.get(productId),
-        db.product_barcodes.where('productId').equals(productId).toArray()
+        productRow(db.products, productId),
+        productRows(db.product_barcodes, undefined, { productId },
+            () => db.product_barcodes.where('productId').equals(productId).toArray())
     ])
 
     if (!product) {
@@ -94,7 +97,8 @@ export async function syncProductBarcodeCache(productId: string): Promise<void> 
         return
     }
 
-    await db.products.update(productId, nextCache)
+    if (localProductWorkspace(product.workspaceId)) await db.products.put({ ...product, ...nextCache })
+    else await db.products.update(productId, nextCache)
 }
 
 export async function syncProductBarcodeCachesForWorkspace(workspaceId: string): Promise<void> {
@@ -103,8 +107,10 @@ export async function syncProductBarcodeCachesForWorkspace(workspaceId: string):
     }
 
     const [products, barcodeRows] = await Promise.all([
-        db.products.where('workspaceId').equals(workspaceId).toArray(),
-        db.product_barcodes.where('workspaceId').equals(workspaceId).toArray()
+        productRows(db.products, workspaceId, {},
+            () => db.products.where('workspaceId').equals(workspaceId).toArray()),
+        productRows(db.product_barcodes, workspaceId, {},
+            () => db.product_barcodes.where('workspaceId').equals(workspaceId).toArray())
     ])
 
     if (products.length === 0) {

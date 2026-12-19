@@ -33,6 +33,7 @@ import { SaveBorrowerAsPartnerDialog, usePendingSavePartnerPrompt } from './Save
 import { PartnerAutocompleteInput } from '@/ui/components/crm/PartnerAutocompleteInput'
 import type { BusinessPartner } from '@/local-db'
 import { PaymentAccountSelector } from '@/ui/components/payments/PaymentAccountSelector'
+import { isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
 
 interface CreateManualLoanModalProps {
     isOpen: boolean
@@ -105,6 +106,23 @@ export function CreateManualLoanModal({
         borrowerAddress.trim() &&
         parseFormattedNumber(principalAmount || '0') > 0 &&
         installmentCount > 0
+
+    const clearLinkedParty = () => {
+        setSelectedParty(null)
+        if (isStrictLocalWorkspaceMode(workspaceId)) {
+            setBorrowerName('')
+            setBorrowerPhone('')
+            setBorrowerAddress('')
+            setSelectedCurrency(settlementCurrency)
+        }
+    }
+
+    const changeBorrowerName = (value: string) => {
+        if (isStrictLocalWorkspaceMode(workspaceId) && selectedParty && value !== selectedParty.borrowerName) {
+            clearLinkedParty()
+        }
+        setBorrowerName(value)
+    }
     const exchangeRateSnapshot = useMemo(() => {
         const snapshot = buildOrderExchangeRatesSnapshot({
             exchangeData,
@@ -196,7 +214,7 @@ export function CreateManualLoanModal({
                                 <div className="flex flex-col gap-2 md:flex-row md:items-center">
                                     <PartnerAutocompleteInput
                                         value={borrowerName}
-                                        onChange={setBorrowerName}
+                                        onChange={changeBorrowerName}
                                         onSelectPartner={(partner: BusinessPartner) => {
                                             setSelectedParty({
                                                 linkedPartyType: 'business_partner',
@@ -239,7 +257,7 @@ export function CreateManualLoanModal({
                                                 variant="ghost"
                                                 size="sm"
                                                 className="h-8 shrink-0 px-2 text-muted-foreground"
-                                                onClick={() => setSelectedParty(null)}
+                                                onClick={clearLinkedParty}
                                             >
                                                 <X className="h-4 w-4" />
                                                 {t('loans.clearParty', { defaultValue: 'Clear Link' })}

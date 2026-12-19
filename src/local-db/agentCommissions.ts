@@ -1,3 +1,5 @@
+import { readOrderForOperation } from './orderSqlite'
+import { productRows } from '@/local-db/productSqlite'
 import { useEffect, useMemo } from "react";
 import type { Table } from "dexie";
 import { useLiveQuery } from "dexie-react-hooks";
@@ -570,7 +572,7 @@ async function requestServerCommissionReconciliation(
   );
   if (!isOnline(workspaceId)) return false;
 
-  const order = await db.sales_orders.get(orderId);
+  const order = await readOrderForOperation('sales_orders', orderId);
   if (!order || order.syncStatus !== "synced") return false;
   const [assignments, postedReturns] = await Promise.all([
     db.sales_order_agent_assignments
@@ -1334,7 +1336,7 @@ async function appendEntry(
   id = generateId(),
 ) {
   const now = new Date().toISOString();
-  const linkedOrder = input.orderId ? await db.sales_orders.get(input.orderId) : null;
+  const linkedOrder = input.orderId ? await readOrderForOperation('sales_orders', input.orderId) : null;
   const entry: AgentCommissionEntry = {
     ...input,
     commissionMode: linkedOrder
@@ -1471,16 +1473,18 @@ async function ensureLocalOrderCreatorProductCommissionAssignmentInternal(order:
   if (productIds.length === 0) return null;
 
   const [rules, recipients] = await Promise.all([
-    db.product_commission_rules
+    productRows(db.product_commission_rules, order.workspaceId, { isDeleted: false, isActive: true, productId: productIds },
+        () => db.product_commission_rules
       .where("workspaceId")
       .equals(order.workspaceId)
       .and((rule) => !rule.isDeleted && rule.isActive && productIds.includes(rule.productId))
-      .toArray(),
-    db.product_commission_rule_agents
+      .toArray()),
+    productRows(db.product_commission_rule_agents, order.workspaceId, { isDeleted: false, agentId: creatorAgent.id },
+        () => db.product_commission_rule_agents
       .where("workspaceId")
       .equals(order.workspaceId)
       .and((recipient) => !recipient.isDeleted && recipient.agentId === creatorAgent.id)
-      .toArray(),
+      .toArray()),
   ]);
   const recipientRuleIds = new Set(recipients.map((recipient) => recipient.ruleId));
   const eligible = (order.items || []).some((item) => {
@@ -1557,12 +1561,14 @@ async function getProductCommissionTargets(
   const productIds = [...new Set((order.items || []).map((item) => item.productId).filter(Boolean))];
   if (productIds.length === 0) return [] as ProductCommissionTarget[];
   const [rules, recipients] = await Promise.all([
-    db.product_commission_rules.where('workspaceId').equals(order.workspaceId)
+    productRows(db.product_commission_rules, order.workspaceId, { isDeleted: false, isActive: true, productId: productIds },
+        () => db.product_commission_rules.where('workspaceId').equals(order.workspaceId)
       .and((rule) => !rule.isDeleted && rule.isActive && productIds.includes(rule.productId))
-      .toArray(),
-    db.product_commission_rule_agents.where('workspaceId').equals(order.workspaceId)
+      .toArray()),
+    productRows(db.product_commission_rule_agents, order.workspaceId, { isDeleted: false },
+        () => db.product_commission_rule_agents.where('workspaceId').equals(order.workspaceId)
       .and((row) => !row.isDeleted)
-      .toArray(),
+      .toArray()),
   ]);
   const recipientIdsByRule = new Map<string, Set<string>>();
   for (const recipient of recipients) {
@@ -1740,7 +1746,7 @@ export async function accrueSalesOrderCommission(
   orderId: string,
   createdBy?: string | null,
 ) {
-  const order = await db.sales_orders.get(orderId);
+  const order = await readOrderForOperation('sales_orders', orderId);
   if (!order || order.isDeleted || order.workspaceId !== workspaceId) {
     throw new Error("Sales order not found");
   }
@@ -1909,7 +1915,7 @@ export async function reconcileSalesOrderCommission(
   orderId: string,
   createdBy?: string | null,
 ) {
-  const order = await db.sales_orders.get(orderId);
+  const order = await readOrderForOperation('sales_orders', orderId);
   if (!order || order.isDeleted || order.workspaceId !== workspaceId) {
     throw new Error("Sales order not found");
   }
@@ -2047,7 +2053,7 @@ export async function reconcileWorkspaceSalesOrderCommissions(
     .toArray();
   const entries: AgentCommissionEntry[] = [];
   for (const orderId of new Set(assignments.map((assignment) => assignment.orderId))) {
-    const order = await db.sales_orders.get(orderId);
+    const order = await readOrderForOperation('sales_orders', orderId);
     if (!order || !isCommissionEligibleOrder(order)) continue;
     const entry = await reconcileSalesOrderCommission(workspaceId, orderId, createdBy);
     if (entry) entries.push(entry);
@@ -2092,7 +2098,7 @@ export async function unassignSalesOrderAgent(
   workspaceId: string,
   input: UnassignSalesOrderAgentInput,
 ) {
-  const order = await db.sales_orders.get(input.orderId);
+  const order = await readOrderForOperation('sales_orders', input.orderId);
   if (!order || order.isDeleted || order.workspaceId !== workspaceId) {
     throw new Error("Sales order not found");
   }
@@ -2140,7 +2146,7 @@ export async function assignSalesOrderAgent(
   workspaceId: string,
   input: AssignSalesOrderAgentInput,
 ) {
-  const order = await db.sales_orders.get(input.orderId);
+  const order = await readOrderForOperation('sales_orders', input.orderId);
   if (!order || order.isDeleted || order.workspaceId !== workspaceId) {
     throw new Error("Sales order not found");
   }
@@ -2417,7 +2423,7 @@ async function synchronizeSalesAccountAgentCommissionAssignmentInternal(
   createdBy?: string | null,
 ) {
   if (!hasCachedAgentSalesAccountsFeature(workspaceId)) return null;
-  const order = await db.sales_orders.get(orderId);
+  const order = await readOrderForOperation('sales_orders', orderId);
   if (!order || order.isDeleted || order.workspaceId !== workspaceId) return null;
 
   const activeAssignments = getActiveSalesOrderAgentAssignments(
@@ -2499,7 +2505,7 @@ export async function reverseCommissionForOrderReturn(
   if (!orderReturn || orderReturn.isDeleted || orderReturn.workspaceId !== workspaceId || orderReturn.status !== "posted") {
     return [];
   }
-  const order = await db.sales_orders.get(orderReturn.orderId);
+  const order = await readOrderForOperation('sales_orders', orderReturn.orderId);
   if (!order || order.isDeleted || order.workspaceId !== workspaceId) return [];
   if (shouldUseCloudData(workspaceId)) {
     await requestServerCommissionReconciliation(workspaceId, order.id, {
@@ -2760,7 +2766,7 @@ async function recordServerCommissionSettlement(
   kind: 'payout' | 'recovery',
   input: RecordAgentCommissionSettlementInput,
 ) {
-  const order = await db.sales_orders.get(input.orderId);
+  const order = await readOrderForOperation('sales_orders', input.orderId);
   if (order && getSalesOrderCommissionMode(order) === 'tracked') {
     throw new Error('Tracked commission is nonpayable and cannot be settled');
   }
@@ -2831,7 +2837,7 @@ export async function recordAgentCommissionPayout(
   const [agent, assignment, order] = await Promise.all([
     db.agents.get(input.agentId),
     db.sales_order_agent_assignments.get(input.assignmentId),
-    db.sales_orders.get(input.orderId),
+    readOrderForOperation('sales_orders', input.orderId),
   ]);
   if (
     !agent
@@ -2991,7 +2997,7 @@ export async function recordAgentCommissionRecovery(
   const [agent, assignment, order] = await Promise.all([
     db.agents.get(input.agentId),
     db.sales_order_agent_assignments.get(input.assignmentId),
-    db.sales_orders.get(input.orderId),
+    readOrderForOperation('sales_orders', input.orderId),
   ]);
   if (!agent || agent.isDeleted || agent.workspaceId !== workspaceId || !supportsSalesAgentWorkflows(agent.agentType)) {
     throw new Error('Field sales agent not found');
@@ -3364,7 +3370,7 @@ export async function recordCommissionAdjustment(
   const resolvedOrderId = input.orderId ?? null;
   let assignment: SalesOrderAgentAssignment | null = null;
   if (resolvedOrderId) {
-    const order = await db.sales_orders.get(resolvedOrderId);
+    const order = await readOrderForOperation('sales_orders', resolvedOrderId);
     if (!order || order.isDeleted || order.workspaceId !== workspaceId) {
       throw new Error("Sales order not found");
     }

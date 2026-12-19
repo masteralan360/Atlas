@@ -129,6 +129,11 @@
       "cancelled": "Cancelled"
     },
     "stages": {
+      "productAutocompletePermissions": "Product autocomplete permissions",
+      "productAutocompleteSql": "SQLite product search and matching records",
+      "productAutocompleteLocal": "Local product autocomplete search (SQLite / query cache)",
+      "productAutocompleteRemote": "Product autocomplete Supabase request",
+      "productAutocompleteCache": "Cached product autocomplete search",
       "productLocalRead": "Indexed local product read",
       "productPreparation": "Validation and preparation",
       "productRemote": "Supabase round trip",

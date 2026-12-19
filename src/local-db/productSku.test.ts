@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -87,6 +88,8 @@ function makeProduct(id: string, workspaceId: string, sku: string, isDeleted = f
         isDeleted
     }
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('workspace product SKU lookup', () => {
     beforeAll(async () => {

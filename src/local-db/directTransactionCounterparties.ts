@@ -5,6 +5,9 @@ import type { Agent, BusinessPartner, CustomAgentType } from './models'
 import { filterBusinessPartnersByGroupPrivacy } from './businessPartnerAccess'
 import { getDirectTransactionAccess } from './directTransactionAccess'
 import { readDirectTransactionRpc, usesRemoteDirectTransactions } from './directTransactionReads'
+import { localProductWorkspace } from './productSqlite'
+import { readSqlitePartnerSearch } from './autocompleteSqlite'
+import { getActiveBusinessUserId, getActiveBusinessUserRole, hasBusinessPartnerGroupPrivacyAccess } from '@/lib/network'
 
 export type DirectCounterpartyScope = 'all' | 'partners' | 'agents'
 export interface DirectCounterparty {
@@ -31,7 +34,7 @@ export async function cacheDirectCounterparties(items: DirectCounterparty[]) {
   await db.transaction('rw', db.business_partners, db.agents, db.agent_types, async () => {
     for (const item of items) {
       for (const [table, row] of [[db.business_partners, item.partner], [db.agents, item.agent], [db.agent_types, item.customType]] as const) {
-        if (!row) continue
+        if (!row || localProductWorkspace(row.workspaceId)) continue
         const previous = await table.get(row.id)
         if (previous?.syncStatus === 'pending' || previous?.syncStatus === 'conflict'
           || (previous && previous.version > row.version)) continue
@@ -44,6 +47,16 @@ export async function cacheDirectCounterparties(items: DirectCounterparty[]) {
 export async function readLocalDirectCounterparties(workspaceId: string, query: DirectCounterpartyQuery): Promise<DirectCounterpartyPage> {
   const access = getDirectTransactionAccess(workspaceId)
   if (!access.canPost) return { items: [], totalCount: 0 }
+  if (localProductWorkspace(workspaceId)) {
+    return readSqlitePartnerSearch(workspaceId, {
+      search: query.search ?? '',
+      viewer: { userId: getActiveBusinessUserId(), role: getActiveBusinessUserRole(workspaceId),
+        featureEnabled: hasBusinessPartnerGroupPrivacyAccess(workspaceId) },
+      options: { includeAgentRoles: true },
+      direct: { scope: query.scope, partners: access.partners, agents: access.agents, selectedPartnerId: query.selectedPartnerId },
+      page: query.page, pageSize: query.pageSize,
+    })
+  }
   const search = query.search?.trim().toLocaleLowerCase() ?? ''
   const size = Math.min(100, Math.max(1, query.pageSize))
   const start = (Math.max(1, query.page) - 1) * size

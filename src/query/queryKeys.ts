@@ -12,6 +12,17 @@ import type {
 } from '@/local-db/beauty3AppointmentReminders'
 
 export const queryKeys = {
+  localLookups: {
+    all: (workspaceId: string) => ['atlas', 'workspace', workspaceId, 'local-lookups'] as const,
+    search: (workspaceId: string, kind: string, input: unknown, viewer: unknown) =>
+      [...queryKeys.localLookups.all(workspaceId), kind, input, viewer] as const,
+  },
+  localProducts: {
+    all: (workspaceId?: string) => ['atlas', 'workspace', workspaceId ?? 'unscoped', 'local-products'] as const,
+    read: (workspaceId: string | undefined, feature: string, input: unknown, viewer: {
+      userId: string | null; role: string | null
+    }) => [...queryKeys.localProducts.all(workspaceId), feature, input, viewer] as const,
+  },
   loans: {
     detail: (workspaceId: string, loanId: string, viewer: { userId?: string; role?: string; permissions?: readonly string[] }) => [
       'atlas', 'workspace', workspaceId, 'loans', 'detail', loanId, viewer.userId ?? null, viewer.role ?? null,
@@ -328,6 +339,9 @@ export const queryKeys = {
     ] as const,
   },
   orders: {
+    localReads: (workspaceId: string) => ['atlas', 'workspace', workspaceId, 'local-orders'] as const,
+    localRead: (workspaceId: string, feature: string, scope: unknown) =>
+      ['atlas', 'workspace', workspaceId, 'local-orders', feature, scope] as const,
     details: (workspaceId: string) => ['atlas', 'workspace', workspaceId, 'order-details'] as const,
     detail: (workspaceId: string, orderId: string, scope: string) =>
       [...queryKeys.orders.details(workspaceId), orderId, scope] as const,

@@ -23,7 +23,7 @@ import {
   saveCustomerProfitabilityAttribution,
   saveCustomerProfitabilityEngagement,
   unlinkCustomerProfitabilitySource,
-  useBusinessPartners,
+  useBusinessPartnerIdentities,
   useCustomerProfitabilityAttributions,
   useCustomerProfitabilityEngagements,
   useCustomerProfitabilitySourceRows,
@@ -280,7 +280,7 @@ export function CustomerProfitability() {
   const salesOrders = useSalesOrders(access.salesOrders ? workspaceId : undefined)
   const purchaseOrders = usePurchaseOrders(access.purchaseOrders ? workspaceId : undefined)
   const expenseCategories = useExpenseCategories(access.expenses ? workspaceId : undefined)
-  const partners = useBusinessPartners(workspaceId, { roles: [...CUSTOMER_ROLES] })
+  const partners = useBusinessPartnerIdentities(workspaceId, { roles: [...CUSTOMER_ROLES] })
   const vehicles = useFleetVehicles(workspaceId)
   const engagements = useCustomerProfitabilityEngagements(workspaceId)
   const attributions = useCustomerProfitabilityAttributions(workspaceId)

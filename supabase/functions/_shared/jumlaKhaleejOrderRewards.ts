@@ -5,6 +5,8 @@ export type JumlaKhaleejRewardNodeType = typeof JUMLA_KHALEEJ_REWARD_NODE_TYPES[
 export type JumlaKhaleejRewardMilestone = {
     id?: string
     threshold: string
+    is_regular_enabled?: boolean
+    is_new_visitor_enabled?: boolean
     node_types?: JumlaKhaleejRewardNodeType[]
     /** Compatibility with milestones stored by older storefront clients. */
     node_type?: JumlaKhaleejRewardNodeType
@@ -13,6 +15,14 @@ export type JumlaKhaleejRewardMilestone = {
 export type EvaluatedJumlaKhaleejRewardMilestone = JumlaKhaleejRewardMilestone & {
     node_types: JumlaKhaleejRewardNodeType[]
     reached: boolean
+}
+
+// Each milestone belongs to one rule and can be enabled for either category.
+export function isJumlaKhaleejRewardEligible(
+    rule: { is_regular_enabled?: boolean; is_new_visitor_enabled?: boolean },
+    isNewVisitor: boolean
+) {
+    return isNewVisitor ? rule.is_new_visitor_enabled === true : rule.is_regular_enabled !== false
 }
 
 function decimalToThousandths(value: unknown): bigint | null {
@@ -71,10 +81,16 @@ export function validateJumlaKhaleejRewardMilestones(value: unknown): {
 
         const candidate = row as {
             threshold?: unknown
+            is_regular_enabled?: unknown
+            is_new_visitor_enabled?: unknown
             node_types?: unknown
             nodeTypes?: unknown
             node_type?: unknown
             nodeType?: unknown
+        }
+        if ((candidate.is_regular_enabled !== undefined && typeof candidate.is_regular_enabled !== 'boolean')
+            || (candidate.is_new_visitor_enabled !== undefined && typeof candidate.is_new_visitor_enabled !== 'boolean')) {
+            return { milestones: [], error: 'Choose valid reward eligibility settings.' }
         }
         const normalized = normalizeThreshold(candidate.threshold)
         if (!normalized) {
@@ -103,6 +119,8 @@ export function validateJumlaKhaleejRewardMilestones(value: unknown): {
 
         milestones.push({
             threshold: normalized.threshold,
+            is_regular_enabled: typeof candidate.is_regular_enabled === 'boolean' ? candidate.is_regular_enabled : true,
+            is_new_visitor_enabled: candidate.is_new_visitor_enabled === true,
             node_types: nodeTypes,
             node_type: nodeTypes.includes('FreeDelivery') ? 'FreeDelivery' : 'ProgressNode'
         })

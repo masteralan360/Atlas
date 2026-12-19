@@ -40,6 +40,7 @@ import { PartnerAutocompleteInput } from '@/ui/components/crm/PartnerAutocomplet
 import type { BusinessPartner } from '@/local-db'
 import { PaymentMethodSelector } from '@/ui/components/PaymentMethodSelector'
 import { PaymentAccountSelector } from './PaymentAccountSelector'
+import { isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
 
 type PartnerAccountTreatment = 'unselected' | 'cash_only' | 'account_movement'
 type PartnerAccountEffect = Exclude<DirectTransactionPartnerAccountEffect, 'none'>
@@ -135,6 +136,10 @@ export function DirectTransactionDialog({
     const scopeKey = JSON.stringify([selectedCounterparty.scope.key, selectedCounterparty.scope.remote])
     const searchCounterparties = useCallback(async (search: string) => {
         if (!canLink) return []
+        if (isStrictLocalWorkspaceMode(workspaceId)) {
+            const result = await fetchDirectCounterparties(workspaceId, { scope: 'all', search, page: 1, pageSize: 8 })
+            return result.items.map(item => item.partner)
+        }
         const result = await queryClient.fetchQuery({
             queryKey: [...queryKeys.directTransactions.all(workspaceId), 'autocomplete', search, scopeKey],
             queryFn: ({ signal }) => fetchDirectCounterparties(workspaceId, { scope: 'all', search, page: 1, pageSize: 8 }, signal),
@@ -343,6 +348,7 @@ export function DirectTransactionDialog({
                                         workspaceId={workspaceId}
                                         includeAgentRoles={selectedCounterparty.scope.agents}
                                         searchProvider={searchCounterparties}
+                                        localSearchScopeKey={scopeKey}
 
                                         placeholder={t('directTransactionModal.fields.counterpartyPlaceholder', { defaultValue: 'Who received or paid this amount?' })}
                                         disabled={processing}

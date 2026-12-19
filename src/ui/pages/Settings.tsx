@@ -1,3 +1,4 @@
+import { productRows } from '@/local-db/productSqlite'
 import { useAuth } from '@/auth/AuthContext'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
 import { isBackendConfigurationRequired, supabase } from '@/auth/supabase'
@@ -1502,7 +1503,8 @@ export function Settings() {
 
         // Calculate count
         try {
-            const products = await db.products.where('workspaceId').equals(user.workspaceId).and(p => !p.isDeleted).toArray()
+            const products = await productRows(db.products, user.workspaceId, { isDeleted: false },
+                () => db.products.where('workspaceId').equals(user.workspaceId).and(p => !p.isDeleted).toArray())
             const productImages = products.filter(p => p.imageUrl && !p.imageUrl.startsWith('http'))
             let count = productImages.length
             if (features.logo_url && !features.logo_url.startsWith('http')) {
@@ -1554,7 +1556,8 @@ export function Settings() {
         if (!user) return
 
         try {
-            const products = await db.products.where('workspaceId').equals(user.workspaceId).and(p => !p.isDeleted).toArray()
+            const products = await productRows(db.products, user.workspaceId, { isDeleted: false },
+                () => db.products.where('workspaceId').equals(user.workspaceId).and(p => !p.isDeleted).toArray())
             // Filter products with local image paths
             const productImages = products
                 .filter(p => p.imageUrl && !p.imageUrl.startsWith('http'))

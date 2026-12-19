@@ -2,7 +2,7 @@ import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { MapPin, Phone, Plus, Search, UserRound } from 'lucide-react'
 
-import { createBusinessPartner, type BusinessPartner, type BusinessPartnerRole, type CurrencyCode, useBusinessPartners } from '@/local-db'
+import { createBusinessPartner, type BusinessPartner, type BusinessPartnerRole, type CurrencyCode, useBusinessPartnerIdentities } from '@/local-db'
 import type { LoanPartySelection } from '@/lib/loanParties'
 import { cn } from '@/lib/utils'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
@@ -113,7 +113,7 @@ export function LoanPartyPickerDialog({
     const { t } = useTranslation()
     const { toast } = useToast()
     const { features } = useWorkspace()
-    const businessPartners = useBusinessPartners(workspaceId, { roles })
+    const businessPartners = useBusinessPartnerIdentities(workspaceId, { roles })
     const [search, setSearch] = useState('')
     const [isCreateOpen, setIsCreateOpen] = useState(false)
     const [isSavingPartner, setIsSavingPartner] = useState(false)

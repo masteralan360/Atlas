@@ -1,3 +1,4 @@
+import { productRows } from '@/local-db/productSqlite'
 import { isTauri } from './platform';
 import { platformService } from '@/services/platformService';
 import { restoreCompressedImageArtifact } from '@/lib/imageCompression';
@@ -462,7 +463,8 @@ export class AssetManager extends SimpleEventEmitter {
             await this.syncPendingInvoices();
 
             // 1. Scan Products for missing images
-            const products = await db.products.where('workspaceId').equals(this.workspaceId).toArray();
+            const products = await productRows(db.products, this.workspaceId, {},
+                () => db.products.where('workspaceId').equals(this.workspaceId!).toArray());
             for (const product of products) {
                 if (product.imageUrl && this.isRemotePath(product.imageUrl)) {
                     await this.ensureLocal(product.imageUrl);

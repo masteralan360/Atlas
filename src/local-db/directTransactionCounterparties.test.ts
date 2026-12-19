@@ -1,4 +1,5 @@
 import 'fake-indexeddb/auto'
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { db } from './database'
 import { installTestBrowser } from '@/dev/testing/fixtures/browser'
@@ -14,6 +15,7 @@ import { getDirectTransactionAccess } from './directTransactionAccess'
 
 const workspaceId = '00000000-0000-4000-8000-000000000811'
 const userId = '00000000-0000-4000-8000-000000000812'
+useProductSqliteTestDb(workspaceId)
 const agentGrant = { id: 'agent-grant', workspace_id: workspaceId, created_by: userId, created_at: '2026-10-23T00:00:00.000Z',
   type: 'module' as const, key: 'agents', value: 'grant' }
 const crmRevoke = { ...agentGrant, id: 'crm-revoke', key: 'business_partners', value: 'revoke' }
@@ -117,7 +119,7 @@ describe('Agent counterparties and financial effects in Local mode', () => {
     await db.payment_transactions.update(saved.id, { paidAt: saved.paidAt.replace('Z', '+00:00') })
     expect((await payments.recordDirectTransaction(workspaceId, { ...input, paidAt: saved.paidAt })).id).toBe(saved.id)
     await expect(payments.recordDirectTransaction(workspaceId, { ...input, amount: 101 })).rejects.toThrow()
-    await db.business_partners.update(partner.id, { partnerName: 'Renamed' })
+    await db.business_partners.update(partner.id, { partnerName: 'Renamed', version: partner.version + 1 })
     await db.agents.update(agent.id, { status: 'blocked' })
     const reversal = await payments.reversePaymentTransaction(workspaceId, saved.id, { amount: 30, paidAt: '2027-01-01T00:00:00.000Z' })
     expect(reversal.counterpartyName).toBe('Agent Alpha')

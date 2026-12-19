@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from 'react'
-import { useLiveQuery } from 'dexie-react-hooks'
+import { localProductWorkspace, productRow, productRows, sqliteProductRows, useProductReadState } from './productSqlite'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getActiveBusinessUserId, getActiveBusinessUserRole, hasBusinessPartnerGroupPrivacyAccess, isOnline } from '@/lib/network'
@@ -123,6 +123,14 @@ const EMPTY_GROUP_DATA = {
 }
 
 async function readBusinessPartnerGroups(workspaceId: string) {
+  if (localProductWorkspace(workspaceId)) {
+    const [groups, groupUsers, groupPartners] = await Promise.all([
+      sqliteProductRows(workspaceId, db.business_partner_groups, { isDeleted: false }),
+      sqliteProductRows(workspaceId, db.business_partner_group_users, { isDeleted: false }),
+      sqliteProductRows(workspaceId, db.business_partner_group_partners, { isDeleted: false }),
+    ])
+    return { groups, groupUsers, groupPartners }
+  }
   // Read one consistent permission snapshot; never mix memberships and
   // assignments from different local transactions during a refresh.
   return db.transaction('r', db.business_partner_groups, db.business_partner_group_users, db.business_partner_group_partners, async () => {
@@ -138,11 +146,11 @@ async function readBusinessPartnerGroups(workspaceId: string) {
 export function useBusinessPartnerGroups(workspaceId: string | undefined, featureEnabled: boolean) {
   const online = useNetworkStatus()
   const scopeKey = JSON.stringify([workspaceId ?? null, featureEnabled])
-  const result = useLiveQuery(async () => ({
+  const result = useProductReadState(workspaceId, 'partner-groups', async () => ({
     scopeKey,
     ...(workspaceId && featureEnabled ? await readBusinessPartnerGroups(workspaceId) : EMPTY_GROUP_DATA),
   }), [featureEnabled, scopeKey, workspaceId])
-  const current = result?.scopeKey === scopeKey ? result : undefined
+  const current = result.isReady && result.data?.scopeKey === scopeKey ? result.data : undefined
 
   useEffect(() => {
     if (!workspaceId || !featureEnabled || isLocalWorkspaceMode(workspaceId) || !online) {
@@ -161,7 +169,8 @@ export function useBusinessPartnerGroups(workspaceId: string | undefined, featur
     groups: current?.groups ?? EMPTY_GROUP_DATA.groups,
     groupUsers: current?.groupUsers ?? EMPTY_GROUP_DATA.groupUsers,
     groupPartners: current?.groupPartners ?? EMPTY_GROUP_DATA.groupPartners,
-    isLoading: Boolean(workspaceId && featureEnabled) && current === undefined,
+    isLoading: Boolean(workspaceId && featureEnabled) && current === undefined && !result.error,
+    error: result.error,
   }
 }
 
@@ -172,7 +181,7 @@ export function useBusinessPartnerGroupVisibility(
 ) {
   const { featureEnabled, role, userId } = viewer
   const restricted = featureEnabled && role !== 'admin'
-  const { groups, groupUsers, groupPartners, isLoading } = useBusinessPartnerGroups(workspaceId, restricted)
+  const { groups, groupUsers, groupPartners, isLoading, error } = useBusinessPartnerGroups(workspaceId, restricted)
   const visiblePartnerIds = useMemo(() => restricted
     ? getVisibleBusinessPartnerIdsByGroup(groups, groupUsers, groupPartners, { featureEnabled, role, userId })
     : null,
@@ -185,7 +194,7 @@ export function useBusinessPartnerGroupVisibility(
     isLoading ? 'loading' : visiblePartnerIds === null ? null : [...visiblePartnerIds].sort(),
   ]), [isLoading, visiblePartnerIds, viewer.featureEnabled, viewer.role, viewer.userId, workspaceId])
 
-  return { visiblePartnerIds, scopeKey, isLoading }
+  return { visiblePartnerIds, scopeKey, isLoading, error }
 }
 
 export async function readBusinessPartnerGroupVisibility(
@@ -224,7 +233,7 @@ export async function updateBusinessPartnerGroup(
   changes: { name?: string; accessType?: BusinessPartnerGroupAccessType },
 ) {
   assertCanManageGroups(workspaceId)
-  const current = await db.business_partner_groups.get(groupId)
+  const current = await productRow(db.business_partner_groups, groupId, workspaceId)
   if (!current || current.workspaceId !== workspaceId || current.isDeleted) throw new Error('Business partner group not found.')
 
   const name = changes.name === undefined ? current.name : changes.name.trim()
@@ -244,7 +253,8 @@ async function updateGroupUsers(
   autoAssignUserIds?: string[],
 ) {
   assertCanManageGroups(workspaceId)
-  const existing = await db.business_partner_group_users.where('workspaceId').equals(workspaceId).and((row) => row.groupId === groupId).toArray()
+  const existing = await productRows(db.business_partner_group_users, workspaceId, { groupId },
+    () => db.business_partner_group_users.where('workspaceId').equals(workspaceId).and((row) => row.groupId === groupId).toArray())
   const desired = new Set(userIds.filter(Boolean))
   const desiredAutoAssign = autoAssignUserIds === undefined ? null : new Set(autoAssignUserIds.filter(Boolean))
   const existingByUser = new Map(existing.map((row) => [row.userId, row]))
@@ -275,7 +285,8 @@ async function updateGroupUsers(
 
 async function updateGroupPartners(workspaceId: string, groupId: string, businessPartnerIds: string[]) {
   assertCanManageGroups(workspaceId)
-  const existing = await db.business_partner_group_partners.where('workspaceId').equals(workspaceId).and((row) => row.groupId === groupId).toArray()
+  const existing = await productRows(db.business_partner_group_partners, workspaceId, { groupId },
+    () => db.business_partner_group_partners.where('workspaceId').equals(workspaceId).and((row) => row.groupId === groupId).toArray())
   const desired = new Set(businessPartnerIds.filter(Boolean))
   const existingByPartner = new Map(existing.map((row) => [row.businessPartnerId, row]))
   const changes: BusinessPartnerGroupPartner[] = []
@@ -306,7 +317,7 @@ export async function saveBusinessPartnerGroupMembers(
   autoAssignUserIds?: string[],
 ) {
   assertCanManageGroups(workspaceId)
-  const group = await db.business_partner_groups.get(groupId)
+  const group = await productRow(db.business_partner_groups, groupId, workspaceId)
   if (!group || group.workspaceId !== workspaceId || group.isDeleted) throw new Error('Business partner group not found.')
   await updateGroupUsers(workspaceId, groupId, userIds, autoAssignUserIds)
   await updateGroupPartners(workspaceId, groupId, businessPartnerIds)
@@ -314,7 +325,7 @@ export async function saveBusinessPartnerGroupMembers(
 
 export async function deleteBusinessPartnerGroup(workspaceId: string, groupId: string) {
   assertCanManageGroups(workspaceId)
-  const current = await db.business_partner_groups.get(groupId)
+  const current = await productRow(db.business_partner_groups, groupId, workspaceId)
   if (!current || current.workspaceId !== workspaceId || current.isDeleted) throw new Error('Business partner group not found.')
   await updateGroupUsers(workspaceId, groupId, [])
   await updateGroupPartners(workspaceId, groupId, [])
@@ -333,16 +344,18 @@ export function getBusinessPartnerGroupPartnerId(groupId: string, businessPartne
  * partner so the creator sees it immediately, including while offline. The
  * server creates the same deterministic relationship when the partner syncs.
  */
-export async function assignNewBusinessPartnerToCreatorGroups(workspaceId: string, businessPartnerId: string) {
+export async function assignNewBusinessPartnerToCreatorGroups(
+  workspaceId: string, businessPartnerId: string,
+  preparedPartner?: { workspaceId: string; createdAt: string },
+  saveAssignments?: (rows: BusinessPartnerGroupPartner[]) => void,
+) {
   if (!hasBusinessPartnerGroupPrivacyAccess(workspaceId)) return
   const role = getActiveBusinessUserRole(workspaceId)
   const userId = getActiveBusinessUserId()
   if (!userId) return
 
-  const [groups, memberships] = await Promise.all([
-    db.business_partner_groups.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray(),
-    db.business_partner_group_users.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted && row.userId === userId).toArray(),
-  ])
+  const { groups, groupUsers } = await readBusinessPartnerGroups(workspaceId)
+  const memberships = groupUsers.filter(row => row.userId === userId)
   const groupIds = getCreatorBusinessPartnerGroupIds(groups, memberships, {
     userId,
     role,
@@ -350,11 +363,11 @@ export async function assignNewBusinessPartnerToCreatorGroups(workspaceId: strin
   })
   if (!groupIds.length) return
 
-  const partner = await db.business_partners.get(businessPartnerId)
+  const partner = preparedPartner ?? await productRow(db.business_partners, businessPartnerId, workspaceId)
   if (!partner || partner.workspaceId !== workspaceId) return
-  const existing = await db.business_partner_group_partners.where('workspaceId').equals(workspaceId)
-    .and((row) => row.businessPartnerId === businessPartnerId)
-    .toArray()
+  const existing = await productRows(db.business_partner_group_partners, workspaceId, { businessPartnerId },
+    () => db.business_partner_group_partners.where('workspaceId').equals(workspaceId)
+      .and((row) => row.businessPartnerId === businessPartnerId).toArray())
   const existingByGroup = new Map(existing.map((row) => [row.groupId, row]))
   const assignedAt = partner.createdAt
   const assignments = groupIds.map((groupId) => {
@@ -377,5 +390,6 @@ export async function assignNewBusinessPartnerToCreatorGroups(workspaceId: strin
       lastSyncedAt: assignedAt,
     }
   })
-  await db.business_partner_group_partners.bulkPut(assignments)
+  if (saveAssignments) saveAssignments(assignments)
+  else await db.business_partner_group_partners.bulkPut(assignments)
 }

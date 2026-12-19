@@ -129,6 +129,11 @@
       "cancelled": "أُلغي"
     },
     "stages": {
+      "productAutocompletePermissions": "صلاحيات اقتراحات المنتجات",
+      "productAutocompleteSql": "بحث المنتجات والسجلات المطابقة في SQLite",
+      "productAutocompleteLocal": "بحث اقتراحات المنتجات محلياً (SQLite / ذاكرة الاستعلام)",
+      "productAutocompleteRemote": "طلب اقتراحات المنتجات من Supabase",
+      "productAutocompleteCache": "بحث اقتراحات المنتجات في الذاكرة المؤقتة",
       "productLocalRead": "قراءة المنتجات محلياً",
       "productPreparation": "التحقق والإعداد",
       "productRemote": "زمن اتصال Supabase",

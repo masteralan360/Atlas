@@ -1,3 +1,4 @@
+import { localProductWorkspace, sqliteProductRows, useLocalProductQuery } from '@/local-db/productSqlite'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { supportsSalesAgentWorkflows } from '@/local-db/models'
@@ -28,18 +29,25 @@ export function usePartnerProductMovements(workspaceId: string | undefined, part
   const loans = useLoans(workspaceId)
   const orderReturns = useSalesOrderReturnsForWorkspace(workspaceId)
   const orderReturnItems = useSalesOrderReturnItemsForWorkspace(workspaceId)
+  const local = localProductWorkspace(workspaceId)
+  const { data: catalog } = useLocalProductQuery(workspaceId, 'partner-movements', {}, async id => {
+    const [products, inventoryTransactions] = await Promise.all([
+      sqliteProductRows(id, db.products), sqliteProductRows(id, db.inventory_transactions),
+    ])
+    return { products, inventoryTransactions }
+  }, !!partnerId)
   const records = useLiveQuery(async () => {
-    if (!workspaceId || !partnerId) return null
+    if (!workspaceId || !partnerId || (local && !catalog)) return null
     const [saleItems, saleReturns, saleReturnItems, exchanges, products, inventoryTransactions] = await Promise.all([
       db.sale_items.where('workspaceId').equals(workspaceId).toArray(),
       db.sale_returns.where('workspaceId').equals(workspaceId).toArray(),
       db.sale_return_items.where('workspaceId').equals(workspaceId).toArray(),
       db.sale_product_exchanges.where('workspaceId').equals(workspaceId).toArray(),
-      db.products.where('workspaceId').equals(workspaceId).toArray(),
-      db.inventory_transactions.where('workspaceId').equals(workspaceId).toArray()
+      catalog?.products ?? db.products.where('workspaceId').equals(workspaceId).toArray(),
+      catalog?.inventoryTransactions ?? db.inventory_transactions.where('workspaceId').equals(workspaceId).toArray()
     ])
     return { saleItems, saleReturns, saleReturnItems, exchanges, products, inventoryTransactions }
-  }, [workspaceId, partnerId])
+  }, [workspaceId, partnerId, local, catalog])
   const [generation, setGeneration] = useState(0)
   const refreshKey = workspaceId && partnerId && online && !isLocalWorkspaceMode(workspaceId) ? `${workspaceId}:${partnerId}:${generation}` : null
   const [refresh, setRefresh] = useState<{ key: string | null; status: 'loading' | 'ready' | 'error'; progress: ProductMovementsRefreshProgress | null }>({ key: null, status: 'ready', progress: null })

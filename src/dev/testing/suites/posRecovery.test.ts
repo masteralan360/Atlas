@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from '@/local-db/productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '@/local-db/database'
@@ -5,7 +6,8 @@ import { clearWorkspaceModeSnapshot, writeWorkspaceModeSnapshot } from '@/worksp
 import { installTestBrowser } from '../fixtures/browser'
 import { assertNoPosCommit, assertPosPayment } from '../assertions/pos'
 import { PosSqliteAdapterStub } from '../fixtures/sqlite'
-import { POS_BATCH, POS_INVENTORY, POS_PRODUCT, POS_WORKSPACE,
+import { setActiveBusinessUser } from '@/lib/network'
+import { POS_BATCH, POS_INVENTORY, POS_PRODUCT, POS_WORKSPACE, POS_USER, POS_TIME,
     financePosInput, posCheckoutInput, seedPosStock } from '../fixtures/pos'
 
 vi.mock('@/auth/supabase', () => {
@@ -15,6 +17,8 @@ vi.mock('@/auth/supabase', () => {
 
 let checkout: typeof import('@/local-db/posCheckout')
 let sqlite: typeof import('@/local-db/localModeSqlite')
+
+const seededSqlite = useProductSqliteTestDb(POS_WORKSPACE)
 
 describe('POS failure and recovery (independent of Instant POS)', () => {
     beforeAll(async () => {
@@ -26,7 +30,7 @@ describe('POS failure and recovery (independent of Instant POS)', () => {
         await db.delete(); await db.open()
         writeWorkspaceModeSnapshot({ workspaceId: POS_WORKSPACE, dataMode: 'local' })
     })
-    afterEach(() => { sqlite.setLocalModeSqliteConnectionForTests(); vi.restoreAllMocks(); clearWorkspaceModeSnapshot(POS_WORKSPACE) })
+    afterEach(() => { setActiveBusinessUser(null); sqlite.setLocalModeSqliteConnectionForTests(); vi.restoreAllMocks(); clearWorkspaceModeSnapshot(POS_WORKSPACE) })
     afterAll(async () => { await db.delete() })
 
     for (const quantity of [0, -1, NaN, Infinity, 20.01]) it(`invalid/unavailable quantity ${quantity} leaves all records and stock untouched`, async () => {
@@ -76,6 +80,11 @@ describe('POS failure and recovery (independent of Instant POS)', () => {
 
     it('a free service creates no zero-value payment', async () => {
         await seedPosStock('usd', true)
+        await db.users.put({
+            id: POS_USER, workspaceId: POS_WORKSPACE, role: 'admin', name: 'Cashier', email: 'cashier@example.test',
+            createdAt: POS_TIME, updatedAt: POS_TIME, version: 1, isDeleted: false, syncStatus: 'synced', lastSyncedAt: null,
+        })
+        setActiveBusinessUser(POS_USER, 'admin', POS_WORKSPACE)
         const input = posCheckoutInput({ service: true, unitPrice: 0 })
         await checkout.commitPosCheckout(input)
         await assertPosPayment(input.payload.id, 0)
@@ -111,7 +120,7 @@ describe('POS failure and recovery (independent of Instant POS)', () => {
 
     it('sends the entire Local sale write set to one SQLite adapter transaction', async () => {
         await seedPosStock()
-        const adapter = new PosSqliteAdapterStub()
+        const adapter = new PosSqliteAdapterStub(seededSqlite())
         sqlite.setLocalModeSqliteConnectionForTests(adapter)
         const input = posCheckoutInput()
         await checkout.commitPosCheckout(input)
@@ -123,7 +132,7 @@ describe('POS failure and recovery (independent of Instant POS)', () => {
 
     it('rolls back IndexedDB and the SQLite adapter write set when SQLite rejects a payment', async () => {
         await seedPosStock()
-        const adapter = new PosSqliteAdapterStub()
+        const adapter = new PosSqliteAdapterStub(seededSqlite())
         adapter.failTable = 'payment_transactions'
         sqlite.setLocalModeSqliteConnectionForTests(adapter)
         await expect(checkout.commitPosCheckout(posCheckoutInput())).rejects.toThrow()

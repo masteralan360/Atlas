@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -98,6 +99,8 @@ async function seedCashSale() {
         batchAllocations: null, originalBatchAllocations: null, returnedQuantity: 0,
     })
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('sale product exchanges', () => {
     beforeAll(async () => {

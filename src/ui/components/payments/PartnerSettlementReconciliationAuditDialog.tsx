@@ -14,7 +14,7 @@ import {
 import {
   getPartnerSettlementBalanceSummaries,
   isAgentBusinessPartnerRole,
-  useBusinessPartners,
+  useBusinessPartnerIdentities,
   type BusinessPartner,
   type PartnerSettlementBalanceSummary
 } from '@/local-db'
@@ -126,7 +126,7 @@ export function PartnerSettlementReconciliationAuditDialog({
 }) {
   const { t } = useTranslation()
   const { features } = useWorkspace()
-  const partners = useBusinessPartners(open ? workspaceId : undefined, {
+  const partners = useBusinessPartnerIdentities(open ? workspaceId : undefined, {
     includeRealEstateRoles: true,
     includeAgentRoles: includeSalesAgentCommissionPartners
   })

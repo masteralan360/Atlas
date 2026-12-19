@@ -1,3 +1,5 @@
+import { sqliteMovementPage } from './productStockSqlite'
+import { localProductWorkspace, firstProductRow, productRow, productRows, useProductRead } from '@/local-db/productSqlite'
 import Dexie from "dexie";
 import { useEffect } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
@@ -48,7 +50,7 @@ const ALLOWED_REASONS: StockAdjustmentReason[] = [
 ];
 
 export async function getProductStockSnapshot(productId: string) {
-  const product = await db.products.get(productId);
+  const product = await productRow(db.products, productId);
   return product && !product.isDeleted ? {
     quantity: roundQuantity(product.quantity),
     updatedAt: product.updatedAt,
@@ -181,6 +183,14 @@ export async function createStockAdjustment(
     id?: string;
   },
 ): Promise<StockAdjustment> {
+  if (localProductWorkspace(workspaceId) && !Dexie.currentTransaction) {
+    return db.transaction('rw', [
+      db.inventory, db.products, db.storages, db.inventory_transactions, db.sales_orders,
+      db.product_storage_assignments, db.users, db.profiles, db.storage_member_exclusions,
+      db.reorder_transfer_rules, db.inventory_transfer_transactions, db.inventory_transfer_batches,
+      db.inventory_transfer_sequences, db.stock_batches,
+    ], () => createStockAdjustment(workspaceId, input, options))
+  }
   const timestamp = options?.timestamp || new Date().toISOString();
   if (await needsOfflineStockOperation(workspaceId)) {
     const id = options?.id || generateId();
@@ -189,12 +199,13 @@ export async function createStockAdjustment(
   const normalized = normalizeAdjustmentInput(input);
   const operation = currentStockOperation(workspaceId);
   if (operation && normalized.targetQuantity !== null) {
-    const position = await db.inventory.where('[productId+storageId]').equals([normalized.productId, normalized.storageId]).first();
+    const position = await firstProductRow(db.inventory, workspaceId, { productId: normalized.productId, storageId: normalized.storageId },
+        () => db.inventory.where('[productId+storageId]').equals([normalized.productId, normalized.storageId]).first());
     operation.count = { productId: normalized.productId, storageId: normalized.storageId, quantity: normalized.targetQuantity, version: position?.version ?? 0 };
   }
   const transactionId = options?.id || generateId();
   if (usesLocalStockExecution(workspaceId)) {
-    const existingTransaction = await db.inventory_transactions.get(transactionId);
+    const existingTransaction = await productRow(db.inventory_transactions, transactionId, workspaceId);
     if (existingTransaction) {
       return mapTransactionToStockAdjustment(existingTransaction) as StockAdjustment;
     }
@@ -216,6 +227,7 @@ export async function createStockAdjustment(
   const previousQuantity = await getInventoryQuantityForProductStorage(
     normalized.productId,
     normalized.storageId,
+    workspaceId,
   );
   const quantityDelta = normalized.targetQuantity === null
     ? roundQuantity(
@@ -295,12 +307,12 @@ export async function createStockAdjustment(
     });
     inventoryAdjusted = true;
 
-    const transaction = await db.inventory_transactions.get(transactionId);
+    const transaction = await productRow(db.inventory_transactions, transactionId, workspaceId);
     if (!transaction) throw new Error(i18n.t("inventory.errors.authoritativeResultMissing"));
 
     return mapTransactionToStockAdjustment(transaction) as StockAdjustment;
   } catch (error) {
-    if (inventoryAdjusted) {
+    if (inventoryAdjusted && !localProductWorkspace(workspaceId)) {
       try {
         await adjustInventoryQuantity({
           workspaceId,
@@ -369,12 +381,13 @@ export function filterStockAdjustments(
 }
 
 export function useStockAdjustments(workspaceId: string | undefined) {
-  const adjustments = useLiveQuery(async () => {
+  const adjustments = useProductRead(workspaceId, 'adjustments', async () => {
     if (!workspaceId) {
       return [];
     }
 
-    const rows = await db.inventory_transactions
+    const rows = await productRows(db.inventory_transactions, workspaceId, { isDeleted: false, transactionType: STOCK_ADJUSTMENT_TRANSACTION_TYPE },
+        () => db.inventory_transactions
       .where("workspaceId")
       .equals(workspaceId)
       .and(
@@ -382,7 +395,7 @@ export function useStockAdjustments(workspaceId: string | undefined) {
           !row.isDeleted &&
           row.transactionType === STOCK_ADJUSTMENT_TRANSACTION_TYPE,
       )
-      .toArray();
+      .toArray());
 
     return rows
       .map(mapTransactionToStockAdjustment)
@@ -632,18 +645,25 @@ export function useStockAdjustmentPage(
     storageScope: access.signature,
   };
   const key = queryKeys.stockAdjustments.page(query, sourceMode, viewer);
+  const sqlite = !!localProductWorkspace(query.workspaceId)
+  const useQuerySource = sqlite || sourceMode === 'remote'
   const remoteQuery = useQuery({
+    ...(sqlite ? { networkMode: 'always' as const } : {}),
     queryKey: key,
-    queryFn: ({ signal }) => fetchRemoteStockAdjustmentPage(query, access, signal),
-    enabled: enabled && sourceMode === "remote" && Boolean(query.workspaceId) && access.isReady !== false,
+    queryFn: async ({ signal }) => {
+      if (!sqlite) return fetchRemoteStockAdjustmentPage(query, access, signal)
+      const page = await sqliteMovementPage(query, access, ALLOWED_REASONS)
+      return { ...page, rows: page.rows.map(row => mapTransactionToStockAdjustment(row)!) }
+    },
+    enabled: enabled && useQuerySource && Boolean(query.workspaceId) && access.isReady !== false,
     placeholderData: undefined,
   });
   const localPage = useLiveQuery(
-    () => enabled && sourceMode === "local"
+    () => enabled && !sqlite && sourceMode === "local"
       ? fetchLocalStockAdjustmentPage(query, access)
       : Promise.resolve(undefined),
     [
-      access.signature,
+      sqlite, access.signature,
       enabled,
       query.adjustmentType,
       query.endBefore,
@@ -659,12 +679,12 @@ export function useStockAdjustmentPage(
   );
 
   return {
-    data: sourceMode === "remote" ? remoteQuery.data : localPage,
-    error: sourceMode === "remote" ? remoteQuery.error : null,
-    isPending: sourceMode === "remote"
+    data: useQuerySource ? remoteQuery.data : localPage,
+    error: useQuerySource ? remoteQuery.error : null,
+    isPending: useQuerySource
       ? remoteQuery.isPending
       : enabled && sourceMode === "local" && localPage === undefined,
-    isFetching: sourceMode === "remote" ? remoteQuery.isFetching : false,
+    isFetching: useQuerySource ? remoteQuery.isFetching : false,
     sourceMode,
   };
 }

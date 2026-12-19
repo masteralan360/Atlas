@@ -1,3 +1,4 @@
+import { productRowsById } from '@/local-db/productSqlite'
 import i18n from '@/i18n/config'
 import { formatCurrency } from '@/lib/utils'
 import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
@@ -75,7 +76,7 @@ export async function assertStaffMinimumSellingPrices(input: {
 
     if (usesLocalStockExecution(input.workspaceId) || !isOnline(input.workspaceId)) {
         if (getActiveBusinessUserRole(input.workspaceId) !== 'staff' && input.actingUserRole !== 'staff') return
-        const products = await db.products.bulkGet(input.items.map((item) => item.productId))
+        const products = await productRowsById(db.products, input.items.map((item) => item.productId), input.workspaceId)
         if (!isLocalWorkspaceMode(input.workspaceId) && products.some(product => !product || product.isDeleted || product.workspaceId !== input.workspaceId)) {
             throw new Error(i18n.t('inventory.offline.prepareRequired'))
         }

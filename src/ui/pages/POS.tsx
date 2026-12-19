@@ -1,3 +1,4 @@
+import { useLocalProductMatches } from '@/local-db/productSelectionSqlite'
 import { useStockAvailability, useStockDemandGuard } from '@/local-db/stockReservations'
 import { usePosStockRealtime } from '@/local-db/posStockRealtime'
 import { StockReservationInfo, StockDemandNotice, SellableStockQuantity } from '@/ui/components/inventory/StockReservationInfo'
@@ -1546,7 +1547,11 @@ export function POS() {
     }, [isResizing, handleMouseMove, handleMouseUp, cartWidth])
 
     // Filter products
+    const localMatches = useLocalProductMatches(user?.workspaceId, sellableProducts, {
+        search, category: selectedCategory, storageId: selectedStorageId || undefined, sortByName: true
+    }, !isActivitiesStorage)
     const filteredProducts = useMemo(() => {
+        if (localMatches) return localMatches
         const normalizedSearch = search.trim().toLowerCase()
 
         return sellableProducts.filter((p) => {
@@ -1567,7 +1572,7 @@ export function POS() {
             }
             return matchesSearch
         }).sort((left, right) => (left.name || '').localeCompare(right.name || ''))
-    }, [search, selectedCategory, selectedStorageId, sellableProducts])
+    }, [localMatches, search, selectedCategory, selectedStorageId, sellableProducts])
     const catalogGridColumns = isLayoutMobile ? getGridColumns() : catalogColumns
     const filteredProductRows = useMemo(() => {
         const columns = Math.max(1, catalogGridColumns)

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useLiveQuery } from 'dexie-react-hooks'
+import { localProductWorkspace, productRows, useProductRead, useProductReadState } from './productSqlite'
+import { readSqliteMemberRole } from './autocompleteSqlite'
 
 import { supabase } from '@/auth/supabase'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -333,6 +334,7 @@ async function getStorageAccessSnapshot(
   }
 
   const mirroredRole = await (async () => {
+    if (localProductWorkspace(workspaceId)) return readSqliteMemberRole(workspaceId, userId)
     // Either identity mirror can independently establish workspace membership.
     // A damaged mirror must not mask a valid row in the other one.
     const [userResult, profileResult] = await Promise.allSettled([
@@ -361,11 +363,12 @@ async function getStorageAccessSnapshot(
     return unrestrictedStorageAccess
   }
 
-  const exclusions = await db.storage_member_exclusions
-    .where('[workspaceId+userId]')
-    .equals([workspaceId, userId])
-    .and((row) => !row.isDeleted)
-    .toArray()
+  const exclusions = await productRows(db.storage_member_exclusions, workspaceId, { userId, isDeleted: false },
+    () => db.storage_member_exclusions
+      .where('[workspaceId+userId]')
+      .equals([workspaceId, userId])
+      .and((row) => !row.isDeleted)
+      .toArray())
 
   return {
     isAdmin: false,
@@ -501,13 +504,14 @@ export async function refreshStorageMemberExclusionsFromSupabase(workspaceId: st
 
 export function useStorageMemberExclusionsState(workspaceId: string | undefined, storageId?: string | null) {
   const online = useNetworkStatus()
-  const rows = useLiveQuery(
+  const rows = useProductRead(workspaceId, 'storage-exclusions',
     () => workspaceId
-      ? db.storage_member_exclusions
+      ? productRows(db.storage_member_exclusions, workspaceId, { storageId: storageId || undefined, isDeleted: false },
+        () => db.storage_member_exclusions
           .where('workspaceId')
           .equals(workspaceId)
           .and((row) => !row.isDeleted && (!storageId || row.storageId === storageId))
-          .toArray()
+          .toArray())
       : [],
     [storageId, workspaceId]
   )
@@ -554,11 +558,11 @@ export function useStorageAccess(workspaceId: string | undefined, userId?: strin
   const resolvedWorkspaceId = workspaceId ?? getActiveBusinessWorkspaceId() ?? undefined
   const activeUserId = userId ?? getActiveBusinessUserId()
   const exclusionsState = useStorageMemberExclusionsState(resolvedWorkspaceId)
-  const snapshot = useLiveQuery(
+  const snapshot = useProductReadState(resolvedWorkspaceId, 'storage-access-snapshot',
     () => getStorageAccessSnapshot(resolvedWorkspaceId, activeUserId),
     [activeUserId, resolvedWorkspaceId]
   )
-  const access = snapshot ?? (
+  const access = (localProductWorkspace(resolvedWorkspaceId) && !snapshot.isReady ? undefined : snapshot.data) ?? (
     resolvedWorkspaceId && activeUserId
       ? unresolvedStorageAccess
       : unrestrictedStorageAccess
@@ -573,6 +577,7 @@ export function useStorageAccess(workspaceId: string | undefined, userId?: strin
 
   return useMemo(() => ({
     ...effectiveAccess,
+    unavailable: Boolean(localProductWorkspace(resolvedWorkspaceId) && (snapshot.error || (snapshot.isReady && !snapshot.data))),
     signature,
     canAccessStorage: (storageId: string | null | undefined) => canAccessStorage(storageId, effectiveAccess),
     filterStorageScopedRows: <T extends { storageId?: string | null }>(rows: readonly T[]) =>
@@ -582,7 +587,7 @@ export function useStorageAccess(workspaceId: string | undefined, userId?: strin
       inventoryRows: readonly Inventory[],
       assignmentRows: readonly ProductStorageAssignment[] = [],
     ) => filterProductsByStorageAccess(products, inventoryRows, effectiveAccess, assignmentRows)
-  }), [effectiveAccess, signature])
+  }), [effectiveAccess, signature, resolvedWorkspaceId, snapshot.error, snapshot.isReady, snapshot.data])
 }
 
 export async function replaceStorageMemberExclusions(

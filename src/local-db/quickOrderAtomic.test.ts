@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import { queryClient } from '@/query/queryClient'
 import 'fake-indexeddb/auto'
 
@@ -140,8 +141,10 @@ import { toSnakeCase } from '@/lib/utils'
 import { clearWorkspaceModeSnapshot, writeWorkspaceModeSnapshot } from '@/workspace/workspaceMode'
 
 import { db } from './database'
-import { createCompletedSalesOrder, createQuickSalesOrder, createSalesOrder, recalculateCustomerSummary, updateSalesOrder } from './orders'
-import { recalculateBusinessPartnerSummary } from './businessPartners'
+import { createCompletedSalesOrder, createQuickSalesOrder, createSalesOrder, deleteSalesOrder, deletePurchaseOrder, recalculateCustomerSummary, updateSalesOrder } from './orders'
+import { getLocalModeSqliteConnection } from './localModeSqlite'
+import { readLocalOrder } from './orderSqlite'
+import { readLocalPartnerSummaries, recalculateBusinessPartnerSummary } from './businessPartners'
 import { processPartnerSummaryJobs, type PartnerSummaryTarget } from './partnerSummaryJobs'
 import { assertOrderFinancialEffects } from '@/dev/testing/assertions/orderEffects'
 import { initialPaymentRegression } from '@/dev/testing/salesOrderResilience/scenarios/regressionScenarios'
@@ -432,6 +435,8 @@ function installSuccessfulServiceRpcResponse() {
     })
 }
 
+useProductSqliteTestDb(WORKSPACE_ID)
+
 describe('atomic POS Quick Order completion', () => {
     beforeAll(async () => {
         await db.open()
@@ -486,6 +491,8 @@ describe('atomic POS Quick Order completion', () => {
             totalSpent: 0,
             outstandingBalance: 0
         } as never)
+        // Seed both stores for cases switching into Local mode after setup.
+        writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'local' })
         await db.products.put({
             ...baseEntity(PRODUCT_ID),
             sku: 'FAST-001',
@@ -505,11 +512,28 @@ describe('atomic POS Quick Order completion', () => {
             storageId: STORAGE_ID,
             quantity: 5
         })
+        writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'cloud' })
     })
 
     afterAll(async () => {
         clearWorkspaceModeSnapshot(WORKSPACE_ID)
         await db.delete()
+    })
+
+    it('rejects deletion from SQLite status when the order mirror is stale', async () => {
+        writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'local' })
+        const saved = await createSalesOrder(WORKSPACE_ID, unpaidQuickOrderInput('draft'), USER_ID)
+        const current = await readLocalOrder('sales_orders', WORKSPACE_ID, saved.id)
+        const connection = await getLocalModeSqliteConnection()
+        if (!current || !connection) throw new Error('Missing Local order fixture')
+        await connection.execute('UPDATE local_entities SET payload=?1 WHERE entity_type=?2 AND workspace_id=?3 AND entity_id=?4',
+            [JSON.stringify({ ...current, status: 'completed', version: current.version + 1 }), 'sales_orders', WORKSPACE_ID, saved.id])
+        await expect(deleteSalesOrder(saved.id)).rejects.toThrow('Active sales orders cannot be deleted')
+        const purchase = { ...current, id: crypto.randomUUID(), status: 'draft', supplierId: CUSTOMER_ID }
+        await db.purchase_orders.put(purchase as never)
+        await connection.execute('UPDATE local_entities SET payload=?1 WHERE entity_type=?2 AND workspace_id=?3 AND entity_id=?4',
+            [JSON.stringify({ ...purchase, status: 'ordered', version: 2 }), 'purchase_orders', WORKSPACE_ID, purchase.id])
+        await expect(deletePurchaseOrder(purchase.id)).rejects.toThrow('Active purchase orders cannot be deleted')
     })
 
     it.each(['cloud', 'hybrid'] as const)('%s keeps a completed offline Quick Order and its payment in one operation', async dataMode => {
@@ -809,12 +833,14 @@ describe('atomic POS Quick Order completion', () => {
             })
         }
 
-        it('keeps Local saves fully refreshed and makes no remote writes even when deferral is requested', async () => {
+        it('derives Local summaries on demand and makes no remote writes when deferral is requested', async () => {
             writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'local' })
             const order = await createSalesOrder(WORKSPACE_ID, unpaidQuickOrderInput('draft'), USER_ID,
                 { requireRemoteConfirmation: true, deferSummaryRefresh: true })
-            expect((await db.customers.get(CUSTOMER_ID))?.totalOrders).toBe(1)
-            expect((await db.business_partners.get(PARTNER_ID))?.totalSalesOrders).toBe(1)
+            expect((await db.customers.get(CUSTOMER_ID))?.totalOrders).toBe(0)
+            const partner = (await db.business_partners.get(PARTNER_ID))!
+            expect(partner.totalSalesOrders).toBe(0)
+            expect((await readLocalPartnerSummaries(WORKSPACE_ID, [partner]))[0].totalSalesOrders).toBe(1)
             expect(await assertOrderFinancialEffects(order.id, 0, 100)).toHaveLength(0)
             expect((await db.inventory.get(INVENTORY_ID))?.quantity).toBe(5)
             expect(supabaseMock.upsert).not.toHaveBeenCalled()

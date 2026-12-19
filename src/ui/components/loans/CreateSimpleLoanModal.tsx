@@ -38,6 +38,7 @@ import { PartnerAutocompleteInput } from '@/ui/components/crm/PartnerAutocomplet
 import type { BusinessPartner } from '@/local-db'
 import { PaymentAccountSelector } from '@/ui/components/payments/PaymentAccountSelector'
 import { SimpleLoanDialogInsight, SimpleLoanSavePreview } from './SimpleLoanDialogInsight'
+import { isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
 
 interface CreateSimpleLoanModalProps {
     isOpen: boolean
@@ -104,6 +105,22 @@ export function CreateSimpleLoanModal({
     const canSubmit = borrowerName.trim().length > 0
         && normalizedPrincipalAmount > 0
         && !!selectedCreatedAt
+    const clearLinkedParty = () => {
+        setSelectedParty(null)
+        if (isStrictLocalWorkspaceMode(workspaceId)) {
+            setBorrowerName('')
+            setBorrowerPhone('')
+            setBorrowerAddress('')
+            setSelectedCurrency(settlementCurrency)
+        }
+    }
+
+    const changeBorrowerName = (value: string) => {
+        if (isStrictLocalWorkspaceMode(workspaceId) && selectedParty && value !== selectedParty.borrowerName) {
+            clearLinkedParty()
+        }
+        setBorrowerName(value)
+    }
 
     const counterpartyNameLabel = useMemo(
         () => getLoanCounterpartyNameLabel({ loanCategory: 'simple', direction }, t),
@@ -232,7 +249,7 @@ export function CreateSimpleLoanModal({
                                 <div className="flex flex-col gap-2 md:flex-row md:items-center">
                                     <PartnerAutocompleteInput
                                         value={borrowerName}
-                                        onChange={setBorrowerName}
+                                        onChange={changeBorrowerName}
                                         onSelectPartner={(partner: BusinessPartner) => {
                                             setSelectedParty({
                                                 linkedPartyType: 'business_partner',
@@ -271,7 +288,7 @@ export function CreateSimpleLoanModal({
                                             variant="ghost"
                                             size="sm"
                                             className="h-8 shrink-0 px-2 text-muted-foreground"
-                                            onClick={() => setSelectedParty(null)}
+                                            onClick={clearLinkedParty}
                                         >
                                             <X className="h-4 w-4" />
                                             {t('loans.clearParty', { defaultValue: 'Clear Link' })}

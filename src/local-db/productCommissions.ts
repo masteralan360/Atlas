@@ -1,6 +1,7 @@
+import { readOrderForOperation } from './orderSqlite'
+import { localProductWorkspace, productRows, sqliteProductRows, firstProductRow, productRow, useProductRead } from '@/local-db/productSqlite'
 import { useEffect, useMemo, useState } from 'react'
 import type { Table } from 'dexie'
-import { useLiveQuery } from 'dexie-react-hooks'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
@@ -100,7 +101,7 @@ export async function appendAgentProductCommissionEntry(
         'id' | 'workspaceId' | 'createdAt' | 'updatedAt' | 'version' | 'isDeleted' | 'syncStatus' | 'lastSyncedAt'>
 ) {
     const now = new Date().toISOString()
-    const linkedOrder = await db.sales_orders.get(input.orderId)
+    const linkedOrder = await readOrderForOperation('sales_orders', input.orderId)
     const entry: AgentProductCommissionEntry = {
         ...input,
         commissionMode: linkedOrder
@@ -146,12 +147,14 @@ export async function replaceProductCommissionRule(
     input: ProductCommissionRuleInput | null,
     priceBookId: string | null = null
 ) {
-    const existingRules = await db.product_commission_rules
+    const existingRules = await productRows(db.product_commission_rules, workspaceId,
+        { productId, isDeleted: false, isActive: true, effectiveTo: null, priceBookId },
+        () => db.product_commission_rules
         .where('[workspaceId+productId]')
         .equals([workspaceId, productId])
         .and((row) => !row.isDeleted && row.isActive && !row.effectiveTo
             && (row.priceBookId ?? null) === priceBookId)
-        .toArray()
+        .toArray())
     const now = new Date().toISOString()
 
     if (!input) {
@@ -170,8 +173,9 @@ export async function replaceProductCommissionRule(
 
     if (priceBookId) {
         const [priceBook, association] = await Promise.all([
-            db.price_books.get(priceBookId),
-            db.price_book_items.where('[priceBookId+productId]').equals([priceBookId, productId]).first()
+            productRow(db.price_books, priceBookId, workspaceId),
+            firstProductRow(db.price_book_items, workspaceId, { priceBookId, productId },
+                () => db.price_book_items.where('[priceBookId+productId]').equals([priceBookId, productId]).first())
         ])
         if (!priceBook || priceBook.workspaceId !== workspaceId || priceBook.isDeleted
             || !association || association.workspaceId !== workspaceId || association.isDeleted) {
@@ -255,9 +259,10 @@ function useRows<T extends ProductCommissionEntity>(
     const hydrateRemote = options.hydrateRemote ?? true
     const agentIds = options.agentIds
     const agentIdKey = agentIds ? [...agentIds].sort().join('|') : null
-    const rows = useLiveQuery(async () => {
+    const rows = useProductRead(workspaceId, 'commissions', async () => {
         if (!workspaceId) return [] as T[]
         const dexieTable = getTable(table) as unknown as Table<T, string>
+        if (localProductWorkspace(workspaceId)) return sqliteProductRows(workspaceId, dexieTable, { agentId: agentIds, isDeleted: false })
         if (agentIds) {
             if (agentIds.length === 0) return [] as T[]
             return dexieTable.where('agentId').anyOf([...agentIds])

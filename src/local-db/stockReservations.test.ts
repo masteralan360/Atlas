@@ -45,7 +45,8 @@ vi.mock('@/permissions/useViewOwnRecordScope', () => ({ useViewOwnRecordScope: (
 vi.mock('@/permissions/workspacePermissionsState', () => ({ useOptionalWorkspacePermissions: () => ({ permissionKeys: [] }) }))
 vi.mock('./storagePermissions', () => ({ useStorageAccess: () => ({ signature: '' }) }))
 vi.mock('@/workspace/workspaceMode', () => ({ isLocalWorkspaceMode: () => false }))
-vi.mock('@tanstack/react-query', () => ({
+vi.mock('@tanstack/react-query', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@tanstack/react-query')>(),
     useQuery: (query: AvailabilityQuery) => {
         availabilityQueries(query)
         return { data: undefined, error: null, isLoading: true }

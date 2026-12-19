@@ -6,6 +6,9 @@ schemas = ["public", "graphql_public", "budget", "crm", "real_estate", "activiti
 [functions.dispatch-notifications]
 verify_jwt = false
 
+[functions.dispatch-storefront-mobile-push]
+verify_jwt = false
+
 [functions.get-marketplace-stores]
 verify_jwt = false
 

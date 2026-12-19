@@ -1,10 +1,13 @@
 import 'fake-indexeddb/auto'
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installTestBrowser } from '@/dev/testing/fixtures/browser'
 import { writeWorkspaceModeSnapshot } from '@/workspace/workspaceMode'
 import { db } from './database'
 import type { Product } from './models'
 import { readOrderReturnStockProductIds } from './orderReturnCatalog'
+
+useProductSqliteTestDb('workspace')
 
 const remote = vi.hoisted(() => ({
   rows: [] as Array<{id:string;workspace_id:string;is_service:boolean}>,
@@ -53,7 +56,7 @@ describe('sales-order return catalog classification', () => {
     await expect(readOrderReturnStockProductIds('workspace',['foreign'])).rejects.toThrow()
   })
 
-  it('uses the Local mirror without querying Supabase and rejects an unknown product',async () => {
+  it('uses Local SQLite without querying Supabase and rejects an unknown product',async () => {
     writeWorkspaceModeSnapshot({workspaceId:'workspace',dataMode:'local'})
     await db.products.bulkPut([{id:'service',workspaceId:'workspace',isService:true},
       {id:'product',workspaceId:'workspace',isService:false}] as Product[])

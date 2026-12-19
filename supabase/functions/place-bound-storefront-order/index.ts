@@ -13,6 +13,7 @@ import {
 import { getCanonicalProductImagePath } from '../_shared/productImagePath.ts'
 import {
     evaluateJumlaKhaleejOrderRewards,
+    isJumlaKhaleejRewardEligible,
     type JumlaKhaleejRewardMilestone
 } from '../_shared/jumlaKhaleejOrderRewards.ts'
 import {
@@ -41,6 +42,7 @@ import {
 import { getJumlaKhaleejVipPackagingFeeIqd } from '../_shared/jumlaKhaleejPackaging.ts'
 
 type PlaceStorefrontOrderRequest = {
+    is_new_visitor?: boolean
     action?: 'prepare_spin' | 'place_order' | 'resume_order'
     mode?: string
     customer?: {
@@ -255,6 +257,7 @@ Deno.serve(async (req) => {
     }
 
     try {
+        const isNewVisitor = body.is_new_visitor === true
         const action = body.action ?? 'place_order'
         if (action !== 'prepare_spin' && action !== 'place_order' && action !== 'resume_order') {
             return errorResponse('A valid checkout action is required')
@@ -555,12 +558,12 @@ Deno.serve(async (req) => {
         if (rewardRuleSet) {
             const { data: rewardRows, error: rewardRowsError } = await adminClient
                 .from('storefront_order_reward_milestones')
-                .select('id, threshold, node_type, node_types')
+                .select('id, threshold, node_type, node_types, is_regular_enabled, is_new_visitor_enabled')
                 .eq('rule_set_id', rewardRuleSet.id)
                 .order('threshold', { ascending: true })
 
             if (rewardRowsError) return errorResponse(rewardRowsError.message, 500)
-            const milestones: JumlaKhaleejRewardMilestone[] = (rewardRows ?? []).map((row) => ({
+            const milestones: JumlaKhaleejRewardMilestone[] = (rewardRows ?? []).filter((row) => isJumlaKhaleejRewardEligible(row, isNewVisitor)).map((row) => ({
                 id: String(row.id),
                 threshold: String(row.threshold),
                 node_type: row.node_type as JumlaKhaleejRewardMilestone['node_type'],

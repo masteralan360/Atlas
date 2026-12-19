@@ -1,3 +1,4 @@
+import { readOrderForOperation } from '@/local-db/orderSqlite'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import {
@@ -191,8 +192,8 @@ export function useOrderEditorLiveData({
             }
         })).then(async () => {
             const order = kind === 'sales'
-                ? await db.sales_orders.get(orderId)
-                : await db.purchase_orders.get(orderId)
+                ? await readOrderForOperation('sales_orders', orderId, workspaceId)
+                : await readOrderForOperation('purchase_orders', orderId, workspaceId)
             if (!order) {
                 throw new Error('order_editor_order_not_found')
             }

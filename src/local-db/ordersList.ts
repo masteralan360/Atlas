@@ -20,6 +20,7 @@ import { useViewOwnRecordScope } from '@/permissions/useViewOwnRecordScope'
 import { useOptionalWorkspacePermissions } from '@/permissions/workspacePermissionsState'
 
 import { db } from './database'
+import { localOrderWorkspace, pageVisibleLocalOrders, readLocalOrdersById, scanLocalOrders } from './orderSqlite'
 import { fetchCommerceOrderAttributions, findCommerceOrderIdsMatchingSearch, type CommerceOrderAttribution } from './commerceOperations'
 import { getAccessibleBusinessPartnerFacetIdsInLocalCache, getAccessibleBusinessPartnerIdsInLocalCache } from './businessPartnerAccess'
 import { getOrderBalanceAmount, getOrderPaymentStatus } from './orderInstallments'
@@ -314,6 +315,20 @@ async function readLocalOrdersListPage(
     true,
     Boolean(query.createdTo)
   )
+  const sqliteWorkspace = localOrderWorkspace(workspaceId)
+  const orderTable = isSales ? 'sales_orders' : 'purchase_orders'
+  const readBase = async function* () {
+    if (sqliteWorkspace) {
+      yield* scanLocalOrders(orderTable, sqliteWorkspace, query.createdFrom, query.createdTo, undefined, query)
+    } else {
+      // The offline Cloud/Hybrid cache remains reactive through the existing caller.
+      for (let offset = 0; ; offset += 250) {
+        const rows = await getBase().reverse().offset(offset).limit(250).toArray()
+        yield* rows
+        if (rows.length < 250) return
+      }
+    }
+  }
 
   const search = query.search?.trim().toLocaleLowerCase() || ''
   const searchCreatorUserIds = await getCreatorIdsMatchingSearch(workspaceId, search)
@@ -398,15 +413,15 @@ async function readLocalOrdersListPage(
   // privacy checks from loading every partner and facet in a large workspace.
   const candidatePartnerIds = new Set<string>()
   const candidateFacetIds = new Set<string>()
-  await getBase().reverse().each((rawOrder) => {
+  for await (const rawOrder of readBase()) {
     const order = getVisibleMatchingOrder(rawOrder as SalesOrder | PurchaseOrder)
-    if (!order) return
+    if (!order) continue
     if (order.businessPartnerId) candidatePartnerIds.add(order.businessPartnerId)
     else {
       const facetId = isSales ? (order as SalesOrder).customerId : (order as PurchaseOrder).supplierId
       if (facetId) candidateFacetIds.add(facetId)
     }
-  })
+  }
   const [accessiblePartners, accessibleFacets] = await Promise.all([
     getAccessibleBusinessPartnerIdsInLocalCache(workspaceId, [...candidatePartnerIds], isSales ? 'customer' : 'supplier'),
     getAccessibleBusinessPartnerFacetIdsInLocalCache(workspaceId, [...candidateFacetIds], isSales ? 'customer' : 'supplier')
@@ -424,7 +439,10 @@ async function readLocalOrdersListPage(
   const offset = (Math.max(1, query.page) - 1) * pageSize
   const retainedRows: Array<SalesOrder | PurchaseOrder> = []
   const retainedRowLimit = offset + pageSize
+  const visibleIds: string[] = []
   const sort = query.sort || DEFAULT_ORDERS_LIST_SORT
+  const visibleTotals = sqliteWorkspace && !access.isAdmin && access.excludedStorageIds.size > 0
+    && (sort === 'total_asc' || sort === 'total_desc') ? new Map<string, number>() : undefined
 
   const retainOrderForPage = (order: SalesOrder | PurchaseOrder) => {
     let low = 0
@@ -439,14 +457,14 @@ async function readLocalOrdersListPage(
     if (retainedRows.length > retainedRowLimit) retainedRows.pop()
   }
 
-  await getBase().reverse().each((rawOrder) => {
+  for await (const rawOrder of readBase()) {
     const order = getVisibleMatchingOrder(rawOrder as SalesOrder | PurchaseOrder)
-    if (!order) return
+    if (!order) continue
 
     const businessPartnerId = order.businessPartnerId
     const facetId = isSales ? (order as SalesOrder).customerId : (order as PurchaseOrder).supplierId
-    if (!viewOwn.isCoachOwnOnly && businessPartnerId && !accessiblePartners.has(businessPartnerId)) return
-    if (!viewOwn.isCoachOwnOnly && !businessPartnerId && facetId && !accessibleFacets.has(facetId)) return
+    if (!viewOwn.isCoachOwnOnly && businessPartnerId && !accessiblePartners.has(businessPartnerId)) continue
+    if (!viewOwn.isCoachOwnOnly && !businessPartnerId && facetId && !accessibleFacets.has(facetId)) continue
 
     onMatchedOrder?.(order)
     if (isSales && commissionPreview) commissionOrderIds.push(order.id)
@@ -473,10 +491,20 @@ async function readLocalOrdersListPage(
       }
     }
 
-    retainOrderForPage(order)
-  })
+    if (sqliteWorkspace) {
+      visibleIds.push(order.id)
+      visibleTotals?.set(order.id, order.total)
+    }
+    else retainOrderForPage(order)
+  }
 
-  pageRows.push(...retainedRows.slice(offset))
+  if (sqliteWorkspace) {
+    const rows = await pageVisibleLocalOrders(orderTable, sqliteWorkspace, visibleIds, sort, pageSize, offset, visibleTotals)
+    for (const row of rows) {
+      const visible = getVisibleMatchingOrder(row)
+      if (visible) pageRows.push(visible)
+    }
+  } else pageRows.push(...retainedRows.slice(offset))
 
   const productCommissionPreviewByCurrency = isSales && commissionPreview
     ? await summarizeLocalProductCommissions(commissionOrderIds, workspaceId, access, commissionPreview)
@@ -520,7 +548,9 @@ async function summarizeLocalProductCommissions(
     const batchIds = orderIds.slice(offset, offset + 100)
     const assignmentKeys = batchIds.map((orderId) => [workspaceId, orderId])
     const [rawOrders, assignments] = await Promise.all([
-      db.sales_orders.bulkGet(batchIds),
+      localOrderWorkspace(workspaceId)
+        ? readLocalOrdersById('sales_orders', workspaceId, batchIds) as Promise<Array<SalesOrder | undefined>>
+        : db.sales_orders.bulkGet(batchIds),
       db.sales_order_agent_assignments.where('[workspaceId+orderId]').anyOf(assignmentKeys).toArray()
     ])
     const assignmentsByOrderId = new Map<string, SalesOrderAgentAssignment[]>()
@@ -768,6 +798,7 @@ async function getLocalStorageAccessSnapshot(workspaceId: string): Promise<Order
   const access = await getCurrentStorageAccess(workspaceId)
   return {
     ...access,
+    unavailable: false,
     signature: `${access.isReady === false ? 'resolving' : access.isAdmin ? 'admin' : 'member'}:${Array.from(access.excludedStorageIds).sort().join('|')}`,
     canAccessStorage: (storageId) => !storageId || access.isAdmin || !access.excludedStorageIds.has(storageId),
     filterStorageScopedRows: (rows) => access.isAdmin ? [...rows] : rows.filter((row) => !row.storageId || !access.excludedStorageIds.has(row.storageId)),
@@ -838,9 +869,10 @@ export function useOrdersListPage(
     agentSalesAccountsFeatureEnabled
   ])
   const usesRemote = Boolean(workspaceId && online && !isLocalWorkspaceMode(workspaceId))
+  const sqliteWorkspace = localOrderWorkspace(workspaceId)
   const localPage = useLiveQuery(
     async () => {
-      const readPage = () => request.enabled === false || usesRemote
+      const readPage = () => request.enabled === false || usesRemote || sqliteWorkspace
         ? EMPTY_ORDERS_PAGE
         : readLocalOrdersListPage(
           request,
@@ -870,11 +902,11 @@ export function useOrdersListPage(
         throw error
       }
     },
-    [request, localTraceKey, storageAccess.signature, viewOwn.isRestricted, viewOwn.isCoachOwnOnly, viewOwn.userId, permissions?.permissionKeys, usesRemote, agentSalesAccountsFeatureEnabled, shouldTraceRead],
+    [request, localTraceKey, storageAccess.signature, viewOwn.isRestricted, viewOwn.isCoachOwnOnly, viewOwn.userId, permissions?.permissionKeys, usesRemote, sqliteWorkspace, agentSalesAccountsFeatureEnabled, shouldTraceRead],
     EMPTY_ORDERS_PAGE
   )
   const localCommissionPreview = useLiveQuery(
-    () => request.enabled === false || usesRemote || !commissionPreview
+    () => request.enabled === false || usesRemote || sqliteWorkspace || !commissionPreview
       ? []
       : readLocalOrdersListPage(
         commissionSummaryRequest,
@@ -893,6 +925,7 @@ export function useOrdersListPage(
       viewOwn.userId,
       permissions?.permissionKeys,
       usesRemote,
+      sqliteWorkspace,
       commissionPreview,
       agentSalesAccountsFeatureEnabled
     ],
@@ -909,6 +942,19 @@ export function useOrdersListPage(
       )
     },
     enabled: request.enabled !== false && Boolean(workspaceId) && usesRemote,
+  })
+  const sqlitePage = useQuery({
+    queryKey: [...queryKeys.orders.page(request, viewOwn), 'sqlite', storageAccess.signature, permissions?.permissionKeys, agentSalesAccountsFeatureEnabled],
+    queryFn: () => readLocalOrdersListPage(request, storageAccess, viewOwn, permissions?.permissionKeys, undefined, agentSalesAccountsFeatureEnabled),
+    enabled: request.enabled !== false && Boolean(sqliteWorkspace) && storageAccess.isReady,
+    networkMode: 'always',
+    placeholderData: undefined,
+  })
+  const sqliteCommission = useQuery({
+    queryKey: [...queryKeys.orders.commissionPreview(commissionSummaryRequest, viewOwn), 'sqlite', storageAccess.signature, permissions?.permissionKeys],
+    queryFn: () => readLocalOrdersListPage(commissionSummaryRequest, storageAccess, viewOwn, permissions?.permissionKeys, commissionPreview, agentSalesAccountsFeatureEnabled),
+    enabled: request.enabled !== false && Boolean(sqliteWorkspace && commissionPreview) && storageAccess.isReady,
+    networkMode: 'always',
   })
   const remoteCommissionPreviewQuery = useQuery({
     queryKey: queryKeys.orders.commissionPreview(commissionSummaryRequest, viewOwn),
@@ -956,6 +1002,16 @@ export function useOrdersListPage(
       error: remotePageQuery.error,
       fetchAllMatches
     }
+  }
+
+  if (sqliteWorkspace) return {
+    ...(sqlitePage.data ?? EMPTY_ORDERS_PAGE),
+    productCommissionPreviewByCurrency: sqliteCommission.data?.productCommissionPreviewByCurrency ?? [],
+    productCommissionPreviewIsLoading: Boolean(commissionPreview) && sqliteCommission.isPending,
+    productCommissionPreviewError: sqliteCommission.error,
+    isLoading: !storageAccess.isReady || sqlitePage.isPending,
+    error: sqlitePage.error,
+    fetchAllMatches
   }
 
   return {

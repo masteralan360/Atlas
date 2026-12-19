@@ -51,7 +51,7 @@ import {
     recordObligationSettlement,
     useAgents,
     useHybridProductDataConsumer,
-    useBusinessPartners,
+    useBusinessPartnerIdentities,
     useInventory,
     useDiscountPriceResolver,
     useProductCommissionCatalogState,
@@ -356,8 +356,8 @@ export function SalesOrderFormPage({
     const stockBatches = useStockBatches(workspaceId)
     const storages = useStorages(workspaceId)
     const { options: unitOptions } = useUnitRegistry(workspaceId)
-    const customerPartners = useBusinessPartners(workspaceId, { roles: ['customer'] })
-    const agentPartners = useBusinessPartners(workspaceId, { roles: ['agent'], includeAgentRoles: true })
+    const customerPartners = useBusinessPartnerIdentities(workspaceId, { roles: ['customer'] })
+    const agentPartners = useBusinessPartnerIdentities(workspaceId, { roles: ['agent'], includeAgentRoles: true })
     const agents = useAgents(workspaceId)
     const salesOrderAgentAssignments = useSalesOrderAgentAssignments(workspaceId)
     const productCommissionCatalog = useProductCommissionCatalogState(

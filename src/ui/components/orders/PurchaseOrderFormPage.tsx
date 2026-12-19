@@ -30,7 +30,7 @@ import {
     getPrimaryStorageFromList,
     shouldCreatePurchaseCostBatch,
     updatePurchaseOrder,
-    useBusinessPartners,
+    useBusinessPartnerIdentities,
     usePriceBookCatalogState,
     useProducts,
     useProductUoms,
@@ -236,7 +236,7 @@ export function PurchaseOrderFormPage({
     const orderSelectableProducts = purchasableProducts
     const storages = useStorages(workspaceId)
     const { options: unitOptions } = useUnitRegistry(workspaceId)
-    const supplierPartners = useBusinessPartners(workspaceId, { roles: ['supplier'] })
+    const supplierPartners = useBusinessPartnerIdentities(workspaceId, { roles: ['supplier'] })
     const editingOrder = usePurchaseOrder(editingOrderId)
     const defaultStorageId = getPrimaryStorageFromList(storages)?.id || ''
     const priceBooksEnabled = hasCapability('priceBooks')

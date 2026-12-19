@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from '@/local-db/productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { installTestBrowser } from '../fixtures/browser'
@@ -56,6 +57,8 @@ function productInput(sku: string, index: number): Omit<Product,
         returnRules: index % 2 === 0 ? 'Keep the label attached' : ''
     }
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('Products · catalog lifecycle', () => {
     beforeAll(async () => {
@@ -137,13 +140,15 @@ describe('Products · catalog lifecycle', () => {
     it('clears linked product categories when a category is archived', async () => {
         const category = await createCategory(WORKSPACE_ID, { name: 'Test category', description: 'Product grouping' })
         const product = await createProduct(WORKSPACE_ID, {
-            ...productInput('SKU-CATEGORY', 1), categoryId: category.id, category: category.name
+            ...productInput('SKU-CATEGORY', 1), categoryIds: [category.id]
         })
 
+        expect(await db.products.get(product.id)).toMatchObject({ categoryIds: [category.id], category: category.name })
         await deleteCategory(category.id)
 
         expect(await db.categories.get(category.id)).toMatchObject({ isDeleted: true })
-        expect(await db.products.get(product.id)).toMatchObject({ categoryId: null, category: null })
+        expect(await db.products.get(product.id)).toMatchObject({ categoryIds: [], category: null })
+        expect(await db.product_categories.where('productId').equals(product.id).first()).toMatchObject({ isDeleted: true })
         await deleteProduct(product.id)
     })
 })

@@ -1,3 +1,4 @@
+import { useLocalProductMatches } from '@/local-db/productSelectionSqlite'
 import { useStorages, createStorage, updateStorage, deleteStorage, setMarketplaceStorage, getPrimaryStorageId, getPrimaryStorageFromList, isPrimaryStorage, useInventory, useProducts, useCategories, DuplicateStorageNameError, type Storage, type CurrencyCode } from '@/local-db'
 import { replaceStorageMemberExclusions, useStorageMemberExclusionsState } from '@/local-db/storagePermissions'
 import { useWorkspaceUsers } from '@/local-db/hooks'
@@ -238,14 +239,23 @@ const totalStorageValue = useMemo(() => {
         }
     }, [storages, selectedStorageId])
 
-    const inventoryProducts = useMemo(() => inventory
-        .filter((row) => row.storageId === selectedStorageId)
+    const inventoryPositions = useMemo(
+        () => inventory.map(row => ({ id: row.productId, storageId: row.storageId, row })),
+        [inventory]
+    )
+    const localMatches = useLocalProductMatches(activeWorkspace?.id, inventoryPositions, {
+        storageId: selectedStorageId || '', search: inventorySearch, category: selectedCategoryId,
+    })
+    const inventoryProducts = useMemo(() => (localMatches
+        ? localMatches.map(position => position.row)
+        : inventory.filter(row => row.storageId === selectedStorageId))
         .map((row) => {
             const product = productById.get(row.productId)
             if (!product || product.isDeleted) {
                 return null
             }
 
+            if (localMatches) return { row, product }
             const matchesCategory = selectedCategoryId === 'all' || getProductCategoryIds(product).includes(selectedCategoryId)
             const matchesSearch = product.name.toLowerCase().includes(inventorySearch.toLowerCase())
                 || product.sku.toLowerCase().includes(inventorySearch.toLowerCase())
@@ -257,7 +267,7 @@ const totalStorageValue = useMemo(() => {
             return { row, product }
         })
         .filter((entry): entry is { row: (typeof inventory)[number]; product: (typeof products)[number] } => !!entry),
-        [inventory, inventorySearch, productById, selectedCategoryId, selectedStorageId])
+        [localMatches, inventory, inventorySearch, productById, selectedCategoryId, selectedStorageId])
 
     const totalQuantityByUnit = useMemo(() => {
         const byUnit: Record<string, number> = {}

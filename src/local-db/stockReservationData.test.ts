@@ -1,17 +1,26 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { installTestBrowser } from '@/dev/testing/fixtures/browser'
 import { clearWorkspaceModeSnapshot, writeWorkspaceModeSnapshot } from '@/workspace/workspaceMode'
 import { db } from './database'
-import { assertLocalStockDemands, readLocalStockAvailability } from './stockReservationData'
+let assertLocalStockDemands: typeof import('./stockReservationData').assertLocalStockDemands
+let readLocalStockAvailability: typeof import('./stockReservationData').readLocalStockAvailability
 import type { Product, SalesOrder } from './models'
 
 const ws='local-stock-reservation-test'
 const base={workspaceId:ws,createdAt:'2026-10-29T10:00:00Z',updatedAt:'2026-10-29T10:00:00Z',version:1,isDeleted:false,syncStatus:'synced' as const,lastSyncedAt:null}
 const product={...base,id:'product',name:'Chairs',unit:'pcs',quantity:100,isService:false} as Product
 const order={...base,id:'order',orderNumber:'SO-001',status:'pending',sourceStorageId:'storage',items:[{id:'line',productId:'product',quantity:70}]} as SalesOrder
+useProductSqliteTestDb(ws)
+
 describe('indexed Local reservation availability',()=>{
-  beforeAll(()=>installTestBrowser())
+  beforeAll(async () => {
+    installTestBrowser()
+    const reservations = await import('./stockReservationData')
+    assertLocalStockDemands = reservations.assertLocalStockDemands
+    readLocalStockAvailability = reservations.readLocalStockAvailability
+  })
   beforeEach(async()=>{
     installTestBrowser();await db.delete();await db.open();writeWorkspaceModeSnapshot({workspaceId:ws,dataMode:'local'})
     await db.products.put(product)

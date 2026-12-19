@@ -1,3 +1,4 @@
+import { invalidateLocalProductQueries, ensureProductIndexes } from './productSqliteChanges'
 import { RETIRED_ENTITY_TYPES } from './retiredEntities'
 import { measureStartupWork } from '@/dev/crud-debugger/startup'
 import { beginWorkspaceLoadStage } from '@/dev/crud-debugger/workspaceLoadTrace'
@@ -227,6 +228,8 @@ export type LocalModeSqliteMutation =
       row: Record<string, unknown>;
       workspaceId?: string | null;
     };
+
+export type CheckedLocalModeSqliteMutation = LocalModeSqliteMutation & { expectedVersion?: number | null };
 
 interface StoredEntityRow {
   entity_type: string;
@@ -805,6 +808,7 @@ async function ensureConnection(options: { runLocalModeMaintenance?: boolean } =
     if (!sqliteMaintenancePromise) {
       sqliteMaintenancePromise = (async () => {
         await ensureInventoryDeficitTriggers(connection);
+        await ensureProductIndexes(connection);
         await ensureCashierShiftActiveClaimsTable(connection);
         await purgeRetiredModuleEntities(connection);
         await purgeRetiredOperationalEntities(connection);
@@ -1471,6 +1475,29 @@ async function persistEntity(
   }
 
   const payload = JSON.stringify(await serializeValue(row));
+  if (options.authority && (tableName === 'sales_orders' || tableName === 'purchase_orders' || tableName === 'business_partners')) {
+    const previous = await connection.select<Array<{ payload: string; workspace_id: string }>>(
+      'SELECT payload,workspace_id FROM local_entities WHERE entity_type=$1 AND entity_id=$2',
+      [tableName, entityId]
+    );
+    if (previous[0]) {
+      const entity = tableName === 'business_partners' ? 'business partner' : 'order'
+      if (previous[0].workspace_id !== workspaceId) throw new Error(`Local ${entity} workspace mismatch`)
+      const stored = JSON.parse(previous[0].payload) as Record<string, unknown>
+      const next = JSON.parse(payload) as Record<string, unknown>
+      const businessContent = (value: Record<string, unknown>) => JSON.stringify(
+        value, (key, item) => {
+          if (key === 'syncStatus' || key === 'lastSyncedAt') return undefined
+          return item && typeof item === 'object' && !Array.isArray(item)
+            ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item
+        }
+      )
+      if (Number(next.version) < Number(stored.version)
+        || (Number(next.version) === Number(stored.version) && businessContent(next) !== businessContent(stored))) {
+        throw new Error(`Local ${entity} version conflict`)
+      }
+    }
+  }
   const currentWorkspaceId = tableName === "profiles"
     ? typeof row.currentWorkspaceId === "string"
       ? row.currentWorkspaceId
@@ -1570,6 +1597,15 @@ async function deleteEntity(
     return;
   }
 
+  if (options.authority && (tableName === 'sales_orders' || tableName === 'purchase_orders')) {
+    const rows = await connection.select<Array<{ payload: string; workspace_id: string }>>(
+      'SELECT payload,workspace_id FROM local_entities WHERE entity_type=$1 AND entity_id=$2', [tableName, entityId]
+    )
+    if (rows[0] && (rows[0].workspace_id !== workspaceId || JSON.parse(rows[0].payload).version !== row.version)) {
+      throw new Error('Local order version conflict')
+    }
+  }
+
   await connection.execute(
     `
             DELETE FROM local_entities
@@ -1612,7 +1648,8 @@ export function isAuthoritativeLocalSqliteMutation(
 
 export async function commitLocalModeSqliteMutations(
   cacheDb: Dexie,
-  mutations: readonly LocalModeSqliteMutation[],
+  mutations: readonly CheckedLocalModeSqliteMutation[],
+  validate?: (connection: SqliteConnection) => Promise<void>,
 ) {
   if (mutations.length === 0 || mirroringPauseDepth > 0) {
     return;
@@ -1634,8 +1671,20 @@ export async function commitLocalModeSqliteMutations(
   }
 
   await runLocalModeSqliteTransaction(async (connection) => {
+    if (validate) await validate(connection)
     const validateReservations = await prepareSqliteReservationValidation(connection, authoritativeMutations);
     for (const mutation of authoritativeMutations) {
+      if ('expectedVersion' in mutation && mutation.expectedVersion !== undefined) {
+        const rows = await connection.select<Array<{ workspace_id: string; payload: string }>>(
+          'SELECT workspace_id,payload FROM local_entities WHERE entity_type=? AND entity_id=?',
+          [mutation.tableName, getEntityId(mutation.tableName, mutation.row)]
+        )
+        const expected = mutation.expectedVersion
+        if (expected === null ? rows.length > 0 : !rows[0] || rows[0].workspace_id !== mutation.workspaceId
+          || Number(JSON.parse(rows[0].payload).version) !== expected) {
+          throw new Error(`Local record version conflict: ${mutation.tableName}/${getEntityId(mutation.tableName, mutation.row)} expected ${expected}, found ${rows[0] ? JSON.parse(rows[0].payload).version : 'missing'}`)
+        }
+      }
       if (mutation.type === "upsert") {
         await persistEntity(cacheDb, mutation.tableName, mutation.row, {
           connection,
@@ -1652,6 +1701,7 @@ export async function commitLocalModeSqliteMutations(
     }
     await validateReservations();
   });
+  invalidateLocalProductQueries(authoritativeMutations);
 }
 
 export async function hydrateLocalModeCacheFromSqlite(

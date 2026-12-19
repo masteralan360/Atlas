@@ -1,7 +1,7 @@
+import { sqliteProductRows, localProductWorkspace, firstProductRow, productRow, productRows as readProductRows, productRowsById, useProductRead } from '@/local-db/productSqlite'
 import { awaitStockDependency } from './offlineStockContext'
 import { currentStockOperation, usesLocalStockExecution } from './offlineStockContext'
 import { useEffect, useMemo } from 'react'
-import { useLiveQuery } from 'dexie-react-hooks'
 import { toLiveCollection } from './liveCollection'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -135,6 +135,7 @@ export interface InventoryWorkspaceFetchOptions {
 }
 
 export interface UseInventoryOptions extends InventoryWorkspaceFetchOptions {
+    localProductIds?: string[]
     syncRemote?: boolean
     enabled?: boolean
 }
@@ -1090,8 +1091,9 @@ function useInventoryCloudSync(workspaceId: string | undefined, options: UseInve
     }, [enabled, online, storageId, syncRemote, workspaceId])
 }
 
-async function getInventoryRowsForProductStorage(productId: string, storageId: string) {
-    return db.inventory.where('[productId+storageId]').equals([productId, storageId]).toArray()
+async function getInventoryRowsForProductStorage(productId: string, storageId: string, workspaceId?: string) {
+    return readProductRows(db.inventory, workspaceId, { productId, storageId },
+        () => db.inventory.where('[productId+storageId]').equals([productId, storageId]).toArray())
 }
 
 export async function getInventoryVersionForProductStorage(productId: string, storageId: string) {
@@ -1115,7 +1117,7 @@ export async function putInventoryQuantity(
             await assertCurrentUserCanAccessStorage(workspaceId, storageId)
         }
     }
-    const rows = await getInventoryRowsForProductStorage(productId, storageId)
+    const rows = await getInventoryRowsForProductStorage(productId, storageId, workspaceId)
     const activeRow = rows.find((row) => !row.isDeleted)
     const restorableRow = rows.find((row) => row.isDeleted)
     const previousQuantity = activeRow?.quantity ?? restorableRow?.quantity ?? null
@@ -1190,17 +1192,19 @@ export async function putInventoryQuantity(
 export async function syncProductStockSnapshot(
     productId: string,
     timestamp: string = new Date().toISOString(),
-    syncSource: InventorySyncSource = 'local'
+    syncSource: InventorySyncSource = 'local',
+    workspaceId?: string,
 ) {
-    const product = await db.products.get(productId)
+    const product = await productRow(db.products, productId, workspaceId)
     if (!product || product.isDeleted) {
         return null
     }
 
-    const inventoryRows = await db.inventory.where('productId').equals(productId).and((row) => !row.isDeleted).toArray()
+    const inventoryRows = await readProductRows(db.inventory, product.workspaceId, { productId, isDeleted: false },
+        () => db.inventory.where('productId').equals(productId).and((row) => !row.isDeleted).toArray())
     const totalQuantity = roundQuantity(inventoryRows.reduce((sum, row) => sum + row.quantity, 0))
     const resolvedStorageId = inventoryRows.length === 1 ? inventoryRows[0].storageId : null
-    const resolvedStorage = resolvedStorageId ? await db.storages.get(resolvedStorageId) : undefined
+    const resolvedStorage = resolvedStorageId ? await productRow(db.storages, resolvedStorageId, product.workspaceId) : undefined
     const resolvedStorageName = resolvedStorageId ? resolvedStorage?.name : undefined
 
     const matchesInventorySnapshot =
@@ -1226,12 +1230,13 @@ export async function syncProductStockSnapshot(
     return updatedProduct
 }
 
-export async function getInventoryQuantityForProductStorage(productId: string, storageId: string) {
-    const row = await db.inventory
+export async function getInventoryQuantityForProductStorage(productId: string, storageId: string, workspaceId?: string) {
+    const row = await firstProductRow(db.inventory, workspaceId, { productId, storageId, isDeleted: false },
+        () => db.inventory
         .where('[productId+storageId]')
         .equals([productId, storageId])
         .and((item) => !item.isDeleted)
-        .first()
+        .first())
 
     return row?.quantity ?? 0
 }
@@ -1242,6 +1247,7 @@ export async function fetchInventoryQuantityForProductStorage(
     storageId: string,
     signal?: AbortSignal
 ) {
+    if (localProductWorkspace(workspaceId)) return getInventoryQuantityForProductStorage(productId, storageId, workspaceId)
     if (!isOnline(workspaceId)) {
         throw new Error(i18n.t('inventory.errors.onlineRequired'))
     }
@@ -1262,8 +1268,9 @@ export async function fetchInventoryQuantityForProductStorage(
     return quantity
 }
 
-export async function getInventoryRowsForProduct(productId: string) {
-    return db.inventory.where('productId').equals(productId).and((row) => !row.isDeleted).toArray()
+export async function getInventoryRowsForProduct(productId: string, workspaceId?: string) {
+    return readProductRows(db.inventory, workspaceId, { productId, isDeleted: false },
+        () => db.inventory.where('productId').equals(productId).and((row) => !row.isDeleted).toArray())
 }
 
 export async function setProductInventoryFromLegacyInput(input: {
@@ -1292,7 +1299,7 @@ export async function setProductInventoryFromLegacyInput(input: {
     const movements: InventoryTransaction[] = []
 
     const persistInventory = () => db.transaction('rw', [db.inventory, db.inventory_transactions, db.products, db.storages], async () => {
-        const activeRows = await getInventoryRowsForProduct(input.productId)
+        const activeRows = await getInventoryRowsForProduct(input.productId, input.workspaceId)
 
         const recordOpeningStock = async (
             storageId: string,
@@ -1325,7 +1332,7 @@ export async function setProductInventoryFromLegacyInput(input: {
         }
 
         if (activeRows.length > 1) {
-            return syncProductStockSnapshot(input.productId, timestamp, syncSource)
+            return syncProductStockSnapshot(input.productId, timestamp, syncSource, input.workspaceId)
         }
 
         if (!input.storageId) {
@@ -1343,7 +1350,7 @@ export async function setProductInventoryFromLegacyInput(input: {
                 await recordOpeningStock(current.storageId, current.quantity, input.quantity, changedRow)
             }
 
-            return syncProductStockSnapshot(input.productId, timestamp, syncSource)
+            return syncProductStockSnapshot(input.productId, timestamp, syncSource, input.workspaceId)
         }
 
         if (activeRows.length === 0) {
@@ -1357,7 +1364,7 @@ export async function setProductInventoryFromLegacyInput(input: {
             )
             changedRows.push(changedRow)
             await recordOpeningStock(input.storageId, 0, input.quantity, changedRow)
-            return syncProductStockSnapshot(input.productId, timestamp, syncSource)
+            return syncProductStockSnapshot(input.productId, timestamp, syncSource, input.workspaceId)
         }
 
         const currentRow = activeRows[0]
@@ -1372,7 +1379,7 @@ export async function setProductInventoryFromLegacyInput(input: {
             )
             changedRows.push(changedRow)
             await recordOpeningStock(input.storageId, currentRow.quantity, input.quantity, changedRow)
-            return syncProductStockSnapshot(input.productId, timestamp, syncSource)
+            return syncProductStockSnapshot(input.productId, timestamp, syncSource, input.workspaceId)
         }
 
         const sourceRow = await putInventoryQuantity(
@@ -1435,7 +1442,7 @@ export async function setProductInventoryFromLegacyInput(input: {
             if (sourceMovement) movements.push(sourceMovement)
             if (targetMovement) movements.push(targetMovement)
         }
-        return syncProductStockSnapshot(input.productId, timestamp, syncSource)
+        return syncProductStockSnapshot(input.productId, timestamp, syncSource, input.workspaceId)
     })
     const localPersistenceDetails = input.trace
         ? (getWorkspaceDataMode(input.workspaceId) === 'local'
@@ -1515,7 +1522,7 @@ export async function adjustInventoryQuantity(input: {
             ? [db.users, db.profiles, db.storage_member_exclusions]
             : [])
     ], async () => {
-        const currentQuantity = await getInventoryQuantityForProductStorage(input.productId, input.storageId)
+        const currentQuantity = await getInventoryQuantityForProductStorage(input.productId, input.storageId, input.workspaceId)
         const computedNextQuantity = roundQuantity(currentQuantity + input.quantityDelta)
 
         if (syncSource === 'local' && usesLocalStockExecution(input.workspaceId) && input.quantityDelta < 0
@@ -1558,7 +1565,7 @@ export async function adjustInventoryQuantity(input: {
             })
         }
 
-        const updatedProduct = await syncProductStockSnapshot(input.productId, timestamp, syncSource)
+        const updatedProduct = await syncProductStockSnapshot(input.productId, timestamp, syncSource, input.workspaceId)
         return {
             updatedProduct,
             changedRow,
@@ -1649,7 +1656,9 @@ export async function transferInventoryQuantityWithBatches(
     const { createInventoryTransferBatch } = await awaitStockDependency(import('./inventoryTransferBatches'))
     const result = await createInventoryTransferBatch({
         workspaceId: input.workspaceId,
-        batchId: input.operationId ?? undefined,
+        // A Local transfer and both of its inventory legs share the caller's
+        // reference. Automated reorders provide their own operation ID.
+        batchId: input.operationId ?? (localProductWorkspace(input.workspaceId) ? input.referenceId ?? undefined : undefined),
         sourceStorageId: input.sourceStorageId,
         destinationStorageId: input.targetStorageId,
         items: [{
@@ -1678,7 +1687,7 @@ export async function transferInventoryQuantityWithBatches(
     }
 
     return {
-        updatedProduct: await db.products.get(input.productId) ?? null,
+        updatedProduct: await productRow(db.products, input.productId, input.workspaceId) ?? null,
         referenceId: result.batch.id,
         transferBatchId: result.batch.id,
         transferNumber: result.batch.transferNumber,
@@ -1701,11 +1710,12 @@ export async function deleteInventoryForProduct(
     }
 ) {
     const readInventoryState = async () => {
-        const product = await db.products.get(productId)
+        const product = await productRow(db.products, productId)
         if (!product) return null
         const syncSource = options?.syncSource || 'local'
         const syncMetadata = getSyncMetadata(product.workspaceId, timestamp, syncSource)
-        const rows = await db.inventory.where('productId').equals(productId).and((row) => !row.isDeleted).toArray()
+        const rows = await readProductRows(db.inventory, undefined, { productId, isDeleted: false },
+            () => db.inventory.where('productId').equals(productId).and((row) => !row.isDeleted).toArray())
         const deletedRows = rows.map((row) => ({
         ...row,
         quantity: 0,
@@ -1805,18 +1815,26 @@ export function useInventory(workspaceId: string | undefined, options: UseInvent
     const storageAccess = useStorageAccess(workspaceId)
     useInventoryCloudSync(workspaceId, { ...options, storageId })
 
-    const inventory = useLiveQuery(
+    const inventory = useProductRead(workspaceId, 'inventory',
         async () => {
             if (!enabled || !workspaceId) {
                 return []
             }
 
+            if (options.localProductIds && localProductWorkspace(workspaceId)) {
+                const rows = await sqliteProductRows(workspaceId, db.inventory, {
+                    productId: options.localProductIds, storageId: storageId || undefined, isDeleted: false,
+                })
+                return rows.filter(row => canAccessStorage(row.storageId, storageAccess))
+            }
             const rows = await (storageId
-                ? db.inventory.where('[workspaceId+storageId]').equals([workspaceId, storageId]).and((item) => !item.isDeleted).toArray()
-                : db.inventory.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray())
+                ? readProductRows(db.inventory, workspaceId, { storageId, isDeleted: false },
+                    () => db.inventory.where('[workspaceId+storageId]').equals([workspaceId, storageId]).and((item) => !item.isDeleted).toArray())
+                : readProductRows(db.inventory, workspaceId, { isDeleted: false },
+                    () => db.inventory.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray()))
             return rows.filter((row) => canAccessStorage(row.storageId, storageAccess))
         },
-        [enabled, storageAccess.signature, storageId, workspaceId]
+        [enabled, storageAccess.signature, storageId, workspaceId, options.localProductIds?.join('|')]
     )
 
     return useMemo(
@@ -1836,17 +1854,19 @@ export function useInventoryProductIdsInStorages(
         () => Array.from(new Set(storageIds.filter(Boolean))).sort(),
         [storageIds]
     )
-    const inventoryProductIds = useLiveQuery(async () => {
+    const inventoryProductIds = useProductRead(workspaceId, 'in-stock', async () => {
         if (!enabled || !workspaceId || normalizedStorageIds.length === 0) return []
 
         const storageKeys = normalizedStorageIds.map((storageId) => [workspaceId, storageId])
-        const rows = await db.inventory
+        const rows = await readProductRows(db.inventory, workspaceId, {
+            storageId: normalizedStorageIds.filter(id => canAccessStorage(id, storageAccess)), positive: true, isDeleted: false,
+        }, () => db.inventory
             .where('[workspaceId+storageId]')
             .anyOf(storageKeys)
             .filter((row) => !row.isDeleted
                 && Number(row.quantity) > 0
                 && canAccessStorage(row.storageId, storageAccess))
-            .toArray()
+            .toArray())
 
         return Array.from(new Set(rows.map((row) => row.productId)))
     }, [enabled, normalizedStorageIds, storageAccess.signature, workspaceId])
@@ -1868,22 +1888,25 @@ export function useInventoryProducts(workspaceId: string | undefined, options: U
         })
     }, [enabled, online, workspaceId])
 
-    const products = useLiveQuery(async () => {
+    const products = useProductRead(workspaceId, 'inventory-products', async () => {
         if (!enabled || !workspaceId) {
             return []
         }
 
         const inventoryRows = (storageId
-            ? await db.inventory.where('[workspaceId+storageId]').equals([workspaceId, storageId]).and((item) => !item.isDeleted).toArray()
-            : await db.inventory.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray())
+            ? await readProductRows(db.inventory, workspaceId, { storageId, isDeleted: false },
+                () => db.inventory.where('[workspaceId+storageId]').equals([workspaceId, storageId]).and((item) => !item.isDeleted).toArray())
+            : await readProductRows(db.inventory, workspaceId, { isDeleted: false },
+                () => db.inventory.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray()))
             .filter((row) => canAccessStorage(row.storageId, storageAccess))
 
         const productIds = Array.from(new Set(inventoryRows.map((row) => row.productId)))
         const productRows = storageId
-            ? (await db.products.bulkGet(productIds)).filter((product): product is Product =>
+            ? (await productRowsById(db.products, productIds, workspaceId)).filter((product): product is Product =>
                 !!product && product.workspaceId === workspaceId && !product.isDeleted
             )
-            : await db.products.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray()
+            : await readProductRows(db.products, workspaceId, { isDeleted: false },
+                () => db.products.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray())
 
         // POS category filtering runs on inventory-backed products, so attach
         // the separate product_categories relation before exposing these rows.

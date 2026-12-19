@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -9,6 +10,7 @@ import { clearWorkspaceModeSnapshot, writeWorkspaceModeSnapshot } from '@/worksp
 const WORKSPACE_ID = '00000000-0000-4000-8000-000000000501'
 const OTHER_WORKSPACE_ID = '00000000-0000-4000-8000-000000000502'
 
+let updateProduct: typeof import('./hooks').updateProduct
 let deleteProduct: typeof import('./hooks').deleteProduct
 let createProduct: typeof import('./hooks').createProduct
 let linkProductVariant: typeof import('./hooks').linkProductVariant
@@ -88,10 +90,13 @@ function makeProduct(id: string, workspaceId = WORKSPACE_ID, parentProductId?: s
     }
 }
 
+const sqlite = useProductSqliteTestDb(WORKSPACE_ID)
+
 describe('product variants', () => {
     beforeAll(async () => {
         installBrowserGlobals()
         const hooks = await import('./hooks')
+        updateProduct = hooks.updateProduct
         deleteProduct = hooks.deleteProduct
         createProduct = hooks.createProduct
         linkProductVariant = hooks.linkProductVariant
@@ -110,6 +115,19 @@ describe('product variants', () => {
         await db.delete()
         clearWorkspaceModeSnapshot(WORKSPACE_ID)
         clearWorkspaceModeSnapshot(OTHER_WORKSPACE_ID)
+    })
+
+    it('edits and archives the SQLite version even when the product mirror is stale', async () => {
+        await db.products.put(makeProduct('stale'))
+        await sqlite().execute(`UPDATE local_entities SET payload = json_set(payload, '$.price', 245, '$.version', 6)
+            WHERE entity_type = 'products' AND entity_id = ?`, ['stale'])
+        await updateProduct('stale', { name: 'Updated' })
+        expect(await db.products.get('stale')).toMatchObject({ name: 'Updated', price: 245, version: 7, syncStatus: 'synced' })
+        await deleteProduct('stale')
+        expect(await sqlite().select(`SELECT json_extract(payload, '$.price') price, json_extract(payload, '$.isDeleted') deleted
+            FROM local_entities WHERE entity_type = 'products' AND entity_id = ?`, ['stale']))
+            .toEqual([{ price: 245, deleted: 1 }])
+        expect(await db.offline_mutations.count()).toBe(0)
     })
 
     it('links an independent product without changing its inventory or pricing identity', async () => {

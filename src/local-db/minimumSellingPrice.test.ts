@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installTestBrowser } from '@/dev/testing/fixtures/browser'
@@ -51,6 +52,8 @@ async function seedProduct(minimumSellingPrice: number | null = 12) {
         isDeleted: false
     })
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('minimum selling price validation service', () => {
     beforeAll(() => installTestBrowser())

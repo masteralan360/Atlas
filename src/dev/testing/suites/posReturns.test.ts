@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from '@/local-db/productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Sale } from '@/types'
@@ -47,6 +48,8 @@ async function assertRefundLedger(saleId: string, amounts: number[], net: number
         return sum + (effect.direction === 'incoming' ? effect.amount : -effect.amount)
     }, 0)).toBe(net)
 }
+
+useProductSqliteTestDb(POS_WORKSPACE)
 
 describe('POS return records and refund audit entries used by Sales', () => {
     beforeAll(async () => {
@@ -118,6 +121,11 @@ describe('POS return records and refund audit entries used by Sales', () => {
         await db.profiles.update(POS_USER, { role: 'staff' })
         setActiveBusinessUser(POS_USER, 'staff', POS_WORKSPACE)
         await db.products.update(POS_PRODUCT, { isService: true, serviceLegacyWorkspaceAccess: false })
+        // A service without category assignments is workspace-wide.
+        await db.service_access_category_services.put({
+            id: `restricted:${POS_PRODUCT}`, serviceId: POS_PRODUCT, categoryId: 'restricted', workspaceId: POS_WORKSPACE,
+            createdAt: POS_TIME, updatedAt: POS_TIME, version: 1, isDeleted: false, syncStatus: 'synced', lastSyncedAt: null,
+        })
 
         await expect(returns.persistSaleReturnLedger(refund(200, 2))).rejects.toThrow()
         expect(await db.sale_returns.count()).toBe(0)

@@ -1,3 +1,4 @@
+import { productRowsById } from '@/local-db/productSqlite'
 import { awaitStockDependency } from './offlineStockContext'
 import { needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
 import { usesLocalStockExecution } from './offlineStockContext'
@@ -65,7 +66,7 @@ export async function persistSaleReturnLedger(input: {
             const saleProductIds = input.sale.items?.length
                 ? input.sale.items.map((item) => item.product_id).filter(Boolean)
                 : (await db.sale_items.where('saleId').equals(input.sale.id).toArray()).map((item) => item.productId)
-            const products = await db.products.bulkGet(saleProductIds)
+            const products = await productRowsById(db.products, saleProductIds, input.sale.workspace_id)
             await assertLocalServiceAccessInCurrentTransaction(input.sale.workspace_id, products
                 .filter((product) => isService(product))
                 .map((product) => product!.id))

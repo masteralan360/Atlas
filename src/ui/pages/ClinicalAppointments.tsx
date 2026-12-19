@@ -55,7 +55,7 @@ import { DateRangeFilters } from '@/ui/components/DateRangeFilters'
 import { DateRangeBadge } from '@/ui/components/DateRangeBadge'
 import { PaymentAccountSelector } from '@/ui/components/payments/PaymentAccountSelector'
 import { PartnerAutocompleteInput } from '@/ui/components/crm/PartnerAutocompleteInput'
-import { createBusinessPartner, useBusinessPartners, recalculateBusinessPartnerSummary } from '@/local-db'
+import { createBusinessPartner, useBusinessPartnerIdentities, recalculateBusinessPartnerSummary } from '@/local-db'
 import { useDateRange } from '@/context/DateRangeContext'
 import { getDateRangeBounds, isDateInDateRange } from '@/lib/dateRangeFilters'
 import { r2Service } from '@/services/r2Service'
@@ -519,7 +519,7 @@ function Beauty2AppointmentForm({ workspaceId, appointment, onCancel, onSaved }:
   const [saving, setSaving] = useState(false)
   const [paymentAccount, setPaymentAccount] = useState<PaymentAccount | null>(null)
   const [hasPaymentAccountSelection, setHasPaymentAccountSelection] = useState(false)
-  const supplierPartners = useBusinessPartners(workspaceId, { roles: ['supplier'] })
+  const supplierPartners = useBusinessPartnerIdentities(workspaceId, { roles: ['supplier'] })
   const sentByPartner = useMemo(() => supplierPartners.find(p => p.id === sentByPartnerId), [supplierPartners, sentByPartnerId])
 
   const handleSubmit = async () => {

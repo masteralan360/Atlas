@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from '@/local-db/productSqliteTestDb'
 import 'fake-indexeddb/auto'
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -65,6 +66,8 @@ async function createPackagedProduct(quantity: number) {
   ])
   return { storage, product, carton: uoms.find((row) => row.unitCode === 'carton')! }
 }
+
+const sqlite = useProductSqliteTestDb(TEST_WORKSPACE_ID)
 
 describe('product UoM conversion in order transactions', () => {
   beforeAll(async () => {
@@ -402,14 +405,19 @@ describe('product UoM conversion in order transactions', () => {
         checkedStock = true
         const productReads = vi.spyOn(db.products, 'get')
         const inventoryQueries = vi.spyOn(db.inventory, 'where')
+        const sqliteQueries = vi.spyOn(sqlite(), 'select')
         try {
           const result = await work()
           expect(productReads).not.toHaveBeenCalled()
-          expect(inventoryQueries).toHaveBeenCalledTimes(1)
+          expect(inventoryQueries).not.toHaveBeenCalled()
+          for (const table of ['inventory', 'sales_orders']) {
+            expect(sqliteQueries.mock.calls.filter(([sql]) => sql.includes(`entity_type='${table}'`))).toHaveLength(1)
+          }
           return result
         } finally {
           productReads.mockRestore()
           inventoryQueries.mockRestore()
+          sqliteQueries.mockRestore()
         }
       },
     }

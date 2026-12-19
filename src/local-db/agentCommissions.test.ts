@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import "fake-indexeddb/auto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
@@ -156,6 +157,8 @@ function completedOrder(id: string): SalesOrder {
     isArchived: false,
   };
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe("sales agent commission lifecycle", () => {
   beforeAll(async () => {

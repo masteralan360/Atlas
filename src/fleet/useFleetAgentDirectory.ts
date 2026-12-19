@@ -1,13 +1,13 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
-import { useAgents, useBusinessPartners, useWorkspaceUsers } from "@/local-db";
+import { useAgents, useBusinessPartnerIdentities, useWorkspaceUsers } from "@/local-db";
 
 export function useFleetAgentDirectory(workspaceId?: string) {
   const { t } = useTranslation();
   const agents = useAgents(workspaceId);
   const workspaceUsers = useWorkspaceUsers(workspaceId);
-  const partners = useBusinessPartners(workspaceId, {
+  const partners = useBusinessPartnerIdentities(workspaceId, {
     roles: ["agent"],
     includeAgentRoles: true,
   });

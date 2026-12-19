@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -61,6 +62,8 @@ function installBrowserStorage() {
     Object.defineProperty(globalThis, 'Element', { configurable: true, value: class Element {} })
     Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: class HTMLElement {} })
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('POS loan full returns', () => {
     beforeAll(async () => {

@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { db } from './database'
@@ -23,6 +24,8 @@ function product(id: string, workspaceId: string): Product {
         lastSyncedAt: timestamp, version: 1, isDeleted: false
     }
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('product barcode records and catalog cache', () => {
     beforeAll(async () => {

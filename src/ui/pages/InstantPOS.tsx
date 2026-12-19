@@ -1,3 +1,4 @@
+import { useLocalProductMatches } from '@/local-db/productSelectionSqlite'
 import { needsOfflineStockOperation, runOfflineStockOperation } from '@/local-db/offlineStockOperations'
 import { isOnline } from '@/lib/network'
 import { useStockAvailability, useStockDemandGuard } from '@/local-db/stockReservations'
@@ -1333,7 +1334,11 @@ export function InstantPOS() {
 
     const stockDemandGuard = useStockDemandGuard(user?.workspaceId, (activeTicket?.items ?? []).filter(item => !isService(resolveTicketProduct(item)) && (item.storageId || resolveTicketProduct(item)?.storageId)).map(item => ({ productId: item.productId, storageId: (item.storageId || resolveTicketProduct(item)?.storageId)!, quantity: soldQuantityToInventoryQuantity(item.quantity, getTicketItemFactor(item)) })))
 
+    const localMatches = useLocalProductMatches<(typeof selectableProducts)[number]>(user?.workspaceId, selectableProducts, {
+        search, category: selectedCategory, storageId: selectedStorageId || '', currency: settlementCurrency
+    })
     const filteredProducts = useMemo(() => {
+        if (localMatches) return localMatches
         const term = search.trim().toLowerCase()
         const normalizedSettlement = settlementCurrency?.toLowerCase()
         return selectableProducts.filter(product => {
@@ -1350,7 +1355,7 @@ export function InstantPOS() {
             if (selectedCategory === 'none') return getProductCategoryIds(product).length === 0
             return getProductCategoryIds(product).includes(selectedCategory)
         })
-    }, [search, selectableProducts, selectedCategory, selectedStorageId, settlementCurrency])
+    }, [localMatches, search, selectableProducts, selectedCategory, selectedStorageId, settlementCurrency])
     const catalogGridColumns = viewportWidth >= 1024
         ? Math.max(1, productsPerRow)
         : viewportWidth >= 640

@@ -129,6 +129,11 @@
       "cancelled": "هەڵوەشێنرایەوە"
     },
     "stages": {
+      "productAutocompletePermissions": "مۆڵەتەکانی پێشنیاری بەرهەم",
+      "productAutocompleteSql": "گەڕانی SQLite و تۆمارە هاوتاکان",
+      "productAutocompleteLocal": "گەڕانی پێشنیاری بەرهەم لە ناوخۆ (SQLite / کاشی پرسیار)",
+      "productAutocompleteRemote": "داواکاری پێشنیاری بەرهەم بۆ Supabase",
+      "productAutocompleteCache": "گەڕانی پێشنیاری بەرهەم لە کاش",
       "productLocalRead": "خوێندنەوەی بەرهەم لە ناوخۆ",
       "productPreparation": "پشتڕاستکردنەوە و ئامادەکاری",
       "productRemote": "گەڕانەوەی Supabase",

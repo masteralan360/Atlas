@@ -1,3 +1,4 @@
+import { isStrictLocalWorkspaceMode } from "@/workspace/workspaceMode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCoreRowModel, useReactTable, type ColumnDef } from "@tanstack/react-table";
 import { useLocation } from "wouter";
@@ -208,6 +209,7 @@ export function StockAdjustments() {
   const { hasCapability } = useWorkspace();
   const { toast } = useToast();
   const workspaceId = user?.workspaceId;
+  const local = !!workspaceId && isStrictLocalWorkspaceMode(workspaceId);
   const canEdit = user?.role === "admin" || user?.role === "staff";
   const canManageStockBatches = hasCapability("stockBatches");
 
@@ -217,7 +219,6 @@ export function StockAdjustments() {
     [products],
   );
   const storages = useStorages(workspaceId);
-  const inventory = useInventory(workspaceId);
 
   const reasonOptions = useMemo(() => getAdjustmentReasonOptions(t), [t]);
 
@@ -306,30 +307,20 @@ export function StockAdjustments() {
     () => new Map(storages.map((storage) => [storage.id, storage] as const)),
     [storages],
   );
-  const inventoryByKey = useMemo(
-    () =>
-      new Map(
-        inventory.map(
-          (row) =>
-            [groupKey(row.productId, row.storageId), row.quantity] as const,
-        ),
-      ),
-    [inventory],
-  );
   const searchTerm = batchSearch.toLocaleLowerCase();
   const searchProductIds = useMemo(
-    () => searchTerm ? products
+    () => !local && searchTerm ? products
       .filter((product) => `${product.name} ${product.sku ?? ""}`.toLocaleLowerCase().includes(searchTerm))
       .map((product) => product.id)
       .sort() : [],
-    [products, searchTerm],
+    [local, products, searchTerm],
   );
   const searchStorageIds = useMemo(
-    () => searchTerm ? storages
+    () => !local && searchTerm ? storages
       .filter((storage) => storage.name.toLocaleLowerCase().includes(searchTerm))
       .map((storage) => storage.id)
       .sort() : [],
-    [searchTerm, storages],
+    [local, searchTerm, storages],
   );
 
   useStockAdjustmentPagesChanged(workspaceId);
@@ -375,6 +366,22 @@ export function StockAdjustments() {
   });
   const adjustmentRows = adjustmentPageQuery.data?.rows ?? [];
   const batchGroups = batchGroupPageQuery.data?.rows ?? [];
+  const inventory = useInventory(workspaceId, {
+    localProductIds: local
+      ? [...new Set([...batchGroups.map(group => group.productId), ...(batchDialogOpen && batchForm.productId ? [batchForm.productId] : [])])]
+      : undefined,
+  });
+  const inventoryByKey = useMemo(
+    () =>
+      new Map(
+        inventory.map(
+          (row) =>
+            [groupKey(row.productId, row.storageId), row.quantity] as const,
+        ),
+      ),
+    [inventory],
+  );
+
 
   const recentAdjustmentTransactionsQuery = useInventoryTransactionsPage({
     workspaceId,

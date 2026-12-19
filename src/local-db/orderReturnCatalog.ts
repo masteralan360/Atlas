@@ -1,3 +1,4 @@
+import { productRowsById } from '@/local-db/productSqlite'
 import i18n from '@/i18n/config'
 import { isService } from '@/lib/catalogItem'
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
@@ -16,7 +17,7 @@ export async function readOrderCatalogProducts(
   const products = new Map<string, Product>()
   if (!ids.length) return products
   if (isLocalWorkspaceMode(workspaceId)) {
-    const cached = await db.products.bulkGet(ids)
+    const cached = await productRowsById(db.products, ids, workspaceId)
     for (const product of cached) if (product?.workspaceId === workspaceId) products.set(product.id, product)
   } else {
     for (let offset = 0; offset < ids.length; offset += 100) {

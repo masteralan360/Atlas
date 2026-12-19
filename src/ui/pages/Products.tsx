@@ -50,7 +50,9 @@ import {
 } from '@/lib/productImport'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
-import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { catalogScope } from '@/local-db/productCatalogSqlite'
+import { useServiceAccessIds } from '@/local-db/serviceAccess'
+import { isStrictLocalWorkspaceMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { useHideCosts, useWorkspacePermissions } from '@/permissions'
 import { hasValidProductCost } from '@/lib/productCost'
 import { isService } from '@/lib/catalogItem'
@@ -478,7 +480,9 @@ export function Products() {
         : null
     const isOnline = useNetworkStatus()
     useHybridProductDataConsumer(workspaceId || undefined, isHybridMode)
-    const isRemoteCatalogBrowse = Boolean(workspaceId && isOnline && !isLocalWorkspaceMode(workspaceId))
+    const sqliteCatalog = isStrictLocalWorkspaceMode(workspaceId)
+    const serviceAccess = useServiceAccessIds(workspaceId, sqliteCatalog)
+    const isRemoteCatalogBrowse = sqliteCatalog || Boolean(workspaceId && isOnline && !isLocalWorkspaceMode(workspaceId))
     const categories = useCategories(user?.workspaceId)
     const storages = useStorages(user?.workspaceId)
     const productBarcodes = useWorkspaceProductBarcodes(workspaceId || undefined, {
@@ -637,14 +641,15 @@ export function Products() {
     const canCloneToBranch = canCloneProducts && cloneTargets.length > 0
     const storageAccess = useStorageAccess(workspaceId)
 
-    const remoteCatalogPageEnabled = isRemoteCatalogBrowse
-        && !isBranchCloneSelectionMode
-        && !isBarcodeSelectionMode
-        && !isProductsExportOpen
+    const localScope = sqliteCatalog ? catalogScope(storageAccess, serviceAccess.ids) : undefined
+    const scopeReady = storageAccess.isReady && (!sqliteCatalog || serviceAccess.isReady)
+    const remoteCatalogPageEnabled = isRemoteCatalogBrowse && !isProductsExportOpen
+        && (sqliteCatalog || (!isBranchCloneSelectionMode && !isBarcodeSelectionMode))
     const productCatalogPage = useProductCatalogPage({
         workspaceId,
         search: deferredSearch,
-        catalogType,
+        localScope,
+        catalogType: sqliteCatalog && !hasFeature('services') ? 'products' : catalogType,
         categoryIds: filters.category,
         storageIds: filters.storage,
         stockStorageIds: filters.stockStorage,
@@ -660,10 +665,10 @@ export function Products() {
         refreshKey: catalogRefreshKey,
         // Wait for the storage permission snapshot before requesting a page.
         // This avoids an initial broad read followed by a permission refresh.
-        enabled: remoteCatalogPageEnabled && storageAccess.isReady
+        enabled: remoteCatalogPageEnabled && scopeReady
     })
     const isCatalogTableLoading = isRemoteCatalogBrowse
-        && (storageAccess.isReady === false || productCatalogPage.isLoading)
+        && (!scopeReady || productCatalogPage.isLoading)
     const catalogLoadingRequestKey = JSON.stringify([
         workspaceId,
         deferredSearch,
@@ -687,7 +692,8 @@ export function Products() {
     // workflows. Online browsing reads only the server page unless a local
     // scanner or cache fallback needs the full collection.
     const products = useProducts(user?.workspaceId, {
-        enabled: !remoteCatalogPageEnabled || Boolean(productCatalogPage.error) || isCameraSearchScannerOpen,
+        enabled: sqliteCatalog ? isCameraSearchScannerOpen :
+            !remoteCatalogPageEnabled || Boolean(productCatalogPage.error) || isCameraSearchScannerOpen,
         syncRemote: false,
         syncBarcodeCache: false,
         debugTraceRead: true
@@ -705,10 +711,10 @@ export function Products() {
             variant: 'destructive'
         })
     }, [productCatalogPage.error, t, toast])
-    const useRemoteCatalogPage = remoteCatalogPageEnabled && !productCatalogPage.error
+    const useRemoteCatalogPage = remoteCatalogPageEnabled && (sqliteCatalog || !productCatalogPage.error)
     const locallyReservedProductIds = useLocalReservedProductIds(
         workspaceId,
-        !useRemoteCatalogPage && storageAccess.isReady !== false,
+        !sqliteCatalog && !useRemoteCatalogPage && storageAccess.isReady !== false,
         storageAccess.isAdmin,
         storageAccess.excludedStorageIds
     )
@@ -734,7 +740,8 @@ export function Products() {
     const draftProductCatalogPreview = useProductCatalogPage({
         workspaceId,
         search: deferredSearch,
-        catalogType,
+        localScope,
+        catalogType: sqliteCatalog && !hasFeature('services') ? 'products' : catalogType,
         categoryIds: draftFilters.category,
         storageIds: draftFilters.storage,
         stockStorageIds: draftFilters.stockStorage,
@@ -748,14 +755,14 @@ export function Products() {
         page: 1,
         pageSize: 1,
         enabled: isRemoteCatalogBrowse
-            && storageAccess.isReady
+            && scopeReady
             && isFilterDialogOpen
             && draftFilters.stockStorage.length > 0
     })
     const localStockProductIds = useInventoryProductIdsInStorages(
         workspaceId,
         filters.stockStorage,
-        !useRemoteCatalogPage && filters.stockStorage.length > 0
+        !sqliteCatalog && !useRemoteCatalogPage && filters.stockStorage.length > 0
     )
     const draftLocalStockProductIds = useInventoryProductIdsInStorages(
         workspaceId,
@@ -868,7 +875,7 @@ export function Products() {
     const inventoryRows = isProductsExportOpen && catalogActionInventoryRows !== null
         ? catalogActionInventoryRows
         : useRemoteCatalogPage ? productCatalogPage.inventoryRows : cachedInventoryRows
-    const cachedProductStorageAssignments = useProductStorageAssignments(workspaceId)
+    const cachedProductStorageAssignments = useProductStorageAssignments(sqliteCatalog && useRemoteCatalogPage ? undefined : workspaceId)
     const productStorageAssignments: ProductStorageAssignment[] = useRemoteCatalogPage
         ? productCatalogPage.assignmentRows
         : cachedProductStorageAssignments
@@ -927,7 +934,8 @@ export function Products() {
     ) => ({
         workspaceId,
         search: searchTerm,
-        catalogType: type,
+        localScope,
+        catalogType: sqliteCatalog && !hasFeature('services') ? 'products' as const : type,
         categoryIds: catalogFilters.category,
         storageIds: catalogFilters.storage,
         stockStorageIds: catalogFilters.stockStorage,
@@ -1420,6 +1428,7 @@ export function Products() {
     ])
 
     const filteredProducts = useMemo(() => {
+        if (sqliteCatalog && useRemoteCatalogPage) return catalogProducts
         const searchTerm = deferredSearch.toLowerCase()
         let result = catalogProducts.filter((product) =>
             (hasFeature('services') || !isService(product))
@@ -1679,7 +1688,7 @@ export function Products() {
         totalCount,
         pageCount: productPages.pageCount,
         pageSize: pagination.pageSize,
-        isLoading: useRemoteCatalogPage && productCatalogPage.isLoading,
+        isLoading: useRemoteCatalogPage && (productCatalogPage.isLoading || (sqliteCatalog && !scopeReady)),
         error: useRemoteCatalogPage ? productCatalogPage.error : null,
     })
     const paginatedProductGroups = productPages.groups

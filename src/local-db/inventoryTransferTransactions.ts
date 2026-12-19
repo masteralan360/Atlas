@@ -1,4 +1,4 @@
-import { useLiveQuery } from 'dexie-react-hooks'
+import { productRows, useProductRead } from '@/local-db/productSqlite'
 import { useQuery } from '@tanstack/react-query'
 
 import { QUANTITY_EPSILON, isPositiveQuantity, roundQuantity } from '@/lib/quantity'
@@ -267,17 +267,18 @@ export function useInventoryTransferTransactions(workspaceId: string | undefined
     const userId = getActiveBusinessUserId()
     const useRemoteSource = !!workspaceId && !isLocalWorkspaceMode(workspaceId)
         && networkOnline && isOnline(workspaceId)
-    const localTransactions = useLiveQuery(
+    const localTransactions = useProductRead(workspaceId, 'transfers',
         async () => {
             if (!workspaceId) {
                 return []
             }
 
-            const rows = await db.inventory_transfer_transactions
+            const rows = await productRows(db.inventory_transfer_transactions, workspaceId, { isDeleted: false },
+                () => db.inventory_transfer_transactions
                 .where('workspaceId')
                 .equals(workspaceId)
                 .and((row) => !row.isDeleted)
-                .toArray()
+                .toArray())
 
             return rows
                 .filter((row) => (

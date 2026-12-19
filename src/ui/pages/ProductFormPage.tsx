@@ -1,3 +1,4 @@
+import { countProductRows, productRow, useProductRead } from '@/local-db/productSqlite'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useRoute } from 'wouter'
 import {
@@ -27,7 +28,6 @@ import {
     Warehouse
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { useLiveQuery } from 'dexie-react-hooks'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { useAuth } from '@/auth'
@@ -96,7 +96,7 @@ import { getInventoryRowsForProduct } from '@/local-db/inventory'
 import { platformService } from '@/services/platformService'
 import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { useHideCosts } from '@/permissions'
-import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { isStrictLocalWorkspaceMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { shouldShowMinimumSellingPriceField } from '@/lib/minimumSellingPrice'
 import { normalizeUnitCode } from '@/local-db/models'
 import { productUomRefForCode } from '@/lib/productUoms'
@@ -401,13 +401,17 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
     const workspaceId = user?.workspaceId || ''
     const { isDynamicUnit, options: unitOptions, isReady: areUnitsReady, dynamicCodes: dynamicUnitCodes } = useUnitRegistry(workspaceId)
     const customUnits = useUnits(workspaceId)
-    const productUomCatalog = useProductUomCatalogState(workspaceId || undefined)
+    const sqliteCatalog = isStrictLocalWorkspaceMode(workspaceId)
+    const productUomCatalog = useProductUomCatalogState(workspaceId || undefined,
+        sqliteCatalog ? { productIds: productId ? [productId] : [] } : undefined)
     const productUomRows = productUomCatalog.rows
-    const priceBookUomPrices = usePriceBookUomPrices(workspaceId || undefined)
+    const priceBookUomPrices = usePriceBookUomPrices(workspaceId || undefined,
+        sqliteCatalog ? productId ? [productId] : [] : undefined)
     const priceBooksEnabled = hasCapability('priceBooks')
     const productCommissionsEnabled = hasFeature('sales_agent_commissions')
         && hasEffectiveSalesAgentCommissionPermission(user?.role, permissionKeys, 'salesAgentCommissions.managePlans')
-    const productTierCommissionsEnabled = user?.role === 'admin'
+    // Tier programs and their product rates exist only on the remote service.
+    const productTierCommissionsEnabled = !sqliteCatalog && user?.role === 'admin'
         && hasFeature('sales_agent_commissions')
         && hasFeature('commerce_operations')
         && hasPermission('commerceOperations.access')
@@ -466,7 +470,10 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
         : '/products'
     const isReadOnly = isEditing && !canEdit
     const highlightMissingCosts = isEditing && !isReadOnly && !hideCosts
-    const catalogProducts = useProducts(workspaceId, { syncBarcodeCache: false })
+    const catalogProducts = useProducts(workspaceId, {
+        syncBarcodeCache: false,
+        enabled: !sqliteCatalog || (mode === 'edit' && !!product && !product.parentProductId)
+    })
     const productVariants = useProductVariants(isEditing && !product?.parentProductId ? product?.id : undefined)
     const isDesktopShell = isTauri()
     const persistedProductId = isEditing ? product?.id : undefined
@@ -478,10 +485,10 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
         enabled: productTierCommissionsEnabled,
     })
 
-    const productInventoryRows = useLiveQuery(
+    const productInventoryRows = useProductRead(workspaceId, 'form-inventory',
         async () => {
             if (!persistedProductId) return []
-            return getInventoryRowsForProduct(persistedProductId)
+            return getInventoryRowsForProduct(persistedProductId, workspaceId)
         },
         [persistedProductId]
     )
@@ -1742,7 +1749,7 @@ function ProductEditor({ mode, productId }: { mode: ProductFormMode; productId?:
                 )
             }
 
-            const persistedProduct = await db.products.get(savedProductId)
+            const persistedProduct = await productRow(db.products, savedProductId, workspaceId)
             if (!persistedProduct) throw new Error('product_uom_product_missing')
             const hasAdditionalDefault = productUomDrafts.some((row) => row.isActive && row.isDefaultSelling)
             const nextProductUoms: ProductUomInput[] = [
@@ -3819,14 +3826,11 @@ function ProductCreatePageContent() {
     const { user } = useAuth()
     const [, navigate] = useLocation()
 
-    const storageCount = useLiveQuery(
+    const storageCount = useProductRead(user?.workspaceId, 'form-storage-count',
         async () => {
             if (!user?.workspaceId) return 0
-            return db.storages
-                .where('workspaceId')
-                .equals(user.workspaceId)
-                .and((s) => !s.isDeleted)
-                .count()
+            return countProductRows(db.storages, user.workspaceId, { isDeleted: false },
+                () => db.storages.where('workspaceId').equals(user.workspaceId).and(s => !s.isDeleted).count())
         },
         [user?.workspaceId]
     )

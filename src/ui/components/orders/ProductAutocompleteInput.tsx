@@ -18,6 +18,10 @@ import { cn } from '@/lib/utils'
 import { getProductImageDisplayUrl } from '@/lib/productImageStorage'
 import { AutocompletePopover } from '@/ui/components/AutocompletePopover'
 import { useDebouncedAutocompleteSearch } from '@/ui/components/useDebouncedAutocompleteSearch'
+import { useLocalAutocompleteSearch } from '@/ui/components/useLocalAutocompleteSearch'
+import { isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { useLocalProductQuery } from '@/local-db/productSqlite'
+import { readSqliteProductParentLabels } from '@/local-db/productCatalogSqlite'
 
 interface ProductAutocompleteInputProps {
     id?: string
@@ -142,20 +146,52 @@ export function ProductAutocompleteInput({
     useEffect(() => {
         setCandidateProductIds([])
     }, [storageScopeKey])
-    const remoteSearch = useDebouncedAutocompleteSearch(
+    const local = isStrictLocalWorkspaceMode(user?.workspaceId)
+    const searchEnabled = isFocused && !justSelected && Boolean(user?.workspaceId)
+        && selectionAccess.storageAccess.isReady !== false
+    const remoteResult = useDebouncedAutocompleteSearch(
         query,
-        isFocused && !justSelected && Boolean(user?.workspaceId) && selectionAccess.storageAccess.isReady !== false,
+        !local && searchEnabled,
         searchProducts,
         150,
         2,
         storageScopeKey,
     )
+    const searchLocalProducts = useCallback((search: string) => searchProductAutocompleteSuggestions(
+        user?.workspaceId || '', search, excludedCategoryIds, excludedStorageIds, undefined, false,
+        storageScopeId ? { storageId: storageScopeId, requirePositiveStock } : undefined,
+    ), [user?.workspaceId, excludedCategoryIds, excludedStorageIds, storageScopeId, requirePositiveStock])
+    const localResult = useLocalAutocompleteSearch(user?.workspaceId, 'products', query,
+        local && searchEnabled && selectionAccess.categoryAccessReady && selectionAccess.serviceAccessReady,
+        [excludedCategoryIds, excludedStorageIds, storageScopeKey, selectionAccess.storageAccess.isAdmin,
+            selectionAccess.serviceAccessKey], searchLocalProducts)
+    const remoteSearch = local ? localResult : remoteResult
+    useEffect(() => {
+        if (local) setCandidateProductIds(localResult.items.map(product => product.id))
+    }, [local, localResult.items])
+    const candidatesCurrent = !local || candidateProductIds.length === remoteSearch.items.length
+        && candidateProductIds.every(id => remoteSearch.items.some(product => product.id === id))
+    const parentIds = useMemo(() => [...new Set(remoteSearch.items
+        .map(product => product.parentProductId).filter((id): id is string => Boolean(id)))].sort(), [remoteSearch.items])
+    const parentScope = useMemo(() => ({
+        isAdmin: selectionAccess.storageAccess.isAdmin,
+        excludedStorageIds, excludedCategoryIds, serviceIds: selectionAccess.serviceAccessKey,
+    }), [selectionAccess.storageAccess.isAdmin, excludedStorageIds, excludedCategoryIds, selectionAccess.serviceAccessKey])
+    const parentLabels = useLocalProductQuery(user?.workspaceId, 'autocomplete-parent-labels', [parentIds, parentScope],
+        id => readSqliteProductParentLabels(id, parentIds, parentScope), local && parentIds.length > 0)
+    const parentNameById = useMemo(() => new Map((parentLabels.data ?? []).map(row => [row.id, row.name])), [parentLabels.data])
     const isSearchLoading = remoteSearch.isLoading
-        || (isFocused && normalizedQuery.length >= 2 && selectionAccess.storageAccess.isReady === false)
-        || (remoteSearch.items.length > 0 && selectionAccess.inventoryLoading)
+        || (local && remoteSearch.items.length > 0 && !candidatesCurrent)
+        || (local && isFocused && normalizedQuery.length >= 2
+            && (!selectionAccess.categoryAccessReady || !selectionAccess.serviceAccessReady)
+            && !selectionAccess.selectionError)
+        || (isFocused && normalizedQuery.length >= 2 && selectionAccess.storageAccess.isReady === false
+            && (!local || !selectionAccess.selectionError))
+        || (local && remoteSearch.items.length > 0 && !selectionAccess.selectionReady && !selectionAccess.selectionError)
+        || (remoteSearch.items.length > 0 && selectionAccess.inventoryLoading && !selectionAccess.selectionError)
     const selectableProducts = useMemo(
-        () => selectionAccess.filterProducts(remoteSearch.items).filter((product) => !isProductAvailable || isProductAvailable(product)),
-        [isProductAvailable, remoteSearch.items, selectionAccess]
+        () => !candidatesCurrent ? [] : selectionAccess.filterProducts(remoteSearch.items).filter((product) => !isProductAvailable || isProductAvailable(product)),
+        [candidatesCurrent, isProductAvailable, remoteSearch.items, selectionAccess]
     )
     const filtered = useMemo(() => selectableProducts.slice(0, 8), [selectableProducts])
     const productById = useMemo(
@@ -280,7 +316,7 @@ export function ProductAutocompleteInput({
                             <Loader2 className="h-4 w-4 animate-spin" />
                             {t('common.autocomplete.searching')}
                         </div>
-                    ) : remoteSearch.error ? (
+                    ) : remoteSearch.error || (local && selectionAccess.selectionError) ? (
                         <div role="status" className="px-3 py-4 text-center text-sm text-muted-foreground">
                             {t('common.autocomplete.searchFailed')}
                         </div>
@@ -302,13 +338,13 @@ export function ProductAutocompleteInput({
                                     <div className="break-words text-xs text-muted-foreground">{skuLabel}: {product.sku}</div>
                                 ) : null}
                                 <StockReservationInfo workspaceId={user?.workspaceId} productId={product.id} storageId={storageId || storageScopeId} interactive={false} hideWhenUnreserved />
-                                {product.parentProductId && productById.get(product.parentProductId) && (
-                                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{t('products.variants.variantOf', { defaultValue: 'Variant of' })}: {productById.get(product.parentProductId)?.name}</div>
+                                {product.parentProductId && (productById.get(product.parentProductId)?.name || parentNameById.get(product.parentProductId)) && (
+                                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{t('products.variants.variantOf', { defaultValue: 'Variant of' })}: {productById.get(product.parentProductId)?.name || parentNameById.get(product.parentProductId)}</div>
                                 )}
                             </div>
                         </button>
                     ))}
-                    {!isSearchLoading && !remoteSearch.error && filtered.length === 0 && normalizedQuery.length >= 2 ? (
+                    {!isSearchLoading && !remoteSearch.error && !(local && selectionAccess.selectionError) && filtered.length === 0 && normalizedQuery.length >= 2 ? (
                         <div role="status" className="px-3 py-4 text-center text-sm text-muted-foreground">
                             {t('common.autocomplete.noResults')}
                         </div>

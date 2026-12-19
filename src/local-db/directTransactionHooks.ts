@@ -10,6 +10,7 @@ import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { recordWorkspaceDataFetch } from '@/workspace/workspaceDataFreshness'
 import { useBusinessPartnerGroupVisibility } from './businessPartnerGroups'
 import { fetchDirectCounterparties, type DirectCounterpartyQuery } from './directTransactionCounterparties'
+import { localProductWorkspace } from './productSqlite'
 import { fetchDirectTransactionsPage, type DirectTransactionPageQuery } from './directTransactions'
 
 /** One viewer boundary for every counterparty, selected record and payment-page read. */
@@ -39,14 +40,16 @@ export function useDirectTransactionRead<T>(workspaceId: string | undefined, inp
   const scope = useDirectTransactionReadScope(workspaceId)
   const key = JSON.stringify([workspaceId, input, scope.key, scope.remote])
   const active = Boolean(workspaceId && enabled && scope.ready && scope.canPost)
+  const localSqlite = Boolean(workspaceId && input.resource === 'counterparties' && localProductWorkspace(workspaceId))
   const remote = useQuery({
     queryKey: [...queryKeys.directTransactions.all(workspaceId), input, scope.key, scope.remote ? 'remote' : 'local'],
     queryFn: ({ signal }) => read(signal),
-    enabled: active && scope.remote,
+    enabled: active && (scope.remote || localSqlite),
+    ...(localSqlite ? { networkMode: 'always' as const } : {}),
   })
   const [retry, setRetry] = useState(0)
   const local = useLiveQuery(async () => {
-    if (!active || scope.remote) return undefined
+    if (!active || scope.remote || localSqlite) return undefined
     try {
       const data = await read()
       for (const table of input.resource === 'transactions' ? ['payment_transactions'] : ['business_partners', 'agents', 'agent_types']) {
@@ -55,12 +58,13 @@ export function useDirectTransactionRead<T>(workspaceId: string | undefined, inp
       return { key, data, error: null }
     }
     catch (error) { return { key, data: undefined, error } }
-  }, [key, active, scope.remote, retry])
-  const data = scope.remote ? remote.data : local?.key === key ? local.data : undefined
-  const error = scope.remote ? remote.error : local?.key === key ? local.error : null
+  }, [key, active, scope.remote, localSqlite, retry])
+  const queryBacked = scope.remote || localSqlite
+  const data = queryBacked ? remote.data : local?.key === key ? local.data : undefined
+  const error = queryBacked ? remote.error : local?.key === key ? local.error : null
   return { data: active ? data : undefined,
-    isLoading: enabled && (!scope.ready || (active && (scope.remote ? remote.isFetching : !local || local.key !== key))),
-    error, scope, refetch: () => scope.remote ? remote.refetch() : setRetry(value => value + 1) }
+    isLoading: enabled && (!scope.ready || (active && (queryBacked ? remote.isFetching : !local || local.key !== key))),
+    error, scope, refetch: () => queryBacked ? remote.refetch() : setRetry(value => value + 1) }
 }
 
 

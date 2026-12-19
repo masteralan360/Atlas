@@ -1,3 +1,4 @@
+import { productRows } from '@/local-db/productSqlite'
 import {
   buildPaymentObligations,
   db,
@@ -524,8 +525,10 @@ async function answerBestSellingProducts(detection: AssistantDetection, context:
 
 async function loadProductQuantities(context: AssistantAnswerContext) {
   const [products, inventory] = await Promise.all([
-    db.products.where("workspaceId").equals(context.workspaceId).toArray(),
-    db.inventory.where("workspaceId").equals(context.workspaceId).toArray(),
+    productRows(db.products, context.workspaceId, {},
+        () => db.products.where("workspaceId").equals(context.workspaceId).toArray()),
+    productRows(db.inventory, context.workspaceId, {},
+        () => db.inventory.where("workspaceId").equals(context.workspaceId).toArray()),
   ]);
   const inventoryByProduct = new Map<string, number>();
   active(inventory).forEach((row) => {

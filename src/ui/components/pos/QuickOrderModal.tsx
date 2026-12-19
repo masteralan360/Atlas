@@ -11,7 +11,7 @@ import type { CartItem } from '@/types'
 import {
     createBusinessPartner,
     useAgents,
-    useBusinessPartners,
+    useBusinessPartnerIdentities,
     useProductCommissionRuleAgents,
     useProductCommissionRules,
     type BusinessPartner,
@@ -286,7 +286,7 @@ export function QuickOrderModal({
     const canLoadAgents = agentSalesAccountsEnabled
         || productCommissionsEnabled
         || commissionAssignmentsEnabled
-    const agentPartners = useBusinessPartners(
+    const agentPartners = useBusinessPartnerIdentities(
         canLoadAgents ? workspaceId : undefined,
         { roles: ['agent'], includeAgentRoles: true }
     )

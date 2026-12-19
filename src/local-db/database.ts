@@ -149,7 +149,7 @@ import type {
   ManualEntryTemplate,
   ManualEntry
 } from './models'
-import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { isStrictLocalWorkspaceMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { normalizeProductSku } from './productSku'
 import { getActiveBusinessWorkspaceId } from '@/lib/network'
 import { enrichIndexedDbError, type IndexedDbDiagnosticContext } from './indexedDbDiagnostics'
@@ -176,9 +176,16 @@ const SUPPORTED_CURRENCIES = ['usd', 'eur', 'iqd', 'try'] as const
 
 interface LocalModeSqliteTransactionContext {
   mutations: LocalModeSqliteMutation[]
+  mirrorOnly?: boolean
 }
 
 const localModeSqliteTransactions = new WeakMap<object, LocalModeSqliteTransactionContext>()
+// Only uncommitted writes in this exact transaction may overlay an SQLite read.
+export function getStagedLocalMutations() {
+  const key = (Dexie.currentTransaction as (Transaction & { idbtrans?: object }) | null)?.idbtrans
+  return key ? localModeSqliteTransactions.get(key)?.mutations : undefined
+}
+
 export const INVENTORY_TRANSACTIONS_CHANGED_EVENT = 'atlas:inventory-transactions-changed'
 export const STOCK_BATCHES_CHANGED_EVENT = 'atlas:stock-batches-changed'
 
@@ -199,6 +206,8 @@ function queueInventoryTransactionsChanged(workspaceId?: string | null) {
     return
   }
 
+  // Local query refreshes run after the authoritative transaction commits.
+  if (isStrictLocalWorkspaceMode(workspaceId)) return
   pendingInventoryTransactionWorkspaceIds.add(workspaceId)
   if (inventoryTransactionChangeTimer) return
   inventoryTransactionChangeTimer = setTimeout(() => {
@@ -223,6 +232,7 @@ function queueStockBatchesChanged(workspaceId?: string | null) {
     return
   }
 
+  if (isStrictLocalWorkspaceMode(workspaceId)) return
   pendingStockBatchWorkspaceIds.add(workspaceId)
   if (stockBatchChangeTimer) return
   stockBatchChangeTimer = setTimeout(() => {
@@ -4201,6 +4211,7 @@ export class AtlasDatabase extends Dexie {
                     }
 
                     const context = localModeSqliteTransactions.get(request.trans as object)
+                    if (context?.mirrorOnly) return response
                     if (context) {
                       context.mutations.push(...mutations)
                       return response
@@ -4554,6 +4565,23 @@ export class AtlasDatabase extends Dexie {
 
 // Singleton database instance
 export const db = new AtlasDatabase()
+
+/** Reconcile the UI mirror after an authoritative SQLite batch commits. */
+export async function mirrorCommittedLocalSqliteMutations(mutations: LocalModeSqliteMutation[]) {
+  if (!mutations.length) return
+  const tables = [...new Set(mutations.map(mutation => db.table(mutation.tableName)))]
+  await db.transaction('rw', tables, async (transaction) => {
+    const key = (transaction as Transaction & { idbtrans: object }).idbtrans
+    const context = localModeSqliteTransactions.get(key)
+    if (!context) throw new Error('Local mirror transaction unavailable')
+    context.mirrorOnly = true
+    for (const mutation of mutations) {
+      const table = db.table(mutation.tableName)
+      if (mutation.type === 'upsert') await table.put(mutation.row)
+      else await table.delete(String(mutation.row.id))
+    }
+  })
+}
 
 // Database utility functions
 export async function clearDatabase(): Promise<void> {

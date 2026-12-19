@@ -1,5 +1,5 @@
+import { productRows, useProductRead } from '@/local-db/productSqlite'
 import { useEffect } from 'react'
-import { useLiveQuery } from 'dexie-react-hooks'
 
 import { supabase } from '@/auth/supabase'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -29,13 +29,14 @@ function syncMetadata(workspaceId: string, timestamp: string) {
 }
 
 /** Price Book overrides for a product's selected UoM. */
-export function usePriceBookUomPrices(workspaceId?: string) {
+export function usePriceBookUomPrices(workspaceId?: string, productIds?: readonly string[]) {
   const online = useNetworkStatus()
-  const rows = useLiveQuery(
+  const rows = useProductRead(workspaceId, 'unit-prices',
     () => workspaceId
-      ? db.price_book_unit_prices.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray()
+      ? productRows(db.price_book_unit_prices, workspaceId, { productId: productIds, isDeleted: false },
+          () => db.price_book_unit_prices.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray())
       : [],
-    [workspaceId],
+    [workspaceId, productIds],
   )
 
   useEffect(() => {
@@ -69,10 +70,11 @@ export async function replaceProductPriceBookUomPrices(
     seen.add(key)
   }
 
-  const existing = await db.price_book_unit_prices
+  const existing = await productRows(db.price_book_unit_prices, workspaceId, { productId },
+      () => db.price_book_unit_prices
     .where('[workspaceId+productId]')
     .equals([workspaceId, productId])
-    .toArray()
+    .toArray())
   const existingByKey = new Map(existing.map((row) => [`${row.priceBookId}:${row.unitRef}`, row]))
   const now = new Date().toISOString()
   const actorId = getActiveBusinessUserId() ?? null

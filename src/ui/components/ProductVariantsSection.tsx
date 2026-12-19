@@ -1,3 +1,4 @@
+import { useLocalProductMatches } from '@/local-db/productSelectionSqlite'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Camera, Copy, Eye, ImagePlus, Images, Info, Link2, Loader2, MoreHorizontal, Package, PackagePlus, Pencil, Search, Trash2, Unlink } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -304,7 +305,11 @@ export function ProductVariantsSection({
         () => new Set(products.filter((product) => product.parentProductId && !product.isDeleted).map((product) => product.parentProductId)),
         [products]
     )
+    const localMatches = useLocalProductMatches(workspaceId, products, {
+        search: searchTerm, variantParentId: parent.id,
+    }, isLinkOpen)
     const eligibleProducts = useMemo(() => {
+        if (localMatches) return localMatches
         const normalizedSearch = searchTerm.trim().toLocaleLowerCase()
         return products.filter((product) => {
             if (product.isDeleted || product.workspaceId !== workspaceId || product.id === parent.id) return false
@@ -312,7 +317,7 @@ export function ProductVariantsSection({
             if (!normalizedSearch) return true
             return `${product.name} ${product.sku}`.toLocaleLowerCase().includes(normalizedSearch)
         })
-    }, [parent.id, products, productsWithVariants, searchTerm, workspaceId])
+    }, [localMatches, parent.id, products, productsWithVariants, searchTerm, workspaceId])
 
     useEffect(() => {
         if (!isCreateOpen) {

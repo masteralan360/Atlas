@@ -43,7 +43,7 @@ import {
   returnRentalContract,
   updateRentalRequestStatus,
   updateRentalVehicle,
-  useBusinessPartners,
+  useBusinessPartnerIdentities,
   usePaymentTransactions,
   useRentalContracts,
   useRentalRequests,
@@ -319,7 +319,7 @@ export function CarRental({
     { sourceModule: "car_rental", includeReversals: true },
     { hydrateSourceTables: false },
   );
-  const partners = useBusinessPartners(workspaceId, { roles: ["customer"] });
+  const partners = useBusinessPartnerIdentities(workspaceId, { roles: ["customer"] });
   const [tab, setTab] = useState<CarRentalTab>(initialTab);
   const [calendarStart, setCalendarStart] = useState(() =>
     startOfDay(new Date()),
@@ -1574,7 +1574,7 @@ function RequestDialog({
 }: {
   open: boolean;
   workspaceId: string;
-  partners: ReturnType<typeof useBusinessPartners>;
+  partners: ReturnType<typeof useBusinessPartnerIdentities>;
   isSaving: boolean;
   onOpenChange: (open: boolean) => void;
   onSubmit: (
@@ -1764,7 +1764,7 @@ function ContractDialog({
   workspaceId: string;
   request: RentalRequest | null;
   vehicles: ReturnType<typeof useRentalVehicles>;
-  partners: ReturnType<typeof useBusinessPartners>;
+  partners: ReturnType<typeof useBusinessPartnerIdentities>;
   currency: CurrencyCode;
   allowedCurrencies: CurrencyCode[];
   iqdPreference: "IQD" | "د.ع";
@@ -2560,7 +2560,7 @@ function LinkedPartnerField({
 }: {
   label: string;
   workspaceId: string;
-  partners: ReturnType<typeof useBusinessPartners>;
+  partners: ReturnType<typeof useBusinessPartnerIdentities>;
   partnerId: string;
   customerName: string;
   onCustomerNameChange: (value: string) => void;

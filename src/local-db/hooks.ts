@@ -1,3 +1,4 @@
+import { useLocalProductQuery, sqliteProductRows, countProductRows, firstProductRow, productRow, productRows, productRowsById, useProductRead, localProductWorkspace } from '@/local-db/productSqlite'
 import { awaitStockDependency } from './offlineStockContext'
 import { usesLocalStockExecution } from './offlineStockContext'
 import { hasPendingOfflineStockOperations, needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
@@ -280,11 +281,12 @@ export async function findActiveProductBySku(
         return undefined
     }
 
-    return db.products
+    return firstProductRow(db.products, workspaceId, { skuKey, isDeleted: false, excludeId: options?.excludeId },
+        () => db.products
         .where('[workspaceId+skuKey]')
         .equals([workspaceId, skuKey])
         .and((product) => !product.isDeleted && product.id !== options?.excludeId)
-        .first()
+        .first())
 }
 
 function belongsToSameSkuVariantFamily(
@@ -308,11 +310,12 @@ async function ensureProductSkuIsAvailable(
         return
     }
 
-    const productsWithSku = await db.products
+    const productsWithSku = await productRows(db.products, workspaceId, { skuKey, isDeleted: false, excludeId: options.productId },
+        () => db.products
         .where('[workspaceId+skuKey]')
         .equals([workspaceId, skuKey])
         .and((product) => !product.isDeleted && product.id !== options.productId)
-        .toArray()
+        .toArray())
 
     const hasProductOutsideFamily = productsWithSku.some((product) =>
         !belongsToSameSkuVariantFamily(product, options.productId, options.parentProductId)
@@ -335,8 +338,9 @@ export function useCategoriesState(workspaceId: string | undefined, enabled = tr
     const [hydratedWorkspaceId, setHydratedWorkspaceId] = useState<string | null>(null)
 
     // 1. Local Cache (Always Source of Truth for UI)
-    const categories = useLiveQuery(
-        () => enabled && workspaceId ? db.categories.where('workspaceId').equals(workspaceId).and(c => !c.isDeleted).toArray() : [],
+    const categories = useProductRead(workspaceId, 'categories',
+        () => enabled && workspaceId ? productRows(db.categories, workspaceId, { isDeleted: false },
+            () => db.categories.where('workspaceId').equals(workspaceId).and(c => !c.isDeleted).toArray()) : [],
         [enabled, workspaceId]
     )
 
@@ -424,7 +428,7 @@ export function createCategory(workspaceId: string, data: Omit<Category, 'id' | 
 
 async function updateCategoryInternal(id: string, data: Partial<Category>, trace?: CrudTraceHandle): Promise<void> {
     const now = new Date().toISOString()
-    const existing = await db.categories.get(id)
+    const existing = await productRow(db.categories, id)
     if (!existing) throw new Error('Category not found')
     trace?.setWorkspaceMode(getWorkspaceDataMode(existing.workspaceId))
 
@@ -463,24 +467,26 @@ export function updateCategory(id: string, data: Partial<Category>): Promise<voi
 
 async function deleteCategoryInternal(id: string, trace?: CrudTraceHandle): Promise<void> {
     const now = new Date().toISOString()
-    const existing = await db.categories.get(id)
+    const existing = await productRow(db.categories, id)
     if (!existing) return
     trace?.setWorkspaceMode(getWorkspaceDataMode(existing.workspaceId))
     const shouldSyncOnline = shouldUseCloudBusinessData(existing.workspaceId) && isOnline(existing.workspaceId)
-    let categoryAssignments = await db.product_categories
+    let categoryAssignments = await productRows(db.product_categories, existing.workspaceId, { categoryId: id, isDeleted: false },
+        () => db.product_categories
         .where('[workspaceId+categoryId]')
         .equals([existing.workspaceId, id])
         .and((assignment) => !assignment.isDeleted)
-        .toArray()
+        .toArray())
     const productIds = [...new Set(categoryAssignments.map((assignment) => assignment.productId))]
     const [relatedAssignments, productsById] = await Promise.all([
         productIds.length
-            ? db.product_categories
+            ? productRows(db.product_categories, existing.workspaceId, { productId: productIds },
+                () => db.product_categories
                 .where('[workspaceId+productId]')
                 .anyOf(productIds.map((productId) => [existing.workspaceId, productId]))
-                .toArray()
+                .toArray())
             : Promise.resolve([]),
-        db.products.bulkGet(productIds),
+        productRowsById(db.products, productIds, existing.workspaceId),
     ])
     const productsToUpdate = productsById.filter((product): product is Product => !!product && product.workspaceId === existing.workspaceId)
     const assignmentsByProductId = new Map<string, typeof relatedAssignments>()
@@ -489,7 +495,8 @@ async function deleteCategoryInternal(id: string, trace?: CrudTraceHandle): Prom
         rows.push(assignment)
         assignmentsByProductId.set(assignment.productId, rows)
     }
-    const categoryNameById = new Map((await db.categories.where('workspaceId').equals(existing.workspaceId).toArray())
+    const categoryNameById = new Map((await productRows(db.categories, existing.workspaceId, { isDeleted: false, excludeId: id },
+        () => db.categories.where('workspaceId').equals(existing.workspaceId).toArray()))
         .filter((category) => !category.isDeleted && category.id !== id)
         .map((category) => [category.id, category.name]))
     const updatedProducts = productsToUpdate.map((product) => {
@@ -563,6 +570,9 @@ async function deleteCategoryInternal(id: string, trace?: CrudTraceHandle): Prom
 }
 
 export function deleteCategory(id: string): Promise<void> {
+    if (localProductWorkspace() && !Dexie.currentTransaction) {
+        return db.transaction('rw', [db.products, db.categories, db.product_categories], () => deleteCategoryInternal(id))
+    }
     if (!isCrudDebuggerEnabled()) return deleteCategoryInternal(id)
     return runCrudOperation({ action: 'delete', entityKey: 'category', entityId: id }, (trace) => (
         trace
@@ -601,15 +611,17 @@ export function useUnitsState(workspaceId: string | undefined) {
     const isOnline = useNetworkStatus()
     const [hydratedWorkspaceId, setHydratedWorkspaceId] = useState<string | null>(null)
 
-    // 1. Local Cache (Always Source of Truth for UI)
     // Built-in units are hardcoded in DEFAULT_UNITS and never stored here.
     // Rows whose code collides with a built-in are legacy seed data from the
     // old auto-seed logic, so they are excluded from the UI entirely.
-    const units = useLiveQuery(
+    const units = useProductRead(workspaceId, 'units',
         () => workspaceId
-            ? db.units.where('workspaceId').equals(workspaceId)
-                .and(u => !u.isDeleted && !isReservedUnitCode(u.code))
-                .toArray()
+            ? localProductWorkspace(workspaceId)
+                ? sqliteProductRows(workspaceId, db.units, { isDeleted: false })
+                    .then(rows => rows.filter(u => !isReservedUnitCode(u.code)))
+                : db.units.where('workspaceId').equals(workspaceId)
+                    .and(u => !u.isDeleted && !isReservedUnitCode(u.code))
+                    .toArray()
             : [],
         [workspaceId]
     )
@@ -717,7 +729,7 @@ export function createUnit(workspaceId: string, data: Omit<Unit, 'id' | 'workspa
 
 async function updateUnitInternal(id: string, data: Partial<Unit>, trace?: CrudTraceHandle): Promise<void> {
     const now = new Date().toISOString()
-    const existing = await db.units.get(id)
+    const existing = await productRow(db.units, id)
     if (!existing) throw new Error('Unit not found')
     trace?.setWorkspaceMode(getWorkspaceDataMode(existing.workspaceId))
     const nextCode = data.code !== undefined ? normalizeUnitCode(data.code) : undefined
@@ -769,11 +781,12 @@ export function updateUnit(id: string, data: Partial<Unit>): Promise<void> {
 
 async function migrateProductUomsToRenamedUnit(workspaceId: string, unitId: string, newCode: string) {
     const unitRef = `custom:${unitId}`
-    const rows = await db.product_uoms
+    const rows = await productRows(db.product_uoms, workspaceId, { isDeleted: false, unitRef },
+        () => db.product_uoms
         .where('workspaceId')
         .equals(workspaceId)
         .and((row) => !row.isDeleted && row.unitRef === unitRef)
-        .toArray()
+        .toArray())
     if (rows.length === 0) return
     const now = new Date().toISOString()
     const updatedRows = rows.map((row) => ({
@@ -800,11 +813,12 @@ async function migrateProductUomsToRenamedUnit(workspaceId: string, unitId: stri
 }
 
 async function migrateProductUnitsToRenamedUnit(workspaceId: string, oldCode: string, newCode: string) {
-    const affectedProducts = await db.products
+    const affectedProducts = await productRows(db.products, workspaceId, { isDeleted: false, unit: oldCode },
+        () => db.products
         .where('workspaceId')
         .equals(workspaceId)
         .and((product) => !product.isDeleted && product.unit === oldCode)
-        .toArray()
+        .toArray())
 
     for (const product of affectedProducts) {
         await updateProductInternal(product.id, { unit: newCode })
@@ -812,21 +826,23 @@ async function migrateProductUnitsToRenamedUnit(workspaceId: string, oldCode: st
 }
 
 async function deleteUnitInternal(id: string, trace?: CrudTraceHandle): Promise<void> {
-    const existing = await db.units.get(id)
+    const existing = await productRow(db.units, id)
     if (!existing) return
     trace?.setWorkspaceMode(getWorkspaceDataMode(existing.workspaceId))
 
-    const usedCount = await db.products
+    const usedCount = await countProductRows(db.products, existing.workspaceId, { isDeleted: false, unit: existing.code },
+        () => db.products
         .where('workspaceId')
         .equals(existing.workspaceId)
         .and((product) => !product.isDeleted && product.unit === existing.code)
-        .count()
+        .count())
     const unitRef = `custom:${id}`
-    const uomCount = await db.product_uoms
+    const uomCount = await countProductRows(db.product_uoms, existing.workspaceId, { isDeleted: false, unitRef },
+        () => db.product_uoms
         .where('workspaceId')
         .equals(existing.workspaceId)
         .and((row) => !row.isDeleted && row.unitRef === unitRef)
-        .count()
+        .count())
 
     if (usedCount > 0 || uomCount > 0) {
         throw new UnitInUseError()
@@ -887,12 +903,13 @@ export function useProducts(workspaceId: string | undefined, options: UseProduct
         })
     }, [enabled, isOnline, workspaceId])
 
-    const products = useLiveQuery(
+    const products = useProductRead(workspaceId, 'products',
         async () => {
             if (!enabled || !workspaceId) return []
 
             const readLocalProducts = async () => {
-                const rows = await db.products.where('workspaceId').equals(workspaceId).and(p => !p.isDeleted).toArray()
+                const rows = await productRows(db.products, workspaceId, { isDeleted: false },
+                    () => db.products.where('workspaceId').equals(workspaceId).and(p => !p.isDeleted).toArray())
                 const accessFilteredRows = serviceAccess.ids === null
                     ? rows
                     : rows.filter((product) => !isService(product) || serviceAccess.ids?.has(product.id) === true)
@@ -904,11 +921,12 @@ export function useProducts(workspaceId: string | undefined, options: UseProduct
                 if (storageAccess.isAdmin) return categorizedRows
 
                 const [inventoryRows, assignmentRows] = await Promise.all([
-                    db.inventory
+                    productRows(db.inventory, workspaceId, { isDeleted: false },
+                        () => db.inventory
                         .where('workspaceId')
                         .equals(workspaceId)
                         .and((row) => !row.isDeleted)
-                        .toArray(),
+                        .toArray()),
                     getProductStorageAssignments(workspaceId, accessFilteredRows.map((product) => product.id))
                 ])
                 return filterProductsByStorageAccess(categorizedRows, inventoryRows, storageAccess, assignmentRows)
@@ -965,13 +983,13 @@ export function useProductsByIds(workspaceId: string | undefined, productIds: st
         })
     }, [online, workspaceId])
 
-    const products = useLiveQuery(
+    const products = useProductRead(workspaceId, 'selected-products',
         async () => {
             if (!workspaceId || productIds.length === 0) {
                 return []
             }
 
-            const rows = (await db.products.bulkGet(productIds)).filter((product): product is Product =>
+            const rows = (await productRowsById(db.products, productIds, workspaceId)).filter((product): product is Product =>
                 !!product && product.workspaceId === workspaceId && !product.isDeleted
             )
             const accessFilteredRows = serviceAccess.ids === null
@@ -986,11 +1004,12 @@ export function useProductsByIds(workspaceId: string | undefined, productIds: st
 
             const [inventoryRows, assignmentRows] = await Promise.all([
                 accessFilteredRows.length > 0
-                    ? db.inventory
+                    ? productRows(db.inventory, workspaceId, { productId: accessFilteredRows.map(product => product.id), isDeleted: false },
+                        () => db.inventory
                         .where('[workspaceId+productId]')
                         .anyOf(accessFilteredRows.map((product) => [workspaceId, product.id]))
                         .and((row) => !row.isDeleted)
-                        .toArray()
+                        .toArray())
                     : Promise.resolve([]),
                 getProductStorageAssignments(workspaceId, accessFilteredRows.map((product) => product.id))
             ])
@@ -1006,11 +1025,12 @@ export function useProduct(id: string | undefined) {
     const online = useNetworkStatus()
     const storageAccess = useStorageAccess(undefined)
     const serviceAccess = useServiceAccessIds(undefined)
+    const local = localProductWorkspace()
     const sourceProduct = useLiveQuery(
-        () => id ? db.products.get(id) : undefined,
-        [id],
+        () => id && !local ? db.products.get(id) : undefined,
+        [id, local],
     )
-    const sourceWorkspaceId = sourceProduct?.workspaceId
+    const sourceWorkspaceId = local ?? sourceProduct?.workspaceId
 
     useEffect(() => {
         if (!id || !sourceWorkspaceId || !online || !shouldUseCloudBusinessData(sourceWorkspaceId)) return
@@ -1019,19 +1039,20 @@ export function useProduct(id: string | undefined) {
         })
     }, [id, online, sourceWorkspaceId])
 
-    const product = useLiveQuery(
+    const product = useProductRead(undefined, 'product',
         async () => {
             if (!id) return undefined
 
-            const row = await db.products.get(id)
+            const row = await productRow(db.products, id)
             if (!row || row.isDeleted) return undefined
             if (isService(row) && serviceAccess.ids !== null && !serviceAccess.ids.has(row.id)) return undefined
             const [inventoryRows, assignmentRows] = await Promise.all([
-                db.inventory
+                productRows(db.inventory, undefined, { productId: id, isDeleted: false },
+                    () => db.inventory
                     .where('productId')
                     .equals(id)
                     .and((inventory) => !inventory.isDeleted)
-                    .toArray(),
+                    .toArray()),
                 getProductStorageAssignments(row.workspaceId, [row.id])
             ])
             const categoryAssignments = await getProductCategoryAssignments(row.workspaceId, [row.id])
@@ -1046,16 +1067,18 @@ export function useProduct(id: string | undefined) {
 export function useProductVariants(parentProductId: string | undefined) {
     const online = useNetworkStatus()
     const storageAccess = useStorageAccess(undefined)
-    const variants = useLiveQuery(
+    const variants = useProductRead(undefined, 'variants',
         async () => {
             if (!parentProductId) return []
-            const rows = await db.products
+            const rows = await productRows(db.products, undefined, { parentProductId, isDeleted: false },
+                () => db.products
                 .where('parentProductId')
                 .equals(parentProductId)
                 .and((product) => !product.isDeleted)
-                .toArray()
+                .toArray())
             const inventoryRows = rows.length > 0
-                ? await db.inventory.where('productId').anyOf(rows.map((row) => row.id)).and((inventory) => !inventory.isDeleted).toArray()
+                ? await productRows(db.inventory, undefined, { productId: rows.map((row) => row.id), isDeleted: false },
+                    () => db.inventory.where('productId').anyOf(rows.map((row) => row.id)).and((inventory) => !inventory.isDeleted).toArray())
                 : []
             const assignmentRows = rows.length > 0
                 ? await getProductStorageAssignments(rows[0].workspaceId, rows.map((row) => row.id))
@@ -1095,7 +1118,7 @@ async function assertCanUseProductAsVariantParent(
     variantProductId?: string,
     currentParentProductId?: string | null
 ) {
-    const parent = await db.products.get(parentProductId)
+    const parent = await productRow(db.products, parentProductId, workspaceId)
     if (!parent || parent.isDeleted || parent.workspaceId !== workspaceId) {
         throw new ProductVariantRelationshipError('The selected parent product is not available in this workspace.')
     }
@@ -1120,11 +1143,12 @@ async function assertCanUseProductAsVariantParent(
         throw new ProductVariantRelationshipError('Unlink this product before assigning it to a different parent.')
     }
 
-    const childVariants = await db.products
+    const childVariants = await countProductRows(db.products, workspaceId, { parentProductId: variantProductId, isDeleted: false },
+        () => db.products
         .where('parentProductId')
         .equals(variantProductId)
         .and((product) => !product.isDeleted)
-        .count()
+        .count())
 
     if (childVariants > 0) {
         throw new ProductVariantRelationshipError('A product with variants cannot become a variant itself.')
@@ -1132,7 +1156,7 @@ async function assertCanUseProductAsVariantParent(
 }
 
 export async function linkProductVariant(parentProductId: string, variantProductId: string) {
-    const variant = await db.products.get(variantProductId)
+    const variant = await productRow(db.products, variantProductId)
     if (!variant || variant.isDeleted) {
         throw new ProductVariantRelationshipError('The selected product is no longer available.')
     }
@@ -1151,7 +1175,7 @@ export async function linkProductVariant(parentProductId: string, variantProduct
 }
 
 export async function unlinkProductVariant(variantProductId: string) {
-    const variant = await db.products.get(variantProductId)
+    const variant = await productRow(db.products, variantProductId)
     if (!variant || variant.isDeleted) {
         throw new ProductVariantRelationshipError('The selected product is no longer available.')
     }
@@ -1163,7 +1187,22 @@ export async function unlinkProductVariant(variantProductId: string) {
     await updateProduct(variant.id, { parentProductId: null })
 }
 
+// Serialize validation and the dependent rows in one existing authority
+// transaction, including barcode, category, price and inventory cascades.
+function localProductTransaction<T>(write: () => Promise<T>) {
+    return db.transaction('rw', [
+        db.products, db.inventory, db.inventory_transactions, db.storages, db.sales_orders,
+        db.product_storage_assignments, db.product_categories, db.categories, db.product_barcodes,
+        db.price_books, db.price_book_items, db.users, db.profiles, db.storage_member_exclusions,
+        db.reorder_transfer_rules, db.inventory_transfer_transactions, db.inventory_transfer_batches,
+        db.inventory_transfer_sequences, db.stock_batches,
+    ], write)
+}
+
 export async function createProduct(workspaceId: string, data: Omit<Product, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt' | 'syncStatus' | 'lastSyncedAt' | 'version' | 'isDeleted'>): Promise<Product> {
+    if (localProductWorkspace(workspaceId) && !Dexie.currentTransaction) {
+        return localProductTransaction(() => createProductInternal(workspaceId, data))
+    }
     if (await needsOfflineStockOperation(workspaceId)) return runOfflineStockOperation(workspaceId, 'product', () => createProduct(workspaceId, data))
     if (!isCrudDebuggerEnabled()) return createProductInternal(workspaceId, data)
     const id = generateId()
@@ -1187,7 +1226,7 @@ async function createProductInternal(
         ? data.categoryIds
         : []).filter(Boolean))]
     await assertProductCategoryIdsAvailable(workspaceId, inputCategoryIds)
-    const inputCategories = inputCategoryIds.length ? await db.categories.bulkGet(inputCategoryIds) : []
+    const inputCategories = inputCategoryIds.length ? await productRowsById(db.categories, inputCategoryIds, workspaceId) : []
     const categorySummary = inputCategories
         .filter((category) => category && !category.isDeleted)
         .map((category) => category!.name)
@@ -1245,7 +1284,7 @@ async function createProductInternal(
         workspaceId,
         createdAt: now,
         updatedAt: now,
-        syncStatus: (isSavingOnline ? 'synced' : 'pending') as any, // Cast to any or SyncStatus to fix TS error
+        syncStatus: isSavingOnline || localProductWorkspace(workspaceId) ? 'synced' : 'pending',
         lastSyncedAt: isSavingOnline ? now : null,
         version: 1,
         isDeleted: false
@@ -1276,6 +1315,8 @@ async function createProductInternal(
 
         if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', () => db.products.add(product), localPersistenceDetails)
         else await db.products.add(product)
+    } else if (localProductWorkspace(workspaceId)) {
+        await db.products.add(product)
     } else {
         // OFFLINE
         const persistLocally = async () => {
@@ -1318,6 +1359,9 @@ async function createProductInternal(
 }
 
 export function updateProduct(id: string, data: Partial<Product>): Promise<void> {
+    if (localProductWorkspace() && !Dexie.currentTransaction) {
+        return localProductTransaction(() => updateProductInternal(id, data))
+    }
     if (!isCrudDebuggerEnabled()) return updateProductInternal(id, data)
     return runCrudOperation({ action: 'update', entityKey: 'product', entityId: id }, (trace) => (
         updateProductInternal(id, data, trace)
@@ -1326,7 +1370,7 @@ export function updateProduct(id: string, data: Partial<Product>): Promise<void>
 
 async function updateProductInternal(id: string, data: Partial<Product>, trace?: CrudTraceHandle): Promise<void> {
     const now = new Date().toISOString()
-    const readProduct = () => db.products.get(id)
+    const readProduct = () => productRow(db.products, id)
     const existing = trace
         ? await trace.measure('crudDebugger.stages.productLocalRead', 'data', readProduct)
         : await readProduct()
@@ -1339,7 +1383,8 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
         : undefined
     const readProductRestrictions = () => Promise.all([
         getCurrentStorageAccess(existing.workspaceId),
-        db.inventory.where('productId').equals(id).and((row) => !row.isDeleted).toArray(),
+        productRows(db.inventory, existing.workspaceId, { productId: id, isDeleted: false },
+            () => db.inventory.where('productId').equals(id).and((row) => !row.isDeleted).toArray()),
         getProductStorageAssignments(existing.workspaceId, [id])
     ])
     const [storageAccess, inventoryRows, assignmentRows] = trace
@@ -1376,7 +1421,7 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
     } = productData
     let categoryMirror: Pick<Product, 'categoryIds' | 'category'> | undefined
     if (requestedCategoryIds !== undefined) {
-        const selectedCategories = requestedCategoryIds.length ? await db.categories.bulkGet(requestedCategoryIds) : []
+        const selectedCategories = requestedCategoryIds.length ? await productRowsById(db.categories, requestedCategoryIds, existing.workspaceId) : []
         categoryMirror = {
             categoryIds: requestedCategoryIds,
             category: selectedCategories
@@ -1446,7 +1491,7 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
         } : {}),
         ...(hasSkuUpdate ? { sku, skuKey: normalizeProductSku(sku) } : {}),
         updatedAt: now,
-        syncStatus: (isSavingOnline ? 'synced' : 'pending') as any,
+        syncStatus: isSavingOnline || localProductWorkspace(existing.workspaceId) ? 'synced' as const : 'pending' as const,
         lastSyncedAt: isSavingOnline ? now : existing.lastSyncedAt,
         version: existing.version + 1
     }
@@ -1478,6 +1523,8 @@ async function updateProductInternal(id: string, data: Partial<Product>, trace?:
             if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', () => db.products.put(updated), localPersistenceDetails)
             else await db.products.put(updated)
         }
+    } else if (localProductWorkspace(existing.workspaceId)) {
+        await db.products.put(updated)
     } else {
         // OFFLINE
         const persistLocally = () => db.transaction('rw', db.products, async () => {
@@ -1512,7 +1559,8 @@ async function softDeleteProductBarcodesForDeletedProduct(
     now: string,
     trace?: CrudTraceHandle
 ) {
-    const activeRows = await db.product_barcodes.where('productId').equals(productId).and((row) => !row.isDeleted).toArray()
+    const activeRows = await productRows(db.product_barcodes, workspaceId, { productId, isDeleted: false },
+        () => db.product_barcodes.where('productId').equals(productId).and((row) => !row.isDeleted).toArray())
     if (activeRows.length === 0) {
         return
     }
@@ -1573,11 +1621,12 @@ async function detachProductVariantsAfterParentDeletion(
     savedOnline: boolean,
     trace?: CrudTraceHandle
 ) {
-    const readVariants = () => db.products
+    const readVariants = () => productRows(db.products, workspaceId, { parentProductId, isDeleted: false },
+        () => db.products
         .where('parentProductId')
         .equals(parentProductId)
         .and((product) => !product.isDeleted)
-        .toArray()
+        .toArray())
     const variants = trace
         ? await trace.measure('crudDebugger.stages.productLocalRead', 'data', readVariants)
         : await readVariants()
@@ -1590,7 +1639,7 @@ async function detachProductVariantsAfterParentDeletion(
         ...variant,
         parentProductId: null,
         updatedAt: timestamp,
-        syncStatus: savedOnline ? 'synced' as const : 'pending' as const,
+        syncStatus: savedOnline || localProductWorkspace(workspaceId) ? 'synced' as const : 'pending' as const,
         lastSyncedAt: savedOnline ? timestamp : variant.lastSyncedAt,
         version: savedOnline ? variant.version : variant.version + 1
     }))
@@ -1609,11 +1658,12 @@ async function detachProductVariantsAfterParentDeletion(
 }
 
 async function assertVariantsCanBecomeIndependentAfterParentDeletion(parentProductId: string) {
-    const variants = await db.products
+    const variants = await productRows(db.products, undefined, { parentProductId, isDeleted: false },
+        () => db.products
         .where('parentProductId')
         .equals(parentProductId)
         .and((product) => !product.isDeleted)
-        .toArray()
+        .toArray())
     const seenSkuKeys = new Set<string>()
 
     for (const variant of variants) {
@@ -1631,7 +1681,10 @@ async function assertVariantsCanBecomeIndependentAfterParentDeletion(parentProdu
 }
 
 export function deleteProduct(id: string): Promise<void> {
-    if (!Dexie.currentTransaction) return db.products.get(id).then(async row => row && await needsOfflineStockOperation(row.workspaceId)
+    if (localProductWorkspace() && !Dexie.currentTransaction) {
+        return localProductTransaction(() => deleteProductInternal(id))
+    }
+    if (!Dexie.currentTransaction) return productRow(db.products, id).then(async row => row && await needsOfflineStockOperation(row.workspaceId)
         ? runOfflineStockOperation(row.workspaceId, 'product', () => deleteProductInternal(id)) : deleteProductInternal(id))
     if (!isCrudDebuggerEnabled()) return deleteProductInternal(id)
     return runCrudOperation({ action: 'delete', entityKey: 'product', entityId: id }, (trace) => (
@@ -1641,7 +1694,7 @@ export function deleteProduct(id: string): Promise<void> {
 
 async function deleteProductInternal(id: string, trace?: CrudTraceHandle): Promise<void> {
     const now = new Date().toISOString()
-    const readProduct = () => db.products.get(id)
+    const readProduct = () => productRow(db.products, id)
     const existing = trace
         ? await trace.measure('crudDebugger.stages.productLocalRead', 'data', readProduct)
         : await readProduct()
@@ -1654,7 +1707,8 @@ async function deleteProductInternal(id: string, trace?: CrudTraceHandle): Promi
         : undefined
     const readRelatedData = () => Promise.all([
         getCurrentStorageAccess(existing.workspaceId),
-        db.inventory.where('productId').equals(id).and((row) => !row.isDeleted).toArray(),
+        productRows(db.inventory, existing.workspaceId, { productId: id, isDeleted: false },
+            () => db.inventory.where('productId').equals(id).and((row) => !row.isDeleted).toArray()),
         getProductStorageAssignments(existing.workspaceId, [id])
     ])
     const [storageAccess, inventoryRows, assignmentRows] = trace
@@ -1681,7 +1735,7 @@ async function deleteProductInternal(id: string, trace?: CrudTraceHandle): Promi
         ...existing,
         isDeleted: true,
         updatedAt: now,
-        syncStatus: (isSavingOnline ? 'synced' : 'pending') as any,
+        syncStatus: isSavingOnline || localProductWorkspace(existing.workspaceId) ? 'synced' as const : 'pending' as const,
         version: existing.version + 1
     } as Product
 
@@ -1696,6 +1750,8 @@ async function deleteProductInternal(id: string, trace?: CrudTraceHandle): Promi
 
         if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', () => db.products.put(updated), localPersistenceDetails)
         else await db.products.put(updated)
+    } else if (localProductWorkspace(existing.workspaceId)) {
+        await db.products.put(updated)
     } else {
         // OFFLINE
         if (trace) await trace.measure('crudDebugger.stages.productLocalWrite', 'persistence', () => db.products.put(updated), localPersistenceDetails)
@@ -1725,15 +1781,16 @@ interface UseProductBarcodeTableOptions {
 function useProductBarcodeTable(
     workspaceId: string | undefined,
     query: () => Promise<ProductBarcode[]>,
-    options: UseProductBarcodeTableOptions = {}
+    options: UseProductBarcodeTableOptions = {},
+    selection?: { productId: string | undefined }
 ) {
     const online = useNetworkStatus()
     const enabled = options.enabled ?? true
     const syncProductCache = options.syncProductCache ?? true
 
-    const rows = useLiveQuery(
+    const rows = useProductRead(workspaceId, selection ? 'product-barcodes' : 'barcodes',
         () => enabled ? query().then(sortProductBarcodes) : Promise.resolve([]),
-        [enabled, query]
+        [enabled, query, selection?.productId, workspaceId]
     )
 
     useEffect(() => {
@@ -1754,7 +1811,8 @@ export function useWorkspaceProductBarcodes(
 ) {
     const query = useCallback(
         () => workspaceId
-            ? db.product_barcodes.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray()
+            ? productRows(db.product_barcodes, workspaceId, { isDeleted: false },
+                () => db.product_barcodes.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray())
             : Promise.resolve([]),
         [workspaceId]
     )
@@ -1770,14 +1828,15 @@ export function useProductBarcodes(productId: string | undefined) {
     const product = useProduct(productId)
     const query = useCallback(
         () => productId
-            ? db.product_barcodes.where('productId').equals(productId).and((row) => !row.isDeleted).toArray()
+            ? productRows(db.product_barcodes, undefined, { productId, isDeleted: false },
+                () => db.product_barcodes.where('productId').equals(productId).and((row) => !row.isDeleted).toArray())
             : Promise.resolve([]),
         [productId]
     )
 
     return useProductBarcodeTable(
         product?.workspaceId,
-        query
+        query, {}, { productId }
     )
 }
 
@@ -1803,7 +1862,7 @@ export async function addProductBarcode(
         throw new Error('Barcode is required')
     }
 
-    const product = await db.products.get(productId)
+    const product = await productRow(db.products, productId, workspaceId)
     if (!product || product.isDeleted || product.workspaceId !== workspaceId) {
         throw new Error('Product not found')
     }
@@ -1814,7 +1873,8 @@ export async function addProductBarcode(
     }
 
     const now = new Date().toISOString()
-    const existingRows = await db.product_barcodes.where('productId').equals(productId).and((row) => !row.isDeleted).toArray()
+    const existingRows = await productRows(db.product_barcodes, workspaceId, { productId, isDeleted: false },
+        () => db.product_barcodes.where('productId').equals(productId).and((row) => !row.isDeleted).toArray())
     const usesCloud = shouldUseCloudBusinessData(workspaceId)
     let shouldQueueOffline = usesCloud && !isOnline()
 
@@ -1872,7 +1932,7 @@ export async function updateProductBarcode(
     id: string,
     data: Partial<Pick<ProductBarcode, 'label' | 'isPrimary' | 'barcode'>>
 ): Promise<void> {
-    const existing = await db.product_barcodes.get(id)
+    const existing = await productRow(db.product_barcodes, id)
     if (!existing) {
         throw new Error('Product barcode not found')
     }
@@ -1892,7 +1952,8 @@ export async function updateProductBarcode(
         throw new DuplicateProductBarcodeError()
     }
 
-    const activeRows = await db.product_barcodes.where('productId').equals(existing.productId).and((row) => !row.isDeleted).toArray()
+    const activeRows = await productRows(db.product_barcodes, existing.workspaceId, { productId: existing.productId, isDeleted: false },
+        () => db.product_barcodes.where('productId').equals(existing.productId).and((row) => !row.isDeleted).toArray())
     let rowsToPersist: ProductBarcode[] = []
     const primaryChanged = data.isPrimary === true
 
@@ -1965,7 +2026,7 @@ export async function updateProductBarcode(
 }
 
 export async function deleteProductBarcode(id: string): Promise<void> {
-    const existing = await db.product_barcodes.get(id)
+    const existing = await productRow(db.product_barcodes, id)
     if (!existing) {
         return
     }
@@ -1974,7 +2035,8 @@ export async function deleteProductBarcode(id: string): Promise<void> {
     const usesCloud = shouldUseCloudBusinessData(existing.workspaceId)
     let shouldQueueOffline = usesCloud && !isOnline()
     const activeRows = sortProductBarcodes(
-        await db.product_barcodes.where('productId').equals(existing.productId).and((row) => !row.isDeleted).toArray()
+        await productRows(db.product_barcodes, existing.workspaceId, { productId: existing.productId, isDeleted: false },
+            () => db.product_barcodes.where('productId').equals(existing.productId).and((row) => !row.isDeleted).toArray())
     )
     const nextPrimary = existing.isPrimary
         ? activeRows.find((row) => row.id !== existing.id)
@@ -2108,9 +2170,10 @@ function useDiscountTable<T extends DiscountEntity>(
 ) {
     const online = useNetworkStatus()
 
-    const rows = useLiveQuery(
+    const rows = useProductRead(workspaceId, tableName,
         () => workspaceId && enabled
-            ? table.where('workspaceId').equals(workspaceId).and((item: T) => !item.isDeleted).toArray()
+            ? productRows<T>(table, workspaceId, { isDeleted: false },
+                () => table.where('workspaceId').equals(workspaceId).and((item: T) => !item.isDeleted).toArray())
             : [],
         [enabled, workspaceId]
     )
@@ -2204,7 +2267,7 @@ async function updateDiscountEntity<T extends DiscountEntity>(
     data: Partial<T>
 ) {
     const now = new Date().toISOString()
-    const existing = await table.get(id) as T | undefined
+    const existing = await productRow<T>(table, id)
     if (!existing) {
         throw new Error('Discount not found')
     }
@@ -2282,7 +2345,7 @@ async function deleteDiscountEntity(
     id: string
 ): Promise<DiscountEntity | undefined> {
     const now = new Date().toISOString()
-    const existing = await table.get(id) as DiscountEntity | undefined
+    const existing = await productRow<DiscountEntity>(table, id)
     if (!existing) {
         return
     }
@@ -3112,7 +3175,7 @@ export async function enrichSalesForUiRows(workspaceId: string, sales: Sale[]) {
     ))
     const [localReturnItems, products] = await Promise.all([
         returnIds.length > 0 ? db.sale_return_items.where('returnId').anyOf(returnIds).toArray() : Promise.resolve([]),
-        productIds.length > 0 ? db.products.bulkGet(productIds) : Promise.resolve([]),
+        productIds.length > 0 ? productRowsById(db.products, productIds, workspaceId) : Promise.resolve([]),
     ])
     const availableProducts = products.filter(Boolean) as Product[]
     const productById = new Map(
@@ -3150,7 +3213,7 @@ export async function enrichSalesForUiRows(workspaceId: string, sales: Sale[]) {
 
     const categoryIds = Array.from(new Set(availableProducts.flatMap((product) => getProductCategoryIds(product))))
     const categories = categoryIds.length > 0
-        ? await db.categories.bulkGet(categoryIds)
+        ? await productRowsById(db.categories, categoryIds, workspaceId)
         : []
     const categoryById = new Map(
         categories
@@ -3903,8 +3966,19 @@ export async function clearSyncQueue(): Promise<void> {
 export function useDashboardStats(workspaceId: string | undefined) {
     const salesViewOwnScope = useViewOwnRecordScope('sales.view_own')
     const invoicesViewOwnScope = useViewOwnRecordScope('invoice_history.view_own')
+    const local = localProductWorkspace(workspaceId)
+    const { data: catalog } = useLocalProductQuery(workspaceId, 'dashboard', {}, async id => {
+        const [productCount, categoryCount, lowStockProducts] = await Promise.all([
+            countProductRows(db.products, id, { isDeleted: false },
+                () => db.products.where('workspaceId').equals(id).and(p => !p.isDeleted).count()),
+            countProductRows(db.categories, id, { isDeleted: false },
+                () => db.categories.where('workspaceId').equals(id).and(c => !c.isDeleted).count()),
+            sqliteProductRows(id, db.products, { isDeleted: false, lowStock: true }),
+        ])
+        return { productCount, categoryCount, lowStockProducts }
+    })
     const stats = useLiveQuery(async () => {
-        if (!workspaceId) return null
+        if (!workspaceId || (local && !catalog)) return null
 
         const thirtyDaysAgo = new Date()
         thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)
@@ -3919,8 +3993,8 @@ export function useDashboardStats(workspaceId: string | undefined) {
             lowStockProducts,
             allSales
         ] = await Promise.all([
-            db.products.where('workspaceId').equals(workspaceId).and(p => !p.isDeleted).count(),
-            db.categories.where('workspaceId').equals(workspaceId).and(c => !c.isDeleted).count(),
+            catalog?.productCount ?? db.products.where('workspaceId').equals(workspaceId).and(p => !p.isDeleted).count(),
+            catalog?.categoryCount ?? db.categories.where('workspaceId').equals(workspaceId).and(c => !c.isDeleted).count(),
             db.invoices.where('workspaceId').equals(workspaceId).and((invoice) => !invoice.isDeleted && invoice.origin !== 'upload' && (
                 !invoicesViewOwnScope.isRestricted
                 || invoice.createdBy === invoicesViewOwnScope.userId
@@ -3934,7 +4008,7 @@ export function useDashboardStats(workspaceId: string | undefined) {
                 || invoice.createdBy === invoicesViewOwnScope.userId
                 || invoice.userId === invoicesViewOwnScope.userId
             )).reverse().sortBy('createdAt').then(invoices => invoices.slice(0, 4)),
-            db.products.where('workspaceId').equals(workspaceId).and(p => !p.isDeleted && !isService(p) && p.quantity <= p.minStockLevel).toArray(),
+            catalog?.lowStockProducts ?? db.products.where('workspaceId').equals(workspaceId).and(p => !p.isDeleted && !isService(p) && p.quantity <= p.minStockLevel).toArray(),
             db.sales.where('workspaceId').equals(workspaceId).and((sale) => !sale.isDeleted && !sale.isArchived && sale.createdAt >= thirtyDaysAgoStr && (
                 !salesViewOwnScope.isRestricted || sale.cashierId === salesViewOwnScope.userId
             )).toArray()
@@ -3998,7 +4072,7 @@ export function useDashboardStats(workspaceId: string | undefined) {
             grossRevenueByCurrency: Object.fromEntries(Object.entries(statsByCurrency).map(([c, s]) => [c, s.revenue]))
         }
     }, [
-        workspaceId,
+        workspaceId, local, catalog,
         invoicesViewOwnScope.isRestricted,
         invoicesViewOwnScope.userId,
         salesViewOwnScope.isRestricted,
@@ -4028,17 +4102,14 @@ export function useStoragesState(workspaceId: string | undefined) {
     const storageAccess = useStorageAccess(workspaceId)
     const [hydratedWorkspaceId, setHydratedWorkspaceId] = useState<string | null>(null)
 
-    const storages = useLiveQuery(
+    const storages = useProductRead(workspaceId, 'storages',
         async () => {
             if (!workspaceId) {
                 return []
             }
 
-            const rows = await db.storages
-                .where('workspaceId')
-                .equals(workspaceId)
-                .and((storage) => !storage.isDeleted)
-                .toArray()
+            const rows = await productRows(db.storages, workspaceId, { isDeleted: false },
+                () => db.storages.where('workspaceId').equals(workspaceId).and(storage => !storage.isDeleted).toArray())
 
             return sortStoragesByPriority(
                 rows
@@ -4376,7 +4447,7 @@ export async function transferInventoryBetweenStorages(
     return result
 }
 export async function deleteStorage(id: string, moveProductsToStorageId: string): Promise<{ success: boolean, movedCount: number }> {
-    const offlineStorage = await db.storages.get(id)
+    const offlineStorage = await productRow(db.storages, id)
     if (offlineStorage && !isLocalWorkspaceMode(offlineStorage.workspaceId)
         && isOnline(offlineStorage.workspaceId) && usesLocalStockExecution(offlineStorage.workspaceId)) {
         throw new Error(i18n.t('inventory.offline.dependencyPending'))
@@ -4387,7 +4458,7 @@ export async function deleteStorage(id: string, moveProductsToStorageId: string)
         }
         return runOfflineStockOperation(offlineStorage.workspaceId, 'storage', () => deleteStorage(id, moveProductsToStorageId))
     }
-    const existing = await db.storages.get(id)
+    const existing = localProductWorkspace() ? offlineStorage : await db.storages.get(id)
     if (!existing) return { success: false, movedCount: 0 }
 
     // Protect system storages
@@ -4402,11 +4473,12 @@ export async function deleteStorage(id: string, moveProductsToStorageId: string)
         && isOnline(existing.workspaceId)
         ? (await fetchInventoryStorageSnapshotFromSupabase(existing.workspaceId, id)).inventory
             .filter((row) => !row.isDeleted && row.quantity > 0)
-        : await db.inventory
+        : await productRows(db.inventory, existing.workspaceId, { storageId: id, isDeleted: false, positive: true },
+            () => db.inventory
             .where('storageId')
             .equals(id)
             .and((row) => row.workspaceId === existing.workspaceId && !row.isDeleted && row.quantity > 0)
-            .toArray()
+            .toArray())
     let reverseItems: Array<{
         productId: string
         quantity: number
@@ -4439,7 +4511,7 @@ export async function deleteStorage(id: string, moveProductsToStorageId: string)
     }
 
     const fallbackStorage = existing.isMarketplace
-        ? await db.storages.get(moveProductsToStorageId)
+        ? await productRow(db.storages, moveProductsToStorageId, existing.workspaceId)
         : null
 
     const deletedStorage: Storage = {

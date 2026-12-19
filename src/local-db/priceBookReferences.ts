@@ -1,4 +1,5 @@
 import { db } from './database'
+import { isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
 
 function replacePriceBookItemIdInItems(value: unknown, previousId: string, canonicalId: string) {
     if (!Array.isArray(value)) return { value, changed: false }
@@ -30,11 +31,23 @@ export async function rekeyPriceBookItemReferences(previousId: string, canonical
         async () => {
             await db.sales_orders.toCollection().modify((order) => {
                 const next = replacePriceBookItemIdInItems(order.items, previousId, canonicalId)
-                if (next.changed) order.items = next.value as typeof order.items
+                if (next.changed) {
+                    order.items = next.value as typeof order.items
+                    if (isStrictLocalWorkspaceMode(order.workspaceId)) {
+                        order.version += 1
+                        order.updatedAt = new Date().toISOString()
+                    }
+                }
             })
             await db.purchase_orders.toCollection().modify((order) => {
                 const next = replacePriceBookItemIdInItems(order.items, previousId, canonicalId)
-                if (next.changed) order.items = next.value as typeof order.items
+                if (next.changed) {
+                    order.items = next.value as typeof order.items
+                    if (isStrictLocalWorkspaceMode(order.workspaceId)) {
+                        order.version += 1
+                        order.updatedAt = new Date().toISOString()
+                    }
+                }
             })
             await db.offline_mutations.toCollection().modify((mutation) => {
                 if (mutation.entityType !== 'sales_orders' && mutation.entityType !== 'purchase_orders') return

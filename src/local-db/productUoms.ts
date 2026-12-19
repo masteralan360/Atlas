@@ -1,5 +1,5 @@
+import { localProductWorkspace, ProductSql, productSource, selectProductSql, firstProductRow, productRow, productRows, useProductRead } from '@/local-db/productSqlite'
 import { useEffect, useMemo, useState } from 'react'
-import { useLiveQuery } from 'dexie-react-hooks'
 
 import { supabase } from '@/auth/supabase'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -57,18 +57,20 @@ export function useProductUomCatalogState(workspaceId?: string, options: Product
     ready: false,
     error: null,
   })
-  const rows = useLiveQuery(
+  const rows = useProductRead(workspaceId, 'uoms',
     async () => {
       if (!workspaceId) return []
       if (productIds !== undefined) {
         if (productIds.length === 0) return []
-        return db.product_uoms
+        return productRows(db.product_uoms, workspaceId, { productId: productIds, isDeleted: false },
+            () => db.product_uoms
           .where('productId')
           .anyOf(productIds)
           .and((row) => row.workspaceId === workspaceId && !row.isDeleted)
-          .toArray()
+          .toArray())
       }
-      return db.product_uoms.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray()
+      return productRows(db.product_uoms, workspaceId, { isDeleted: false },
+          () => db.product_uoms.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray())
     },
     [productIds, productIdsKey, workspaceId],
   )
@@ -243,10 +245,25 @@ async function remoteUpsert(row: ProductUom) {
   } as ProductUom
 }
 
-async function hasUomHistory(productId: string) {
+async function hasUomHistory(workspaceId: string, productId: string) {
+  if (localProductWorkspace(workspaceId)) {
+    const sql = new ProductSql()
+    const id = sql.bind(productId)
+    const scope = sql.bind(workspaceId)
+    const queries = ['sale_items', 'inventory_transactions', 'sales_orders', 'purchase_orders'].map(table => {
+      const match = table.endsWith('_orders')
+        ? `EXISTS (SELECT 1 FROM json_each(payload,'$.items') WHERE json_extract(value,'$.productId')=${id})`
+        : `json_extract(payload,'$.productId')=${id}`
+      return `SELECT 1 FROM ${productSource(table, workspaceId, sql)}
+        WHERE json_extract(payload,'$.workspaceId')=${scope} AND ${match}`
+    })
+    const rows = await selectProductSql(workspaceId, queries.join(' UNION ALL ') + ' LIMIT 1', sql.values)
+    return rows.length > 0
+  }
   const [sales, movements, saleOrders, purchaseOrders] = await Promise.all([
     db.sale_items.where('productId').equals(productId).first(),
-    db.inventory_transactions.where('productId').equals(productId).first(),
+    firstProductRow(db.inventory_transactions, undefined, { productId },
+        () => db.inventory_transactions.where('productId').equals(productId).first()),
     db.sales_orders.toArray(),
     db.purchase_orders.toArray(),
   ])
@@ -258,13 +275,14 @@ async function hasUomHistory(productId: string) {
 }
 
 export async function assertProductBaseUnitChangeAllowed(workspaceId: string, productId: string, nextUnitCode: string) {
-  const product = await db.products.get(productId)
+  const product = await productRow(db.products, productId, workspaceId)
   if (!product || product.workspaceId !== workspaceId || product.isDeleted) {
     throw new ProductUomValidationError('product_uom_product_missing')
   }
   if (unitIdentity(product.unit) === unitIdentity(nextUnitCode)) return
-  const inventoryRows = await db.inventory.where('productId').equals(productId).toArray()
-  if (inventoryRows.some((row) => Math.abs(row.quantity) > 1e-9) || await hasUomHistory(productId)) {
+  const inventoryRows = await productRows(db.inventory, workspaceId, { productId },
+      () => db.inventory.where('productId').equals(productId).toArray())
+  if (inventoryRows.some((row) => Math.abs(row.quantity) > 1e-9) || await hasUomHistory(workspaceId, productId)) {
     throw new ProductUomValidationError('product_uom_base_change_has_history')
   }
 }
@@ -278,7 +296,7 @@ export async function replaceProductUoms(
   productId: string,
   inputRows: readonly ProductUomInput[],
 ) {
-  const product = await db.products.get(productId)
+  const product = await productRow(db.products, productId, workspaceId)
   if (!product || product.workspaceId !== workspaceId || product.isDeleted) {
     throw new ProductUomValidationError('product_uom_product_missing')
   }
@@ -288,23 +306,26 @@ export async function replaceProductUoms(
   const nextRows = [buildBaseInput(product, baseInput), ...inputRows.filter((row) => !row.isBase)]
   validateProductUoms(nextRows)
 
-  const oldBase = await db.product_uoms
+  const oldBase = await firstProductRow(db.product_uoms, workspaceId, { productId, isDeleted: false, isActive: true, isBase: true },
+      () => db.product_uoms
     .where('[workspaceId+productId]')
     .equals([workspaceId, productId])
     .and((row) => row.isBase && !row.isDeleted && row.isActive)
-    .first()
+    .first())
   const baseUnitChanged = oldBase
     ? oldBase.unitRef !== baseInput.unitRef
     : unitIdentity(product.unit) !== unitIdentity(baseInput.unitCode)
-  const inventoryRows = await db.inventory.where('productId').equals(productId).toArray()
-  if (baseUnitChanged && (inventoryRows.some((row) => Math.abs(row.quantity) > 1e-9) || await hasUomHistory(productId))) {
+  const inventoryRows = await productRows(db.inventory, workspaceId, { productId },
+      () => db.inventory.where('productId').equals(productId).toArray())
+  if (baseUnitChanged && (inventoryRows.some((row) => Math.abs(row.quantity) > 1e-9) || await hasUomHistory(workspaceId, productId))) {
     throw new ProductUomValidationError('product_uom_base_change_has_history')
   }
 
-  const existing = await db.product_uoms
+  const existing = await productRows(db.product_uoms, workspaceId, { productId },
+      () => db.product_uoms
     .where('[workspaceId+productId]')
     .equals([workspaceId, productId])
-    .toArray()
+    .toArray())
   const existingByRef = new Map(existing.map((row) => [row.unitRef, row]))
   const submittedRefs = new Set(nextRows.map((row) => row.unitRef))
   const now = new Date().toISOString()

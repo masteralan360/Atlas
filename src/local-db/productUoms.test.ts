@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from './database'
@@ -64,6 +65,8 @@ function uomRow(overrides: Partial<ProductUom> = {}): ProductUom {
     ...overrides,
   }
 }
+
+const sqlite = useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('Product UoM conversion and persistence', () => {
   beforeAll(async () => {
@@ -189,6 +192,19 @@ describe('Product UoM conversion and persistence', () => {
     expect(rows).toHaveLength(1)
     expect(await db.product_uoms.get(uomRow().id)).toMatchObject({ isBase: false, isActive: false })
     expect(await db.product_uoms.where('productId').equals(PRODUCT_ID).and((row) => row.isBase && row.isActive).count()).toBe(1)
+  })
+
+  it('checks order history in SQLite before changing the base unit with zero stock', async () => {
+    writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'local' })
+    await db.products.put(baseProduct({ unit: 'kg' }))
+    await db.product_uoms.put(uomRow())
+    await sqlite().execute(`INSERT INTO local_entities(entity_type, entity_id, workspace_id, payload)
+      VALUES ('purchase_orders', 'purchase', ?, ?)`, [WORKSPACE_ID,
+      JSON.stringify({ id: 'purchase', workspaceId: WORKSPACE_ID, items: [{ productId: PRODUCT_ID }] })])
+    await expect(replaceProductUoms(WORKSPACE_ID, PRODUCT_ID, [{
+      unitRef: 'builtin:kg', unitCode: 'kg', coefficient: 1, isBase: true,
+      isActive: true, isDefaultSelling: true, sellingPrice: 1500, costPrice: 1000, minimumSellingPrice: 1200,
+    }])).rejects.toThrow('product_uom_base_change_has_history')
   })
 
   it('blocks changing the base unit while stock exists', async () => {

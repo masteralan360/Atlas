@@ -1,3 +1,4 @@
+import { productRow } from '@/local-db/productSqlite'
 import { db } from './database'
 import { getInventoryRowsForProduct } from './inventory'
 import { canAccessStorage, getCurrentStorageAccess } from './storagePermissions'
@@ -149,7 +150,7 @@ export async function resolveReturnStorageId(input: {
         return activeInventoryStorageIds[0]
     }
 
-    const product = await db.products.get(input.productId)
+    const product = await productRow(db.products, input.productId)
     if (product?.storageId && activeStorageMap.has(product.storageId)) {
         return product.storageId
     }

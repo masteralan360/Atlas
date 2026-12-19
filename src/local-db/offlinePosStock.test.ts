@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import { installTestBrowser } from '@/dev/testing/fixtures/browser';
 import "fake-indexeddb/auto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -92,6 +93,8 @@ async function seedStock() {
     sourcePurchaseOrderItemId: null,
   });
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe("offline POS stock effects", () => {
   beforeAll(async () => {

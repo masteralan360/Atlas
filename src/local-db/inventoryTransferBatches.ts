@@ -1,3 +1,4 @@
+import { firstProductRow, productRow, productRows } from '@/local-db/productSqlite'
 import { currentStockOperation, setStockOperationRpc, usesLocalStockExecution } from './offlineStockContext'
 import { assertLocalStockDemands } from './stockReservationData'
 import { hasPendingOfflineStockOperations, runOfflineStockOperation } from './offlineStockOperations'
@@ -560,16 +561,18 @@ async function fetchTransferBatchDetailsFromSqlite(workspaceId: string, batchId:
 }
 
 async function fetchTransferBatchDetailsFromDexie(workspaceId: string, batchId: string): Promise<InventoryTransferBatchDetails | null> {
-  const batch = await db.inventory_transfer_batches.get(batchId)
+  const batch = await productRow(db.inventory_transfer_batches, batchId, workspaceId)
   if (!batch || batch.workspaceId !== workspaceId || batch.isDeleted) return null
-  const transactions = await db.inventory_transactions.where('[workspaceId+transferBatchId]')
-    .equals([workspaceId, batchId]).and((row) => !row.isDeleted).toArray()
+  const transactions = await productRows(db.inventory_transactions, workspaceId, { transferBatchId: batchId, isDeleted: false },
+      () => db.inventory_transactions.where('[workspaceId+transferBatchId]')
+    .equals([workspaceId, batchId]).and((row) => !row.isDeleted).toArray())
   const byProduct = new Map<string, InventoryTransferBatchProductLine>()
   for (const tx of transactions.sort((left, right) => left.transactionType === 'transfer_out' ? -1 : right.transactionType === 'transfer_out' ? 1 : 0)) {
     if (byProduct.has(tx.productId)) continue
-    const product = await db.products.get(tx.productId)
-    const activity = await db.inventory_transfer_transactions.where('[workspaceId+productId]')
-      .equals([workspaceId, tx.productId]).and((row) => row.createdAt === tx.createdAt && !row.isDeleted).first()
+    const product = await productRow(db.products, tx.productId, workspaceId)
+    const activity = await firstProductRow(db.inventory_transfer_transactions, workspaceId, { productId: tx.productId, isDeleted: false, createdAt: tx.createdAt },
+        () => db.inventory_transfer_transactions.where('[workspaceId+productId]')
+      .equals([workspaceId, tx.productId]).and((row) => row.createdAt === tx.createdAt && !row.isDeleted).first())
     byProduct.set(tx.productId, { transactionId: tx.id, productId: tx.productId,
       productName: product?.name ?? '', sku: product?.sku ?? '', quantity: Math.abs(tx.quantityDelta),
       unit: product?.unit ?? '', batchAllocations: activity?.batchAllocations ?? [] })
@@ -608,10 +611,11 @@ function getPositionRow(rows: Inventory[], workspaceId: string) {
 }
 
 async function getInventoryPosition(workspaceId: string, productId: string, storageId: string) {
-  const rows = await db.inventory
+  const rows = await productRows(db.inventory, workspaceId, { productId, storageId },
+      () => db.inventory
     .where('[productId+storageId]')
     .equals([productId, storageId])
-    .toArray()
+    .toArray())
   return getPositionRow(rows, workspaceId)
 }
 
@@ -674,18 +678,20 @@ async function prepareStockBatchChanges(
   for (const item of items) {
     const sourceBatches = authoritativeStockBatches
       ? authoritativeStockBatches.filter((batch) => batch.productId === item.productId && batch.storageId === sourceStorageId && !batch.isDeleted)
-      : await db.stock_batches
+      : await productRows(db.stock_batches, workspaceId, { productId: item.productId, storageId: sourceStorageId, isDeleted: false },
+          () => db.stock_batches
         .where('[productId+storageId]')
         .equals([item.productId, sourceStorageId])
         .and((batch) => batch.workspaceId === workspaceId && !batch.isDeleted)
-        .toArray()
+        .toArray())
     const destinationBatches = authoritativeStockBatches
       ? authoritativeStockBatches.filter((batch) => batch.productId === item.productId && batch.storageId === destinationStorageId)
-      : await db.stock_batches
+      : await productRows(db.stock_batches, workspaceId, { productId: item.productId, storageId: destinationStorageId },
+          () => db.stock_batches
         .where('[productId+storageId]')
         .equals([item.productId, destinationStorageId])
         .and((batch) => batch.workspaceId === workspaceId)
-        .toArray()
+        .toArray())
 
     for (const batch of destinationBatches) {
       const key = `${item.productId}:${batch.batchNumber.trim().toLocaleLowerCase()}`
@@ -805,11 +811,12 @@ async function prepareItems(
       : 0
     const batches = authoritativeSnapshot
       ? authoritativeSnapshot.stockBatches.filter((batch) => batch.productId === input.productId && batch.storageId === sourceStorageId && !batch.isDeleted)
-      : await db.stock_batches
+      : await productRows(db.stock_batches, workspaceId, { productId: input.productId, storageId: sourceStorageId, isDeleted: false },
+          () => db.stock_batches
         .where('[productId+storageId]')
         .equals([input.productId, sourceStorageId])
         .and((batch) => batch.workspaceId === workspaceId && !batch.isDeleted)
-        .toArray()
+        .toArray())
     const plan = planStockBatchTransfer({
       inventoryQuantity: sourcePreviousQuantity,
       batches,
@@ -1026,7 +1033,7 @@ async function createLocalTransferBatch(
         local: true,
       })
 
-      const existingSequence = await db.inventory_transfer_sequences.get(workspaceId)
+      const existingSequence = await productRow(db.inventory_transfer_sequences, workspaceId, workspaceId)
       const nextSequence = (existingSequence?.lastSequence ?? 0) + 1
       await db.inventory_transfer_sequences.put({
         workspaceId,
@@ -1034,8 +1041,8 @@ async function createLocalTransferBatch(
         updatedAt: timestamp,
       })
 
-      const sourceStorage = await db.storages.get(sourceStorageId)
-      const destinationStorage = await db.storages.get(destinationStorageId)
+      const sourceStorage = await productRow(db.storages, sourceStorageId, workspaceId)
+      const destinationStorage = await productRow(db.storages, destinationStorageId, workspaceId)
       const currentWorkspace = await db.workspaces.get(workspaceId)
       const [sourceWorkspace, destinationWorkspace] = await Promise.all([
         input.sourceWorkspaceId && input.sourceWorkspaceId !== workspaceId
@@ -1119,11 +1126,12 @@ async function createLocalTransferBatch(
     ensureProductStorageAssignment(workspaceId, item.productId, destinationStorageId, { remoteHydration: true }),
   ])), 'crudDebugger.details.inventoryTransferLocalCache')
   const emptiedSourceProducts = await Promise.all(committed.plannedItems.map(async (item) => {
-    const remaining = await db.inventory
+    const remaining = await firstProductRow(db.inventory, workspaceId, { storageId: sourceStorageId, productId: item.productId, isDeleted: false, positive: true },
+        () => db.inventory
       .where('[workspaceId+storageId+productId]')
       .equals([workspaceId, sourceStorageId, item.productId])
       .and((row) => !row.isDeleted && isPositiveQuantity(row.quantity))
-      .first()
+      .first())
     return remaining ? null : item.productId
   }))
   await Promise.all(Array.from(new Set(emptiedSourceProducts.filter((productId): productId is string => !!productId)))
@@ -1164,8 +1172,8 @@ async function createRemoteTransferBatch(
   ))), 'crudDebugger.details.inventoryTransferSupabaseRoundTrip')
   const productIds = items.map((item) => item.productId)
   const [sourceStorage, destinationStorage, workspace] = await measureTransferStage(trace, 'crudDebugger.stages.inventoryTransferStorageLookup', 'data', () => Promise.all([
-    db.storages.get(sourceStorageId),
-    db.storages.get(destinationStorageId),
+    productRow(db.storages, sourceStorageId, workspaceId),
+    productRow(db.storages, destinationStorageId, workspaceId),
     db.workspaces.get(workspaceId),
   ]), 'crudDebugger.details.inventoryTransferLocalCache')
   const createdBy = input.createdBy ?? getActiveBusinessUserId() ?? null

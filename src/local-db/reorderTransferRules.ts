@@ -1,10 +1,10 @@
+import { productRow, productRows, useProductRead } from '@/local-db/productSqlite'
 import { v5 as uuidv5 } from 'uuid'
 import { fetchInventoryTransferBatchDetails } from './inventoryTransferBatches'
 import { currentStockOperation } from './offlineStockContext'
 import { fetchStockAvailability, stockPositionKey } from './stockReservationData'
 import { hasPendingOfflineStockOperations } from './offlineStockOperations'
 import { useEffect } from 'react'
-import { useLiveQuery } from 'dexie-react-hooks'
 
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { isOnline } from '@/lib/network'
@@ -272,7 +272,7 @@ async function fetchAuthoritativeReorderRule(workspaceId: string, ruleId: string
         syncStatus: 'synced' as const,
         lastSyncedAt: new Date().toISOString(),
     }
-    const local = await db.reorder_transfer_rules.get(ruleId)
+    const local = await productRow(db.reorder_transfer_rules, ruleId)
     if (!local || (local.syncStatus !== 'pending' && local.syncStatus !== 'conflict')) {
         await db.reorder_transfer_rules.put(remote)
     }
@@ -296,7 +296,7 @@ async function persistRuleUpdate(existing: ReorderTransferRule, changes: Partial
 async function persistRuleTriggeredAt(rule: ReorderTransferRule, triggeredAt: string) {
     const workspaceId = rule.workspaceId
     if (!shouldUseCloudBusinessData(workspaceId) || !isOnline(workspaceId)) {
-        const latestLocalRule = await db.reorder_transfer_rules.get(rule.id)
+        const latestLocalRule = await productRow(db.reorder_transfer_rules, rule.id)
         return persistRuleUpdate(latestLocalRule ?? rule, { lastTriggeredAt: triggeredAt })
     }
 
@@ -323,7 +323,7 @@ async function persistRuleTriggeredAt(rule: ReorderTransferRule, triggeredAt: st
     }
 
     await db.transaction('rw', db.reorder_transfer_rules, async () => {
-        const localRule = await db.reorder_transfer_rules.get(rule.id)
+        const localRule = await productRow(db.reorder_transfer_rules, rule.id)
         if (!localRule) {
             await db.reorder_transfer_rules.put(savedRule)
             return
@@ -355,7 +355,8 @@ export async function cleanupExpiredReorderTransferRules(workspaceId: string) {
     const today = getTodayDateKey()
     const rules = shouldUseCloudBusinessData(workspaceId) && isOnline(workspaceId)
         ? await fetchAuthoritativeReorderRules(workspaceId)
-        : await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray()
+        : await productRows(db.reorder_transfer_rules, workspaceId, {},
+            () => db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray())
     const expiredRules = rules.filter((rule) => isRuleExpired(rule, today))
 
     await Promise.all(expiredRules.map((rule) => deleteReorderTransferRule(rule.id)))
@@ -367,7 +368,7 @@ export async function evaluateReorderTransferRule(
     triggerId?: string,
     authoritativeRule?: ReorderTransferRule,
 ) {
-    let rule = authoritativeRule ?? await db.reorder_transfer_rules.get(ruleId)
+    let rule = authoritativeRule ?? await productRow(db.reorder_transfer_rules, ruleId)
     if (!rule || rule.isDeleted) {
         return false
     }
@@ -420,9 +421,9 @@ export async function evaluateReorderTransferRule(
             if (destination.onHand >= rule.minStockLevel || source.available < rule.transferQuantity) return false
         } else {
             const [product, sourceStorage, destinationStorage] = await Promise.all([
-                db.products.get(rule.productId),
-                db.storages.get(rule.sourceStorageId),
-                db.storages.get(rule.destinationStorageId)
+                productRow(db.products, rule.productId, rule.workspaceId),
+                productRow(db.storages, rule.sourceStorageId, rule.workspaceId),
+                productRow(db.storages, rule.destinationStorageId, rule.workspaceId)
             ])
             if (!product || product.isDeleted || !sourceStorage || sourceStorage.isDeleted || !destinationStorage || destinationStorage.isDeleted) {
                 return false
@@ -465,7 +466,8 @@ export async function evaluateReorderTransferRulesForProduct(workspaceId: string
 
     const allRules = shouldUseCloudBusinessData(workspaceId) && isOnline(workspaceId)
         ? await fetchAuthoritativeReorderRules(workspaceId)
-        : await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray()
+        : await productRows(db.reorder_transfer_rules, workspaceId, { productId, isDeleted: false },
+            () => db.reorder_transfer_rules.where('workspaceId').equals(workspaceId).toArray())
     const rules = allRules.filter((rule) => rule.productId === productId && !rule.isDeleted)
 
     let triggeredCount = 0
@@ -483,8 +485,9 @@ export async function evaluateAllReorderTransferRules(workspaceId: string) {
 
     const rules = shouldUseCloudBusinessData(workspaceId) && isOnline(workspaceId)
         ? (await fetchAuthoritativeReorderRules(workspaceId)).filter((rule) => !rule.isDeleted)
-        : await db.reorder_transfer_rules.where('workspaceId').equals(workspaceId)
-            .and((rule) => !rule.isDeleted).toArray()
+        : await productRows(db.reorder_transfer_rules, workspaceId, { isDeleted: false },
+            () => db.reorder_transfer_rules.where('workspaceId').equals(workspaceId)
+                .and((rule) => !rule.isDeleted).toArray())
 
     let triggeredCount = 0
     for (const rule of rules.sort((left, right) => left.createdAt.localeCompare(right.createdAt))) {
@@ -499,17 +502,17 @@ export async function evaluateAllReorderTransferRules(workspaceId: string) {
 export function useReorderTransferRules(workspaceId: string | undefined) {
     const online = useNetworkStatus()
 
-    const rules = useLiveQuery(
+    const rules = useProductRead(workspaceId, 'reorder-rules',
         async () => {
             if (!workspaceId) {
                 return []
             }
 
-            const rows = await db.reorder_transfer_rules
+            const rows = await productRows(db.reorder_transfer_rules, workspaceId, { isDeleted: false }, () => db.reorder_transfer_rules
                 .where('workspaceId')
                 .equals(workspaceId)
                 .and((rule) => !rule.isDeleted)
-                .toArray()
+                .toArray())
 
             return rows.sort((left, right) => new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime())
         },
@@ -574,11 +577,11 @@ export async function createReorderTransferRule(workspaceId: string, input: Reor
 
     const [savedRule] = await persistRuleUpserts([rule], workspaceId)
     await evaluateReorderTransferRule(savedRule.id, undefined, savedRule)
-    return (await db.reorder_transfer_rules.get(rule.id)) as ReorderTransferRule
+    return (await productRow(db.reorder_transfer_rules, rule.id)) as ReorderTransferRule
 }
 
 export async function updateReorderTransferRule(id: string, input: ReorderTransferRuleInput) {
-    const cached = await db.reorder_transfer_rules.get(id)
+    const cached = await productRow(db.reorder_transfer_rules, id)
     const existing = cached && shouldUseCloudBusinessData(cached.workspaceId) && isOnline(cached.workspaceId)
         ? await fetchAuthoritativeReorderRule(cached.workspaceId, id)
         : cached
@@ -589,11 +592,11 @@ export async function updateReorderTransferRule(id: string, input: ReorderTransf
     const normalized = normalizeRuleInput(input)
     const updatedRule = await persistRuleUpdate(existing, normalized)
     await evaluateReorderTransferRule(updatedRule.id)
-    return (await db.reorder_transfer_rules.get(updatedRule.id)) as ReorderTransferRule
+    return (await productRow(db.reorder_transfer_rules, updatedRule.id)) as ReorderTransferRule
 }
 
 export async function deleteReorderTransferRule(id: string) {
-    const cached = await db.reorder_transfer_rules.get(id)
+    const cached = await productRow(db.reorder_transfer_rules, id)
     const existing = cached && shouldUseCloudBusinessData(cached.workspaceId) && isOnline(cached.workspaceId)
         ? await fetchAuthoritativeReorderRule(cached.workspaceId, id)
         : cached

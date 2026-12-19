@@ -1,5 +1,5 @@
+import { firstProductRow, localProductWorkspace, productRow, productRows, productRowsById, useProductRead } from '@/local-db/productSqlite'
 import { useEffect, useState } from 'react'
-import { useLiveQuery } from 'dexie-react-hooks'
 import { useMemo } from 'react'
 
 import { supabase } from '@/auth/supabase'
@@ -86,11 +86,12 @@ function normalizeName(value: string) {
 
 async function assertUniquePriceBookName(workspaceId: string, name: string, excludedId?: string) {
     const normalized = name.toLowerCase()
-    const duplicate = await db.price_books
+    const duplicate = await firstProductRow(db.price_books, workspaceId, { isDeleted: false, excludeId: excludedId, normalizedName: normalized },
+        () => db.price_books
         .where('workspaceId')
         .equals(workspaceId)
         .and((row) => !row.isDeleted && row.id !== excludedId && row.name.trim().toLowerCase() === normalized)
-        .first()
+        .first())
     if (duplicate) {
         throw new Error('A Price Book with this name already exists')
     }
@@ -339,9 +340,10 @@ export function usePriceBooks(workspaceId: string | undefined, options: PriceBoo
     const online = useNetworkStatus()
     const enabled = options.enabled ?? true
     const syncRemote = options.syncRemote ?? true
-    const rows = useLiveQuery(
+    const rows = useProductRead(workspaceId, 'price-books',
         () => enabled && workspaceId
-            ? db.price_books.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray()
+            ? productRows(db.price_books, workspaceId, { isDeleted: false },
+                () => db.price_books.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray())
             : [],
         [enabled, workspaceId]
     )
@@ -363,9 +365,10 @@ export function usePriceBookItems(workspaceId: string | undefined, options: Pric
     const online = useNetworkStatus()
     const enabled = options.enabled ?? true
     const syncRemote = options.syncRemote ?? true
-    const rows = useLiveQuery(
+    const rows = useProductRead(workspaceId, 'price-items',
         () => enabled && workspaceId
-            ? db.price_book_items.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray()
+            ? productRows(db.price_book_items, workspaceId, { isDeleted: false },
+                () => db.price_book_items.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray())
             : [],
         [enabled, workspaceId]
     )
@@ -402,24 +405,27 @@ export function usePriceBookCatalogState(
     const [remoteHydrationKey, setRemoteHydrationKey] = useState<string | null>(null)
     const [hydrationError, setHydrationError] = useState<Error | null>(null)
     const [retryNonce, setRetryNonce] = useState(0)
-    const priceBooks = useLiveQuery(
+    const priceBooks = useProductRead(workspaceId, 'books',
         () => enabled && workspaceId
-            ? db.price_books.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray()
+            ? productRows(db.price_books, workspaceId, { isDeleted: false },
+                () => db.price_books.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray())
             : [],
         [enabled, workspaceId]
     )
-    const priceBookItems = useLiveQuery(
+    const priceBookItems = useProductRead(workspaceId, 'book-items',
         () => {
             if (!enabled || !workspaceId) return []
             return productIds === undefined
-                ? db.price_book_items.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray()
+                ? productRows(db.price_book_items, workspaceId, { isDeleted: false },
+                    () => db.price_book_items.where('workspaceId').equals(workspaceId).and((row) => !row.isDeleted).toArray())
                 : productIds.length === 0
                     ? []
-                    : db.price_book_items
+                    : productRows(db.price_book_items, workspaceId, { productId: productIds, isDeleted: false },
+                        () => db.price_book_items
                         .where('productId')
                         .anyOf(productIds)
                         .and((row) => row.workspaceId === workspaceId && !row.isDeleted)
-                        .toArray()
+                        .toArray())
         },
         [enabled, productIds, workspaceId]
     )
@@ -481,13 +487,14 @@ export function useProductPriceBookItems(
     const online = useNetworkStatus()
     const enabled = options.enabled ?? true
     const syncRemote = options.syncRemote ?? true
-    const rows = useLiveQuery(
+    const rows = useProductRead(workspaceId, 'prices',
         () => enabled && workspaceId && productId
-            ? db.price_book_items
+            ? productRows(db.price_book_items, workspaceId, { productId, isDeleted: false },
+                () => db.price_book_items
                 .where('[workspaceId+productId]')
                 .equals([workspaceId, productId])
                 .and((row) => !row.isDeleted)
-                .toArray()
+                .toArray())
             : [],
         [enabled, productId, workspaceId]
     )
@@ -519,13 +526,14 @@ export function useProductPriceBookItemsState(
     const [remoteHydrationKey, setRemoteHydrationKey] = useState<string | null>(null)
     const [hydrationError, setHydrationError] = useState<Error | null>(null)
     const [retryNonce, setRetryNonce] = useState(0)
-    const rows = useLiveQuery(
+    const rows = useProductRead(workspaceId, 'prices',
         () => enabled && workspaceId && productId
-            ? db.price_book_items
+            ? productRows(db.price_book_items, workspaceId, { productId, isDeleted: false },
+                () => db.price_book_items
                 .where('[workspaceId+productId]')
                 .equals([workspaceId, productId])
                 .and((row) => !row.isDeleted)
-                .toArray()
+                .toArray())
             : [],
         [enabled, productId, workspaceId]
     )
@@ -618,7 +626,7 @@ export async function createPriceBook(
 }
 
 export async function updatePriceBook(id: string, data: { name?: string; color?: string | null; saveWarn?: boolean }) {
-    const existing = await db.price_books.get(id)
+    const existing = await productRow(db.price_books, id)
     if (!existing || existing.isDeleted) {
         throw new Error('Price Book not found')
     }
@@ -678,16 +686,19 @@ export async function updatePriceBook(id: string, data: { name?: string; color?:
 }
 
 export async function hardDeletePriceBook(id: string): Promise<void> {
-    const priceBook = await db.price_books.get(id)
+    const priceBook = await productRow(db.price_books, id)
     if (!priceBook) {
         return
     }
 
     const workspaceId = priceBook.workspaceId
     const [priceBookItems, assignedPartners, scopedCommissionRules, workspaceMutations] = await Promise.all([
-        db.price_book_items.where('priceBookId').equals(id).toArray(),
-        db.business_partners.where('priceBookId').equals(id).toArray(),
-        db.product_commission_rules.where('priceBookId').equals(id).toArray(),
+        productRows(db.price_book_items, workspaceId, { priceBookId: id },
+            () => db.price_book_items.where('priceBookId').equals(id).toArray()),
+        productRows(db.business_partners, workspaceId, { priceBookId: id },
+            () => db.business_partners.where('priceBookId').equals(id).toArray()),
+        productRows(db.product_commission_rules, workspaceId, { priceBookId: id },
+            () => db.product_commission_rules.where('priceBookId').equals(id).toArray()),
         db.offline_mutations.where('workspaceId').equals(workspaceId).toArray()
     ])
     const itemIds = new Set(priceBookItems.map((item) => item.id))
@@ -759,13 +770,17 @@ export async function hardDeletePriceBook(id: string): Promise<void> {
             }
             if (assignedPartners.length > 0) {
                 await Promise.all(assignedPartners.map((partner) => (
-                    db.business_partners.update(partner.id, { priceBookId: null })
+                    localProductWorkspace(workspaceId)
+                        ? db.business_partners.put({ ...partner, priceBookId: null,
+                            version: partner.version + 1, updatedAt: new Date().toISOString() })
+                        : db.business_partners.update(partner.id, { priceBookId: null })
                 )))
             }
             if (scopedCommissionRuleIds.size > 0) {
                 await db.product_commission_rules.bulkDelete(Array.from(scopedCommissionRuleIds))
-                const recipientRows = await db.product_commission_rule_agents
-                    .where('ruleId').anyOf(Array.from(scopedCommissionRuleIds)).toArray()
+                const recipientRows = await productRows(db.product_commission_rule_agents, workspaceId, { ruleId: Array.from(scopedCommissionRuleIds) },
+                    () => db.product_commission_rule_agents
+                    .where('ruleId').anyOf(Array.from(scopedCommissionRuleIds)).toArray())
                 if (recipientRows.length > 0) {
                     await db.product_commission_rule_agents.bulkDelete(recipientRows.map((row) => row.id))
                 }
@@ -798,20 +813,21 @@ export async function replaceProductPriceBookItems(
     trace?: CrudTraceHandle
 ) {
     const normalizedInputs = normalizeItemInputs(inputs)
-    const product = await db.products.get(productId)
+    const product = await productRow(db.products, productId, workspaceId)
     if (!product || product.isDeleted || product.workspaceId !== workspaceId) {
         throw new Error('Product not found')
     }
 
-    const selectedBooks = await db.price_books.bulkGet(normalizedInputs.map((input) => input.priceBookId))
+    const selectedBooks = await productRowsById(db.price_books, normalizedInputs.map((input) => input.priceBookId), workspaceId)
     if (selectedBooks.some((book) => !book || book.isDeleted || book.workspaceId !== workspaceId)) {
         throw new Error('One or more selected Price Books are not available')
     }
 
-    const existingRows = await db.price_book_items
+    const existingRows = await productRows(db.price_book_items, workspaceId, { productId },
+        () => db.price_book_items
         .where('[workspaceId+productId]')
         .equals([workspaceId, productId])
-        .toArray()
+        .toArray())
     const existingByBookId = new Map(existingRows.map((row) => [row.priceBookId, row]))
     const inputBookIds = new Set(normalizedInputs.map((input) => input.priceBookId))
     const existingIds = new Set(existingRows.map((row) => row.id))

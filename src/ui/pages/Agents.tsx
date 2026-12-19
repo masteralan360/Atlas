@@ -10,7 +10,7 @@ import {
     deleteBusinessPartner,
     updateBusinessPartner,
     useAgents,
-    useBusinessPartners,
+    useBusinessPartnerIdentities,
     useWorkspaceUsers,
     type Agent,
     type AgentStatus,
@@ -63,7 +63,7 @@ export function Agents({ initialTab = 'agents' }: { initialTab?: 'agents' | 'typ
     const { permissionKeys } = useWorkspacePermissions()
     const { toast } = useToast()
     const [, navigate] = useLocation()
-    const partners = useBusinessPartners(user?.workspaceId, { roles: ['agent'], includeAgentRoles: true })
+    const partners = useBusinessPartnerIdentities(user?.workspaceId, { roles: ['agent'], includeAgentRoles: true })
     const agents = useAgents(user?.workspaceId)
     const customAgentTypes = useCustomAgentTypes(user?.workspaceId)
     const workspaceUsers = useWorkspaceUsers(user?.workspaceId)

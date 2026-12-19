@@ -1,6 +1,7 @@
+import { sqliteMovementPage, sqliteSummaryRows } from './productStockSqlite'
+import { localProductWorkspace, productRow, productRows, productRowsById, useProductRead } from '@/local-db/productSqlite'
 import Dexie, { type InsertType, type Table } from "dexie";
 import { useEffect } from "react";
-import { useLiveQuery } from "dexie-react-hooks";
 import { useQuery } from "@tanstack/react-query";
 import { v5 as uuidv5 } from "uuid";
 
@@ -289,10 +290,11 @@ export async function applyStockAdjustmentTransactionRemotely(
 }
 
 async function reconcileAuthoritativeInventory(remoteInventory: Inventory) {
-  const localRows = await db.inventory
+  const localRows = await productRows(db.inventory, undefined, { productId: remoteInventory.productId, storageId: remoteInventory.storageId },
+      () => db.inventory
     .where("[productId+storageId]")
     .equals([remoteInventory.productId, remoteInventory.storageId])
-    .toArray();
+    .toArray());
   const duplicateIds = localRows
     .filter((row) => (
       row.workspaceId === remoteInventory.workspaceId
@@ -582,16 +584,17 @@ export function getInventoryTransactionsInDateRange(
 
 export function useInventoryTransactions(workspaceId: string | undefined) {
   const storageAccess = useStorageAccess(workspaceId);
-  const transactions = useLiveQuery(async () => {
+  const transactions = useProductRead(workspaceId, 'movements', async () => {
     if (!workspaceId) {
       return [];
     }
 
-    const rows = await db.inventory_transactions
+    const rows = await productRows(db.inventory_transactions, workspaceId, { isDeleted: false },
+        () => db.inventory_transactions
       .where("workspaceId")
       .equals(workspaceId)
       .and((row) => !row.isDeleted)
-      .toArray();
+      .toArray());
 
     return rows.filter((row) => canAccessStorage(row.storageId, storageAccess)).sort(
       (left, right) =>
@@ -967,6 +970,7 @@ async function fetchLocalInventoryTransactionPage(
   if (!query.workspaceId || access.isReady === false) {
     return EMPTY_INVENTORY_TRANSACTION_PAGE;
   }
+  if (localProductWorkspace(query.workspaceId)) return sqliteMovementPage(query, access)
   const serviceProductIds = await getServiceProductIds(query.workspaceId);
   const offset = (Math.max(1, query.page) - 1) * Math.max(1, query.pageSize);
   const limit = Math.max(1, query.pageSize);
@@ -1025,6 +1029,7 @@ export function useInventoryTransactionsPage(
   keyParts.viewer.storageScope = access.signature;
 
   return useQuery({
+    ...(localProductWorkspace(query.workspaceId) ? { networkMode: 'always' as const } : {}),
     queryKey: queryKeys.inventoryTransactions.page(keyParts),
     queryFn: ({ signal }) => sourceMode === "remote"
       ? fetchRemoteInventoryTransactionPage(query, access, signal)
@@ -1104,7 +1109,7 @@ async function localProductSummaryPageFromTotals(
   );
   const offset = (Math.max(1, query.page) - 1) * Math.max(1, query.pageSize);
   const pageIds = productIds.slice(offset, offset + Math.max(1, query.pageSize));
-  const products = await db.products.bulkGet(pageIds);
+  const products = await productRowsById(db.products, pageIds, query.workspaceId);
   const rows = pageIds.flatMap((productId, index) => {
     const totalsForProduct = totals.get(productId);
     if (!totalsForProduct) return [];
@@ -1159,11 +1164,13 @@ export function useInventoryTransactionProductSummaryPage(
   const summaryKeyParts = { ...keyParts, sort: "productId:asc" as const };
 
   return useQuery({
+    ...(localProductWorkspace(query.workspaceId) ? { networkMode: 'always' as const } : {}),
     queryKey: queryKeys.inventoryTransactions.productSummaryPage(summaryKeyParts),
     queryFn: async ({ signal }) => {
       if (sourceMode === "remote") {
         return fetchRemoteInventoryTransactionProductSummaryPage(query, access, signal);
       }
+      if (localProductWorkspace(query.workspaceId)) return sqliteSummaryRows(query, access)
       const totals = await aggregateLocalInventoryTransactions(query, access, signal);
       return localProductSummaryPageFromTotals(totals, query);
     },
@@ -1183,11 +1190,12 @@ export async function fetchAllInventoryTransactionProductSummary(
   const online = (onlineOverride ?? isOnline(query.workspaceId))
     && !isLocalWorkspaceMode(query.workspaceId);
 
-  if (online) {
-    const firstPage = await fetchRemoteInventoryTransactionProductSummaryPage(exportQuery, access);
+  if (online || localProductWorkspace(query.workspaceId)) {
+    const readPage = online ? fetchRemoteInventoryTransactionProductSummaryPage : sqliteSummaryRows
+    const firstPage = await readPage(exportQuery, access);
     const rows = [...firstPage.rows];
     for (let page = 2; page <= firstPage.pageCount; page += 1) {
-      const result = await fetchRemoteInventoryTransactionProductSummaryPage(
+      const result = await readPage(
         { ...exportQuery, page },
         access,
       );
@@ -1203,7 +1211,7 @@ export async function fetchAllInventoryTransactionProductSummary(
   const rows: InventoryTransactionProductSummary[] = [];
   for (let offset = 0; offset < productIds.length; offset += exportPageSize) {
     const pageIds = productIds.slice(offset, offset + exportPageSize);
-    const products = await db.products.bulkGet(pageIds);
+    const products = await productRowsById(db.products, pageIds, query.workspaceId);
     for (let index = 0; index < pageIds.length; index += 1) {
       const productId = pageIds[index];
       const productTotals = totals.get(productId);
@@ -1350,9 +1358,10 @@ export async function auditInventoryTransactionIntegrity(
   const online = (options.online ?? isOnline(query.workspaceId))
     && !isLocalWorkspaceMode(query.workspaceId);
 
-  if (online) {
+  if (online || localProductWorkspace(query.workspaceId)) {
+    const readPage = online ? fetchRemoteInventoryTransactionPage : fetchLocalInventoryTransactionPage;
     const auditPageSize = INVENTORY_TRANSACTION_AUDIT_BATCH_SIZE;
-    const firstPage = await fetchRemoteInventoryTransactionPage(
+    const firstPage = await readPage(
       { ...query, page: 1, pageSize: auditPageSize },
       access,
       signal,
@@ -1364,7 +1373,7 @@ export async function auditInventoryTransactionIntegrity(
       }
       const result = page === 1
         ? firstPage
-        : await fetchRemoteInventoryTransactionPage(
+        : await readPage(
           { ...query, page, pageSize: auditPageSize },
           access,
           signal,
@@ -1444,9 +1453,9 @@ export function useInventoryTransactionProduct(
   workspaceId?: string,
   productId?: string | null,
 ) {
-  return useLiveQuery(async () => {
+  return useProductRead(workspaceId, 'movement-product', async () => {
     if (!workspaceId || !productId) return undefined;
-    const product = await db.products.get(productId);
+    const product = await productRow(db.products, productId, workspaceId);
     return product?.workspaceId === workspaceId && !product.isDeleted
       ? product
       : undefined;
@@ -1615,7 +1624,7 @@ export function useInventoryTransactionPageRelations(
     void hydrateInventoryTransactionPageRelations(workspaceId, transactions, controller.signal);
     return () => controller.abort();
   }, [idsKey, online, transactions, workspaceId]);
-  return useLiveQuery<InventoryTransactionPageRelations>(async () => {
+  return useProductRead<InventoryTransactionPageRelations>(workspaceId, 'movement-relations', async () => {
     if (transactions.length === 0) {
       return {
         products: [],
@@ -1652,30 +1661,31 @@ export function useInventoryTransactionPageRelations(
     const purchaseOrderIds = referenceIds("purchase-order");
 
     const [products, transferBatches, directSales, saleReturns, purchaseOrders, salesOrderReturnItems] = await Promise.all([
-      db.products.bulkGet(productIds),
-      db.inventory_transfer_batches.bulkGet(transferBatchIds),
-      db.sales.bulkGet(posSaleIds),
-      db.sale_returns.bulkGet(posReturnIds),
-      db.purchase_orders.bulkGet(purchaseOrderIds),
+      productRowsById(db.products, productIds, workspaceId),
+      productRowsById(db.inventory_transfer_batches, transferBatchIds, workspaceId),
+      productRowsById(db.sales, posSaleIds, workspaceId),
+      productRowsById(db.sale_returns, posReturnIds, workspaceId),
+      productRowsById(db.purchase_orders, purchaseOrderIds, workspaceId),
       salesOrderReturnIds.length > 0
-        ? db.order_return_items.where("returnId").anyOf(salesOrderReturnIds).toArray()
+        ? productRows(db.order_return_items, workspaceId, { returnId: salesOrderReturnIds },
+            () => db.order_return_items.where("returnId").anyOf(salesOrderReturnIds).toArray())
         : Promise.resolve([] as OrderReturnItem[]),
     ]);
     const storageIds = unique([
       ...transactionStorageIds,
       ...transferBatches.flatMap((batch) => batch ? [batch.sourceStorageId, batch.destinationStorageId] : []),
     ]);
-    const storages = await db.storages.bulkGet(storageIds);
+    const storages = await productRowsById(db.storages, storageIds, workspaceId);
     const returnedSaleIds = saleReturns.flatMap((saleReturn) => saleReturn?.saleId ? [saleReturn.saleId] : []);
     const additionalSales = returnedSaleIds.length > 0
-      ? await db.sales.bulkGet(returnedSaleIds)
+      ? await productRowsById(db.sales, returnedSaleIds, workspaceId)
       : [];
     const relatedSalesOrderIds = unique([
       ...salesOrderIds,
       ...salesOrderReturnItems.map((item) => item.orderId),
     ]);
     const salesOrders = relatedSalesOrderIds.length > 0
-      ? await db.sales_orders.bulkGet(relatedSalesOrderIds)
+      ? await productRowsById(db.sales_orders, relatedSalesOrderIds, workspaceId)
       : [];
 
     return {

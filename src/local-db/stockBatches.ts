@@ -1,3 +1,7 @@
+import { readOrderForOperation } from './orderSqlite'
+import { sqliteProductReservations } from './productReservationsSqlite'
+import { sqliteBatchPage } from './productStockSqlite'
+import { localProductWorkspace, productRow, productRows, useProductRead } from '@/local-db/productSqlite'
 import { needsOfflineStockOperation, runOfflineStockOperation, type OfflineStockOperation } from './offlineStockOperations'
 import { currentStockOperation, usesLocalStockExecution, type StockOperationEffect } from './offlineStockContext'
 import Dexie from 'dexie'
@@ -731,14 +735,18 @@ async function readLocalStockBatchSourceAvailability(
     const byKey = new Map<string, { inventoryQuantity: number; batches: StockBatch[]; commitments: StockBatchSourceCommitment[] }>()
     for (const position of positions) {
         const [inventoryQuantity, batches] = await Promise.all([
-            getInventoryQuantityForProductStorage(position.productId, position.storageId),
-            db.stock_batches.where('[productId+storageId]').equals([position.productId, position.storageId])
-                .filter((batch) => batch.workspaceId === workspaceId && !batch.isDeleted).toArray()
+            getInventoryQuantityForProductStorage(position.productId, position.storageId, workspaceId),
+            productRows(db.stock_batches, workspaceId, { productId: position.productId, storageId: position.storageId, isDeleted: false },
+                () => db.stock_batches.where('[productId+storageId]').equals([position.productId, position.storageId])
+                .filter((batch) => batch.workspaceId === workspaceId && !batch.isDeleted).toArray())
         ])
         byKey.set(stockPositionKey(position), { inventoryQuantity, batches, commitments: [] })
     }
     const orders: Array<Record<string, unknown>> = []
-    await db.sales_orders.where('[workspaceId+status]').equals([workspaceId, 'pending']).each((order) => {
+    if (localProductWorkspace(workspaceId)) {
+        const pending = await sqliteProductReservations(workspaceId, positions.map(p => p.productId), excludeOrderId)
+        for (const order of pending) orders.push(order as unknown as Record<string, unknown>)
+    } else await db.sales_orders.where('[workspaceId+status]').equals([workspaceId, 'pending']).each((order) => {
         if (order.isDeleted || order.id === excludeOrderId) return
         const needsPosition = order.items.some((item) => positions.some((position) =>
             item.productId === position.productId
@@ -799,7 +807,7 @@ async function readOfflineStockBatchSourceAvailability(
         }
         row = { ...row, batches: row.batches.map((batch) => ({ ...batch })) }
         if (excludeOrderId && stored.key !== stockSourceCacheKey(workspaceId, position, excludeOrderId)) {
-            const ownOrder = await db.sales_orders.get(excludeOrderId)
+            const ownOrder = await readOrderForOperation('sales_orders', excludeOrderId)
             applySourceCommitmentDelta(row, ownOrder as unknown as Record<string, unknown> | null, -1)
         }
         for (const effect of effects) {
@@ -907,7 +915,8 @@ export function useStockBatchSourceAvailability(
         .map((position) => [stockPositionKey(position), position] as const)).values()]
         .sort((left, right) => stockPositionKey(left).localeCompare(stockPositionKey(right))))
     const scopedPositions = useMemo(() => JSON.parse(signature) as Array<{ productId: string; storageId: string }>, [signature])
-    const local = !!workspaceId && (isLocalWorkspaceMode(workspaceId) || !online || !!currentStockOperation(workspaceId))
+    const sqlite = !!workspaceId && !!localProductWorkspace(workspaceId)
+    const local = !!workspaceId && !sqlite && (isLocalWorkspaceMode(workspaceId) || !online || !!currentStockOperation(workspaceId))
     const localResult = useLiveQuery(async () => {
         if (!workspaceId || !local || scopedPositions.length === 0) return { rows: [] as StockBatchSourcePositionAvailability[], error: null }
         try {
@@ -920,11 +929,12 @@ export function useStockBatchSourceAvailability(
         }
     }, [workspaceId, local, signature, excludeOrderId])
     const query = useQuery({
+        ...(sqlite ? { networkMode: 'always' as const } : {}),
         queryKey: [...queryKeys.stockReservations.sourceAvailability(workspaceId, scopedPositions, excludeOrderId, getActiveBusinessUserId() ?? undefined, getActiveBusinessUserRole() ?? undefined), `${access.signature}:${permissions?.permissionKeys.join(',') ?? ''}`],
         queryFn: ({ signal }) => fetchStockBatchSourceAvailability(workspaceId!, scopedPositions, excludeOrderId, signal),
         enabled: !!workspaceId && !local && scopedPositions.length > 0,
         staleTime: 5000,
-        refetchInterval: 15000
+        refetchInterval: sqlite ? false : 15000
     })
     return {
         ...query,
@@ -938,9 +948,10 @@ async function getProductBatchDefaults(
     productId: string,
     options?: {
         allowMissing?: boolean
+        workspaceId?: string
     }
 ) {
-    const product = await db.products.get(productId)
+    const product = await productRow(db.products, productId, options?.workspaceId)
     if (!product || product.isDeleted) {
         if (options?.allowMissing) {
             return {
@@ -962,7 +973,8 @@ async function getProductBatchDefaults(
 
 async function normalizeBatchInput(
     input: StockBatchInput,
-    existing?: Partial<StockBatch>
+    existing?: Partial<StockBatch>,
+    workspaceId = existing?.workspaceId
 ) {
     const productId = input.productId.trim()
     const storageId = input.storageId.trim()
@@ -985,7 +997,7 @@ async function normalizeBatchInput(
         throw new Error('Batch quantity must be greater than zero')
     }
 
-    const productDefaults = await getProductBatchDefaults(productId)
+    const productDefaults = await getProductBatchDefaults(productId, { workspaceId })
 
     return {
         productId,
@@ -1082,12 +1094,13 @@ export async function syncStockBatchesBestEffort(
     }
 }
 
-async function getActiveBatchesForProductStorage(productId: string, storageId: string) {
-    return db.stock_batches
+async function getActiveBatchesForProductStorage(productId: string, storageId: string, workspaceId?: string) {
+    return productRows(db.stock_batches, workspaceId, { productId, storageId, isDeleted: false },
+        () => db.stock_batches
         .where('[productId+storageId]')
         .equals([productId, storageId])
         .and((row) => !row.isDeleted)
-        .toArray()
+        .toArray())
 }
 
 type NormalizedStockBatchInput = Awaited<ReturnType<typeof normalizeBatchInput>>
@@ -1097,8 +1110,8 @@ async function validateBatchTotals(
     batch: NormalizedStockBatchInput,
     currentBatchId?: string
 ) {
-    const inventoryQuantity = await getInventoryQuantityForProductStorage(batch.productId, batch.storageId)
-    const activeBatches = await getActiveBatchesForProductStorage(batch.productId, batch.storageId)
+    const inventoryQuantity = await getInventoryQuantityForProductStorage(batch.productId, batch.storageId, workspaceId)
+    const activeBatches = await getActiveBatchesForProductStorage(batch.productId, batch.storageId, workspaceId)
 
     const duplicateBatch = activeBatches.find((row) =>
         row.id !== currentBatchId
@@ -1366,7 +1379,7 @@ async function buildStockBatchSalePlans(
 export async function getStockBatchSalePlans(
     requests: StockBatchSaleRequest[]
 ): Promise<StockBatchSalePlan[]> {
-    const workspaceId = requests[0]?.productId ? (await db.products.get(requests[0].productId))?.workspaceId : undefined
+    const workspaceId = requests[0]?.productId ? (await productRow(db.products, requests[0].productId))?.workspaceId : undefined
     if (workspaceId) {
         return getStockBatchSalePlansForWorkspace(workspaceId, requests)
     }
@@ -1396,7 +1409,7 @@ export async function getStockBatchSalePlansForWorkspace(
         return [stockPositionKey(position), position] as const
     })).values()]
     const hasQueuedStockOperations = !requireAuthoritative && await needsOfflineStockOperation(workspaceId)
-    const localPlanning = !requireAuthoritative && (isLocalWorkspaceMode(workspaceId) || usesLocalStockExecution(workspaceId)
+    const localPlanning = !!localProductWorkspace(workspaceId) || !requireAuthoritative && (isLocalWorkspaceMode(workspaceId) || usesLocalStockExecution(workspaceId)
         || !isOnline(workspaceId) || hasQueuedStockOperations)
     const sourceAvailability = localPlanning
         ? (isLocalWorkspaceMode(workspaceId)
@@ -1497,7 +1510,7 @@ export async function commitStockBatchAllocations(
         const rowsToSync: StockBatch[] = []
 
         for (const allocation of normalizedAllocations) {
-            const existing = await db.stock_batches.get(allocation.batchId)
+            const existing = await productRow(db.stock_batches, allocation.batchId, workspaceId)
             if (!existing || existing.isDeleted) {
                 throw new Error(`Batch ${allocation.batchNumber} is not available`)
             }
@@ -1616,7 +1629,7 @@ export async function restoreStockBatchAllocations(
         const appliedAllocations: StockBatchAllocation[] = []
 
         for (const allocation of normalizedAllocations) {
-            const existing = await db.stock_batches.get(allocation.batchId)
+            const existing = await productRow(db.stock_batches, allocation.batchId, workspaceId)
 
             if (existing && existing.productId === productId && existing.storageId === storageId) {
                 const updated: StockBatch = {
@@ -1662,11 +1675,12 @@ export async function restoreStockBatchAllocations(
                 continue
             }
 
-            const matchingBatchNumbers = await db.stock_batches
+            const matchingBatchNumbers = await productRows(db.stock_batches, workspaceId, { productId, storageId, batch: allocation.batchNumber },
+                () => db.stock_batches
                 .where('[productId+storageId]')
                 .equals([productId, storageId])
                 .filter((row) => row.batchNumber.trim().toLowerCase() === allocation.batchNumber.toLowerCase())
-                .toArray()
+                .toArray())
             const matchingBatchNumber = matchingBatchNumbers.find((batch) => !batch.isDeleted)
                 ?? matchingBatchNumbers[0]
 
@@ -1794,14 +1808,15 @@ export async function transferStockBatchAllocations(input: {
     }
 
     for (const allocation of allocations) {
-        const matchingTargetBatches = await db.stock_batches
+        const matchingTargetBatches = await productRows(db.stock_batches, undefined, { productId: input.productId, storageId: input.targetStorageId, batch: allocation.batchNumber },
+            () => db.stock_batches
             .where('[productId+storageId]')
             .equals([input.productId, input.targetStorageId])
             .filter((batch) =>
                 batch.batchNumber.trim().toLowerCase()
                 === allocation.batchNumber.trim().toLowerCase()
             )
-            .toArray()
+            .toArray())
         const matchingTargetBatch = matchingTargetBatches.find((batch) => !batch.isDeleted)
             ?? matchingTargetBatches[0]
 
@@ -1870,6 +1885,12 @@ export async function transferStockBatchAllocations(input: {
     })
 }
 
+function localBatchTransaction<T>(write: () => Promise<T>) {
+    return db.transaction('rw', [
+        db.stock_batches, db.products, db.inventory, db.storages, db.users, db.profiles, db.storage_member_exclusions,
+    ], write)
+}
+
 export async function createStockBatch(
     workspaceId: string,
     input: StockBatchInput,
@@ -1880,10 +1901,13 @@ export async function createStockBatch(
         skipRemoteSync?: boolean
     }
 ): Promise<StockBatch> {
+    if (localProductWorkspace(workspaceId) && !Dexie.currentTransaction) {
+        return localBatchTransaction(() => createStockBatch(workspaceId, input, options))
+    }
     if ((!options?.syncSource || options.syncSource === 'local') && await needsOfflineStockOperation(workspaceId)) return runOfflineStockOperation(workspaceId, 'batch', () => createStockBatch(workspaceId, input, options))
     const timestamp = options?.timestamp || new Date().toISOString()
     const syncSource = options?.syncSource || 'local'
-    const normalized = await normalizeBatchInput(input)
+    const normalized = await normalizeBatchInput(input, undefined, workspaceId)
     if (syncSource === 'local') {
         await assertCurrentUserCanAccessStorage(workspaceId, normalized.storageId)
     }
@@ -1908,9 +1932,12 @@ export async function createStockBatch(
 }
 
 export async function updateStockBatch(id: string, data: Partial<StockBatchInput>): Promise<StockBatch> {
-    const offlineBatch = await db.stock_batches.get(id)
+    if (localProductWorkspace() && !Dexie.currentTransaction) {
+        return localBatchTransaction(() => updateStockBatch(id, data))
+    }
+    const offlineBatch = await productRow(db.stock_batches, id)
     if (offlineBatch && await needsOfflineStockOperation(offlineBatch.workspaceId)) return runOfflineStockOperation(offlineBatch.workspaceId, 'batch', () => updateStockBatch(id, data))
-    const existing = await db.stock_batches.get(id)
+    const existing = localProductWorkspace() ? offlineBatch : await productRow(db.stock_batches, id)
     if (!existing || existing.isDeleted) {
         throw new Error('Batch not found')
     }
@@ -1947,9 +1974,12 @@ export async function updateStockBatch(id: string, data: Partial<StockBatchInput
 }
 
 export async function deleteStockBatch(id: string): Promise<void> {
-    const offlineBatch = await db.stock_batches.get(id)
+    if (localProductWorkspace() && !Dexie.currentTransaction) {
+        return localBatchTransaction(() => deleteStockBatch(id))
+    }
+    const offlineBatch = await productRow(db.stock_batches, id)
     if (offlineBatch && await needsOfflineStockOperation(offlineBatch.workspaceId)) return runOfflineStockOperation(offlineBatch.workspaceId, 'batch', () => deleteStockBatch(id))
-    const existing = await db.stock_batches.get(id)
+    const existing = localProductWorkspace() ? offlineBatch : await productRow(db.stock_batches, id)
     if (!existing || existing.isDeleted) {
         return
     }
@@ -2135,23 +2165,25 @@ export function useStockBatches(workspaceId: string | undefined, options: UseSto
     const storageId = options.storageId?.trim()
     const storageAccess = useStorageAccess(workspaceId)
 
-    const batches = useLiveQuery(
+    const batches = useProductRead(workspaceId, 'batches',
         async () => {
             if (!enabled || !workspaceId) {
                 return []
             }
 
             const rows = storageId
-                ? await db.stock_batches
+                ? await productRows(db.stock_batches, workspaceId, { storageId, isDeleted: false },
+                    () => db.stock_batches
                     .where('[workspaceId+storageId]')
                     .equals([workspaceId, storageId])
                     .and((row) => !row.isDeleted)
-                    .toArray()
-                : await db.stock_batches
+                    .toArray())
+                : await productRows(db.stock_batches, workspaceId, { isDeleted: false },
+                    () => db.stock_batches
                     .where('workspaceId')
                     .equals(workspaceId)
                     .and((row) => !row.isDeleted)
-                    .toArray()
+                    .toArray())
 
             return rows.filter((row) => canAccessStorage(row.storageId, storageAccess)).sort((left, right) => {
                 if (left.productId !== right.productId) {
@@ -2198,9 +2230,9 @@ export interface StockBatchGroupPageQuery {
     page: number
     pageSize: number
     search: string
-    /** Product names and SKUs matching the search, used by Local mode's Dexie query. */
+    /** Product names and SKUs matching the search, used by the offline cache query. */
     searchProductIds: string[]
-    /** Storage names matching the search, used by Local mode's Dexie query. */
+    /** Storage names matching the search, used by the offline cache query. */
     searchStorageIds: string[]
 }
 
@@ -2549,18 +2581,21 @@ export function useStockBatchGroupPage(
         role: getActiveBusinessUserRole(),
         storageScope: access.signature,
     }
+    const sqlite = !!localProductWorkspace(query.workspaceId)
+    const useQuerySource = sqlite || sourceMode === 'remote'
     const remoteQuery = useQuery({
+        ...(sqlite ? { networkMode: 'always' as const } : {}),
         queryKey: queryKeys.stockBatches.groupPage(query, sourceMode, viewer),
-        queryFn: ({ signal }) => fetchRemoteStockBatchGroupPage(query, access, signal),
-        enabled: enabled && sourceMode === 'remote' && Boolean(query.workspaceId) && access.isReady !== false,
+        queryFn: ({ signal }) => sqlite ? sqliteBatchPage(query, access) : fetchRemoteStockBatchGroupPage(query, access, signal),
+        enabled: enabled && useQuerySource && Boolean(query.workspaceId) && access.isReady !== false,
         placeholderData: undefined,
     })
     const localPage = useLiveQuery(
-        () => enabled && sourceMode === 'local'
+        () => enabled && !sqlite && sourceMode === 'local'
             ? fetchLocalStockBatchGroupPage(query, access)
             : Promise.resolve(undefined),
         [
-            access.signature,
+            sqlite, access.signature,
             enabled,
             query.page,
             query.pageSize,
@@ -2573,12 +2608,12 @@ export function useStockBatchGroupPage(
     )
 
     return {
-        data: sourceMode === 'remote' ? remoteQuery.data : localPage,
-        error: sourceMode === 'remote' ? remoteQuery.error : null,
-        isPending: sourceMode === 'remote'
+        data: useQuerySource ? remoteQuery.data : localPage,
+        error: useQuerySource ? remoteQuery.error : null,
+        isPending: useQuerySource
             ? remoteQuery.isPending
             : enabled && sourceMode === 'local' && localPage === undefined,
-        isFetching: sourceMode === 'remote' ? remoteQuery.isFetching : false,
+        isFetching: useQuerySource ? remoteQuery.isFetching : false,
         sourceMode,
     }
 }
@@ -2665,17 +2700,18 @@ export function useBatchAwareInventoryProducts(workspaceId: string | undefined, 
 
 export function useStockBatchesForProduct(productId: string | undefined) {
     const storageAccess = useStorageAccess(undefined)
-    const batches = useLiveQuery(
+    const batches = useProductRead(undefined, 'product-batches',
         async () => {
             if (!productId) {
                 return []
             }
 
-            const rows = await db.stock_batches
+            const rows = await productRows(db.stock_batches, undefined, { productId, isDeleted: false },
+                () => db.stock_batches
                 .where('productId')
                 .equals(productId)
                 .and((row) => !row.isDeleted)
-                .toArray()
+                .toArray())
 
             return rows
                 .filter((row) => canAccessStorage(row.storageId, storageAccess))

@@ -1,3 +1,6 @@
+import { catalogScope, productCatalogSource } from './productCatalogSqlite'
+import { sqlitePage } from './productStockSqlite'
+import { localProductWorkspace, ProductSql, productPayload, productRowsById, sqliteProductRows } from './productSqlite'
 import { useEffect, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -113,6 +116,57 @@ async function findVisibleLocalProductIds(
     }
   }
   return visibleProductIds
+}
+
+async function readSqliteDiscountPage(
+  query: DiscountPageQuery, storageAccess: StorageAccess, allowedServiceIds: ReadonlySet<string> | null,
+): Promise<DiscountPage> {
+  const { workspaceId, kind } = query
+  const sql = new ProductSql()
+  const { source, active } = productCatalogSource(workspaceId, catalogScope(storageAccess, allowedServiceIds), sql)
+  const product = kind === 'products'
+  const target = product ? 'productId' : 'categoryId'
+  const search = sql.bind(query.search.trim().toLowerCase())
+  const relation = product ? 'permitted' : `(SELECT entity_id id,json_extract(payload,'$.name') name
+    FROM local_entities WHERE ${active('categories')})`
+  const page = await sqlitePage<{payload: string; entity_id: string; targetId: string}>(workspaceId, sql,
+    `WITH ${source}, discounts AS (
+        SELECT entity_id,payload,json_extract(payload,'$.${target}') targetId,json_extract(payload,'$.updatedAt') updated
+        FROM local_entities WHERE ${active(product ? 'product_discounts' : 'category_discounts')}
+      )
+      SELECT d.* FROM discounts d ${product ? 'JOIN' : 'LEFT JOIN'} ${relation} t ON t.id=d.targetId
+      WHERE ${search}='' OR instr(lower(t.name),${search}) OR instr(lower(json_extract(d.payload,'$.discountType')),${search})
+        ${product ? `OR instr(lower(t.sku),${search}) OR t.id IN (
+          SELECT pid FROM categories WHERE cid IN (SELECT entity_id FROM local_entities
+            WHERE ${active('categories')} AND instr(lower(json_extract(payload,'$.name')),${search})))` : ''}`,
+    'updated DESC,entity_id DESC',query)
+  const ids = page.rows.map(row => row.targetId)
+  const products = product ? await productRowsById(db.products, ids, workspaceId) : []
+  const categories = product ? [] : await productRowsById(db.categories, ids, workspaceId)
+  const related = product ? [] : await sqliteProductRows(workspaceId, db.product_categories, { categoryId: ids, isDeleted: false })
+  const productIds = product ? ids : [...new Set(related.map(row => row.productId))]
+  const [inventory, assignments, candidates] = await Promise.all([
+    sqliteProductRows(workspaceId, db.inventory, { productId: productIds, isDeleted: false }),
+    getProductStorageAssignments(workspaceId, productIds),
+    product ? products : await productRowsById(db.products, productIds, workspaceId),
+  ])
+  const visible = new Map(filterProductsByStorageAccess(
+    candidates.filter((row): row is Product => !!row && !row.isDeleted
+      && (!row.isService || allowedServiceIds === null || allowedServiceIds.has(row.id))),
+    inventory,storageAccess,assignments).map(row => [row.id,row]))
+  const totals = new Map<string,number>()
+  for (const row of inventory) if (canAccessStorage(row.storageId,storageAccess)) {
+    totals.set(row.productId,(totals.get(row.productId) ?? 0) + Number(row.quantity))
+  }
+  const items = page.rows.map(({payload,entity_id,targetId},index) => {
+    const discount = productPayload<DiscountListRecord>(payload,workspaceId,entity_id)
+    const categoryIds = related.filter(r => r.categoryId === targetId && visible.has(r.productId)).map(r => r.productId)
+    const threshold = (discount as CategoryDiscount).minStockThreshold
+    return { discount, product: product ? visible.get(targetId) : undefined, category: categories[index],
+      stockTotal: product ? totals.get(targetId) ?? 0 : 0, categoryProductCount: categoryIds.length,
+      hasEligibleStock: product || threshold == null || categoryIds.some(id => (totals.get(id) ?? 0) >= threshold) }
+  })
+  return { items, totalCount:page.totalCount, coveredProductCount: product ? 0 : visible.size }
 }
 
 async function readLocalDiscountPage(
@@ -256,7 +310,9 @@ async function readAndRecordLocalDiscountPage(
   const operationId = crypto.randomUUID()
   for (const table of DISCOUNT_PAGE_TABLES) startWorkspaceDataHydration(query.workspaceId, 'local', table, operationId)
   try {
-    const page = await readLocalDiscountPage(query, storageAccess, allowedServiceIds)
+    const page = localProductWorkspace(query.workspaceId)
+      ? await readSqliteDiscountPage(query, storageAccess, allowedServiceIds)
+      : await readLocalDiscountPage(query, storageAccess, allowedServiceIds)
     const fetchedAt = new Date().toISOString()
     for (const table of DISCOUNT_PAGE_TABLES) {
       updateWorkspaceDataHydrationProgress(query.workspaceId, 'local', table, page.items.length, operationId)
@@ -402,8 +458,9 @@ export function useDiscountPage(query: DiscountPageQuery) {
   const serviceAccess = useServiceAccessIds(query.workspaceId)
   const [retry, setRetry] = useState(0)
   const localInputKey = JSON.stringify(query)
+  const sqlite = !!localProductWorkspace(query.workspaceId)
   const pendingCount = useLiveQuery(async () => {
-    if (!query.workspaceId) return 0
+    if (!query.workspaceId || sqlite) return 0
     const [products, categories] = await Promise.all([
       db.product_discounts.where('workspaceId').equals(query.workspaceId).filter((row) => row.syncStatus === 'pending' || row.syncStatus === 'conflict').count(),
       db.category_discounts.where('workspaceId').equals(query.workspaceId).filter((row) => row.syncStatus === 'pending' || row.syncStatus === 'conflict').count(),
@@ -411,7 +468,7 @@ export function useDiscountPage(query: DiscountPageQuery) {
     return products + categories
   }, [query.workspaceId])
   const isLocalWorkspace = Boolean(query.workspaceId && isLocalWorkspaceMode(query.workspaceId))
-  const pendingIsKnown = pendingCount !== undefined
+  const pendingIsKnown = sqlite || pendingCount !== undefined
   const source = isLocalWorkspace || !online || pendingCount !== 0 ? 'local' : 'remote'
   const scopeReady = storageAccess.isReady !== false
   const serviceScope = serviceAccess.ids === null ? 'admin' : [...serviceAccess.ids].sort().join('|')
@@ -422,14 +479,16 @@ export function useDiscountPage(query: DiscountPageQuery) {
     && scopeReady
   )
   const queryKey = queryKeys.discounts.page(query, user?.id, user?.role, source, permissionScope)
+  const useQuerySource = sqlite || source === 'remote'
   const remote = useQuery({
+    ...(sqlite ? { networkMode: 'always' as const } : {}),
     queryKey,
-    queryFn: ({ signal }) => fetchRemoteDiscountPage(query, signal),
-    enabled: active && source === 'remote' && pendingIsKnown,
+    queryFn: ({ signal }) => sqlite ? readAndRecordLocalDiscountPage(query,storageAccess,serviceAccess.ids) : fetchRemoteDiscountPage(query, signal),
+    enabled: active && useQuerySource && pendingIsKnown,
   })
   const localKey = JSON.stringify([localInputKey, source, permissionScope, retry])
   const local = useLiveQuery(async () => {
-    if (!active || source !== 'local') return undefined
+    if (sqlite || !active || source !== 'local') return undefined
     try {
       return {
         key: localKey,
@@ -439,22 +498,22 @@ export function useDiscountPage(query: DiscountPageQuery) {
     } catch (error) {
       return { key: localKey, data: undefined, error }
     }
-  }, [active, localKey, serviceAccess.ids, source, storageAccess])
+  }, [active, localKey, serviceAccess.ids, source, storageAccess, sqlite])
 
   useEffect(() => {
     if (pendingCount === undefined || pendingCount > 0 || source !== 'remote') return
     void queryClient.invalidateQueries({ queryKey: queryKeys.discounts.all(query.workspaceId) })
   }, [pendingCount, query.workspaceId, queryClient, source])
 
-  const data = source === 'remote' ? remote.data : local?.key === localKey ? local.data : undefined
-  const error = source === 'remote' ? remote.error : local?.key === localKey ? local.error : null
+  const data = useQuerySource ? remote.data : local?.key === localKey ? local.data : undefined
+  const error = useQuerySource ? remote.error : local?.key === localKey ? local.error : null
   return {
     data: active ? data : undefined,
     isLoading: Boolean(query.workspaceId && user?.workspaceId === query.workspaceId)
-      && (!scopeReady || !pendingIsKnown || (active && (source === 'remote' ? remote.isFetching : !local || local.key !== localKey))),
+      && (!scopeReady || !pendingIsKnown || (active && (useQuerySource ? remote.isFetching : !local || local.key !== localKey))),
     error,
     source,
     isStale: !isLocalWorkspace && source === 'local',
-    refetch: () => source === 'remote' ? remote.refetch() : setRetry((value) => value + 1),
+    refetch: () => useQuerySource ? remote.refetch() : setRetry((value) => value + 1),
   }
 }

@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -35,6 +36,8 @@ vi.mock('./hooks', () => ({
 }))
 
 let replaceProductPriceBookUomPrices: typeof import('./priceBookUomPrices').replaceProductPriceBookUomPrices
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('Price Book UoM price persistence', () => {
   beforeAll(async () => {

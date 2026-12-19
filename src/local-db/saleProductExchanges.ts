@@ -1,3 +1,4 @@
+import { firstProductRow, productRow } from '@/local-db/productSqlite'
 import { setStockOperationRpc, usesLocalStockExecution } from './offlineStockContext'
 import { needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
 import { supabase } from '@/auth/supabase'
@@ -108,18 +109,19 @@ async function restoreReturnedBatchAllocations(input: {
     timestamp: string
 }) {
     for (const allocation of input.allocations) {
-        const direct = await db.stock_batches.get(allocation.batchId)
+        const direct = await productRow(db.stock_batches, allocation.batchId)
         let target = direct && !direct.isDeleted
             && direct.productId === input.productId
             && direct.storageId === input.storageId
             ? direct
             : null
         if (!target) {
-            target = await db.stock_batches
+            target = await firstProductRow(db.stock_batches, undefined, { productId: input.productId, storageId: input.storageId, batch: allocation.batchNumber },
+                () => db.stock_batches
                 .where('[productId+storageId]')
                 .equals([input.productId, input.storageId])
                 .filter((row) => row.batchNumber.trim().toLowerCase() === allocation.batchNumber.trim().toLowerCase())
-                .first() ?? null
+                .first()) ?? null
         }
 
         if (target) {
@@ -163,7 +165,7 @@ async function consumeReplacementBatchAllocations(
     timestamp: string,
 ) {
     for (const allocation of allocations) {
-        const batch = await db.stock_batches.get(allocation.batchId)
+        const batch = await productRow(db.stock_batches, allocation.batchId, workspaceId)
         if (!batch || batch.isDeleted || batch.quantity + QUANTITY_EPSILON < allocation.quantity) {
             throw new Error(`Replacement batch ${allocation.batchNumber} is no longer available`)
         }
@@ -186,8 +188,8 @@ async function applyLocalSaleProductExchange(input: ProcessSaleProductExchangeIn
     const replacementUnitAmount = normalizeAmount(input.replacementUnitAmount, 'Replacement unit amount')
     const sale = await db.sales.get(input.saleId)
     const returnItem = await db.sale_items.get(input.returnSaleItemId)
-    const returnProduct = returnItem ? await db.products.get(returnItem.productId) : undefined
-    const replacementProduct = await db.products.get(input.replacementProductId)
+    const returnProduct = returnItem ? await productRow(db.products, returnItem.productId, input.workspaceId) : undefined
+    const replacementProduct = await productRow(db.products, input.replacementProductId, input.workspaceId)
     if (!sale || sale.workspaceId !== input.workspaceId || sale.isDeleted) throw new Error('Sale not found')
     if (sale.origin.trim().toLowerCase() !== 'pos') throw new Error('Product exchange is available only for POS sales')
     if (!returnItem || returnItem.saleId !== sale.id) throw new Error('Original sale item not found')
@@ -197,11 +199,12 @@ async function applyLocalSaleProductExchange(input: ProcessSaleProductExchangeIn
     }
     let replacementUnitPrice = replacementProduct.price
     if (returnItem.priceBookId) {
-        const priceBook = await db.price_books.get(returnItem.priceBookId)
+        const priceBook = await productRow(db.price_books, returnItem.priceBookId)
         const priceBookItem = priceBook && !priceBook.isDeleted
-            ? await db.price_book_items.where('priceBookId').equals(returnItem.priceBookId)
+            ? await firstProductRow(db.price_book_items, undefined, { priceBookId: returnItem.priceBookId, isDeleted: false, productId: input.replacementProductId },
+                () => db.price_book_items.where('priceBookId').equals(returnItem.priceBookId!)
                 .and((row) => row.productId === input.replacementProductId && !row.isDeleted)
-                .first()
+                .first())
             : undefined
         if (priceBookItem
             && priceBookItem.currency.toLowerCase() === sale.settlementCurrency.toLowerCase()) {

@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   evaluateJumlaKhaleejOrderRewards,
+  isJumlaKhaleejRewardEligible,
   validateJumlaKhaleejRewardMilestones
 } from '../supabase/functions/_shared/jumlaKhaleejOrderRewards.ts'
 
@@ -61,4 +62,31 @@ test('FreeDelivery qualifies at and above its threshold and falls away below it'
   assert.equal(evaluateJumlaKhaleejOrderRewards(rules, 100.001).deliveryFeeWaived, true)
   assert.equal(evaluateJumlaKhaleejOrderRewards(rules, 100.002).deliveryFeeWaived, true)
   assert.equal(evaluateJumlaKhaleejOrderRewards(rules, 100).deliveryFeeWaived, false)
+})
+
+test('each eligibility combination selects one rule at most once for each visitor category', () => {
+  const rules = validateJumlaKhaleejRewardMilestones([
+    { threshold: '10', node_types: ['ProgressNode'], is_regular_enabled: true, is_new_visitor_enabled: true },
+    { threshold: '20', node_types: ['ProgressNode'], is_regular_enabled: true, is_new_visitor_enabled: false },
+    { threshold: '30', node_types: ['FreeDelivery'], is_regular_enabled: false, is_new_visitor_enabled: true },
+    { threshold: '40', node_types: ['Gift'], is_regular_enabled: false, is_new_visitor_enabled: false }
+  ])
+  assert.equal(rules.error, null)
+  const regular = rules.milestones.filter((rule) => isJumlaKhaleejRewardEligible(rule, false))
+  const visitor = rules.milestones.filter((rule) => isJumlaKhaleejRewardEligible(rule, true))
+  assert.deepEqual(regular.map((rule) => rule.threshold), ['10', '20'])
+  assert.deepEqual(visitor.map((rule) => rule.threshold), ['10', '30'])
+  assert.equal(evaluateJumlaKhaleejOrderRewards(regular, 40).deliveryFeeWaived, false)
+  assert.equal(evaluateJumlaKhaleejOrderRewards(visitor, 30).deliveryFeeWaived, true)
+  assert.equal(evaluateJumlaKhaleejOrderRewards(visitor, 29.999).deliveryFeeWaived, false)
+})
+
+test('legacy rules remain regular and invalid eligibility is rejected', () => {
+  const result = validateJumlaKhaleejRewardMilestones([{ threshold: '10', node_type: 'FreeDelivery' }])
+  assert.equal(result.error, null)
+  assert.equal(isJumlaKhaleejRewardEligible(result.milestones[0], false), true)
+  assert.equal(isJumlaKhaleejRewardEligible(result.milestones[0], true), false)
+  assert.match(validateJumlaKhaleejRewardMilestones([
+    { threshold: '10', node_type: 'FreeDelivery', is_new_visitor_enabled: 'true' }
+  ]).error ?? '', /eligibility/)
 })

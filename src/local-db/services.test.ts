@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -54,6 +55,8 @@ function installBrowserGlobals() {
         Object.defineProperty(globalThis, name, { configurable: true, value: class {} })
     }
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('service catalog items', () => {
     beforeAll(async () => {

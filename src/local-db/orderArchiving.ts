@@ -1,3 +1,4 @@
+import Dexie from 'dexie'
 import { isOrderArchiveEligible, type OrderArchiveKind } from '@/lib/orderArchiving'
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
 import { isRetriableWebRequestError, normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
@@ -5,6 +6,7 @@ import { isOnline } from '@/lib/network'
 import { getWorkspaceDataMode, isLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { isCrudDebuggerEnabled, runCrudOperation, type CrudTraceHandle } from '@/dev/crud-debugger/trace'
 import { db } from './database'
+import { localOrderWorkspace, readOrderForOperation, runLocalOrderTransaction } from './orderSqlite'
 import { addToOfflineMutations } from './offlineMutations'
 import { invalidateOrdersList } from '@/query/invalidateOrdersList'
 import type { PurchaseOrder, SalesOrder } from './models'
@@ -12,14 +14,17 @@ import type { PurchaseOrder, SalesOrder } from './models'
 type OrderTableName = 'sales_orders' | 'purchase_orders'
 
 /** Change only the archive flag; the database independently checks eligibility and the one-field update. */
-async function setOrderArchivedInternal(orderId: string, kind: OrderArchiveKind, isArchived: boolean, trace?: CrudTraceHandle) {
+async function setOrderArchivedInternal(orderId: string, kind: OrderArchiveKind, isArchived: boolean, trace?: CrudTraceHandle): Promise<SalesOrder | PurchaseOrder> {
     const tableName: OrderTableName = kind === 'sales' ? 'sales_orders' : 'purchase_orders'
     const table = (db as unknown as Record<OrderTableName, any>)[tableName]
     const existing = await (trace
-        ? trace.measure('crudDebugger.stages.salesOrderLocalRead', 'data', () => table.get(orderId), 'crudDebugger.details.dexiePersistence')
-        : table.get(orderId)) as SalesOrder | PurchaseOrder | undefined
+        ? trace.measure('crudDebugger.stages.salesOrderLocalRead', 'data', () => readOrderForOperation(tableName, orderId), 'crudDebugger.details.dexiePersistence')
+        : readOrderForOperation(tableName, orderId)) as SalesOrder | PurchaseOrder | undefined
     if (!existing || existing.isDeleted) {
         throw new Error('order_archive_not_found')
+    }
+    if (localOrderWorkspace(existing.workspaceId) && !Dexie.currentTransaction) {
+        return runLocalOrderTransaction(existing.workspaceId, () => setOrderArchivedInternal(orderId, kind, isArchived, trace))
     }
     trace?.setEntityId(existing.id)
     trace?.setWorkspaceMode(getWorkspaceDataMode(existing.workspaceId))
@@ -111,12 +116,12 @@ async function setOrderArchivedInternal(orderId: string, kind: OrderArchiveKind,
         return queuedOrder
     }
 
-    // Local mode persists the flag through the existing Dexie / SQLite mirror only.
+    const updated = { ...existing, isArchived, version: existing.version + 1, updatedAt: new Date().toISOString() }
     await (trace
-        ? trace.measure('crudDebugger.stages.salesOrderLocalWrite', 'persistence', () => table.update(orderId, { isArchived }), 'crudDebugger.details.dexiePersistence')
-        : table.update(orderId, { isArchived }))
+        ? trace.measure('crudDebugger.stages.salesOrderLocalWrite', 'persistence', () => table.put(updated), 'crudDebugger.details.dexiePersistence')
+        : table.put(updated))
     invalidateOrdersList(existing.workspaceId, kind)
-    return { ...existing, isArchived }
+    return updated
 }
 
 export function setOrderArchived(orderId: string, kind: OrderArchiveKind, isArchived: boolean) {

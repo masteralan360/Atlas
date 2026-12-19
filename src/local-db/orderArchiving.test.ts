@@ -71,6 +71,11 @@ const modes = vi.hoisted(() => ({ isLocalWorkspaceMode: vi.fn(() => false) }))
 const queue = vi.hoisted(() => ({ add: vi.fn(async () => undefined) }))
 
 vi.mock('./database', () => ({ db: dbMock }))
+vi.mock('./orderSqlite', () => ({
+    localOrderWorkspace: () => undefined,
+    readOrderForOperation: (table: 'sales_orders' | 'purchase_orders') => dbMock[table].get(),
+    runLocalOrderTransaction: (_workspace: string, task: () => Promise<unknown>) => task()
+}))
 vi.mock('./offlineMutations', () => ({ addToOfflineMutations: queue.add }))
 vi.mock('@/lib/network', () => ({ isOnline: network.isOnline }))
 vi.mock('@/workspace/workspaceMode', () => ({ isLocalWorkspaceMode: modes.isLocalWorkspaceMode }))
@@ -227,6 +232,8 @@ describe('order archiving persistence', () => {
         await expect(setOrderArchived(existing.id, 'sales', true)).resolves.toMatchObject({ isArchived: true })
 
         expect(remote.from).not.toHaveBeenCalled()
-        expect(dbMock.sales_orders.update).toHaveBeenCalledExactlyOnceWith(existing.id, { isArchived: true })
+        expect(dbMock.sales_orders.put).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ id: existing.id, isArchived: true, version: existing.version + 1 })
+        )
     })
 })

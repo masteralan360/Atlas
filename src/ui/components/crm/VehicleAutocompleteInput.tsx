@@ -9,6 +9,8 @@ import { cn } from "@/lib/utils";
 import { Input } from "@/ui/components/input";
 import { AutocompletePopover } from "@/ui/components/AutocompletePopover";
 import { useDebouncedAutocompleteSearch } from "@/ui/components/useDebouncedAutocompleteSearch";
+import { useLocalAutocompleteSearch } from "@/ui/components/useLocalAutocompleteSearch";
+import { isStrictLocalWorkspaceMode } from "@/workspace/workspaceMode";
 
 interface VehicleAutocompleteInputProps {
   value: string;
@@ -65,11 +67,16 @@ export function VehicleAutocompleteInput({
       excludeVehicleIds: normalizedExcludedIds,
     })
   ), [normalizedExcludedIds, normalizedStatuses, workspaceId]);
-  const search = useDebouncedAutocompleteSearch(
+  const local = isStrictLocalWorkspaceMode(workspaceId);
+  const searchEnabled = isFocused && !justSelected && Boolean(workspaceId);
+  const remoteSearch = useDebouncedAutocompleteSearch(
     query,
-    isFocused && !justSelected && Boolean(workspaceId),
+    !local && searchEnabled,
     searchVehicles,
   );
+  const localSearch = useLocalAutocompleteSearch(workspaceId, 'vehicles', query, local && searchEnabled,
+    [normalizedStatuses, normalizedExcludedIds], searchVehicles);
+  const search = local ? localSearch : remoteSearch;
   const isSearchLoading = search.isLoading;
   const filtered = useMemo(() => search.items.slice(0, 8), [search.items]);
   const showDropdown = isFocused && !justSelected && Boolean(workspaceId) && (

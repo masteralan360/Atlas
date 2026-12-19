@@ -1,3 +1,6 @@
+import type { Table } from 'dexie'
+import { firstProductRow, localProductWorkspace, sqliteProductRows, productRow, productRows, ProductSql, productSource, selectProductSql } from '@/local-db/productSqlite'
+import { readSqliteMemberRole } from './autocompleteSqlite'
 import { usesLocalStockExecution } from './offlineStockContext'
 import { useEffect, useState } from 'react'
 
@@ -112,6 +115,10 @@ function normalizeLocalCategory(row: LocalServiceAccessCategory): ServiceAccessC
 }
 
 async function getLocalMemberRole(workspaceId: string, userId: string) {
+  if (localProductWorkspace(workspaceId)) {
+    const persistedRole = await readSqliteMemberRole(workspaceId, userId)
+    return persistedRole === getActiveBusinessUserRole(workspaceId) ? persistedRole : null
+  }
   const [user, profile] = await Promise.all([db.users.get(userId), db.profiles.get(userId)])
   const userBelongs = user?.workspaceId === workspaceId && !user.isDeleted
   const profileBelongs = profile?.workspaceId === workspaceId
@@ -139,10 +146,33 @@ async function readLocalAccessibleServiceIds(workspaceId: string): Promise<Reado
   if (!role) return new Set<string>()
   if (role === 'admin') return null
 
+  if (localProductWorkspace(workspaceId)) {
+    const sql = new ProductSql()
+    const active = (table: string) => `(SELECT entity_id,payload FROM ${productSource(table, workspaceId, sql)}
+      WHERE json_extract(payload,'$.workspaceId')=${sql.bind(workspaceId)}
+      AND coalesce(json_extract(payload,'$.isDeleted'),0)=0)`
+    const products = active('products')
+    const assignments = active('service_access_category_services')
+    const memberships = active('service_access_category_members')
+    const user = sql.bind(userId)
+    const rows = await selectProductSql<{ id: string }>(workspaceId, `
+      SELECT p.entity_id id FROM ${products} p WHERE json_extract(p.payload,'$.isService')=1 AND
+      (NOT EXISTS (SELECT 1 FROM ${assignments} a WHERE json_extract(a.payload,'$.serviceId')=p.entity_id)
+       OR EXISTS (SELECT 1 FROM ${assignments} a JOIN ${memberships} m
+         ON json_extract(m.payload,'$.categoryId')=json_extract(a.payload,'$.categoryId')
+         WHERE json_extract(a.payload,'$.serviceId')=p.entity_id AND json_extract(m.payload,'$.userId')=${user}))`, sql.values)
+    return new Set(rows.map(row => row.id))
+  }
+
   const [services, memberships, assignments] = await Promise.all([
-    db.products.where('workspaceId').equals(workspaceId).filter((product) => product.isService === true && !product.isDeleted).toArray(),
-    db.service_access_category_members.where('[workspaceId+userId]').equals([workspaceId, userId]).toArray(),
-    db.service_access_category_services.where('workspaceId').equals(workspaceId).toArray(),
+    productRows(db.products, workspaceId, { isDeleted: false, isService: true },
+        () => db.products.where('workspaceId').equals(workspaceId).filter((product) => product.isService === true && !product.isDeleted).toArray()),
+    localProductWorkspace(workspaceId)
+      ? sqliteProductRows(workspaceId, db.service_access_category_members, { userId, isDeleted: false })
+      : db.service_access_category_members.where('[workspaceId+userId]').equals([workspaceId, userId]).toArray(),
+    localProductWorkspace(workspaceId)
+      ? sqliteProductRows(workspaceId, db.service_access_category_services, { isDeleted: false })
+      : db.service_access_category_services.where('workspaceId').equals(workspaceId).toArray(),
   ])
 
   const memberCategoryIds = new Set(memberships
@@ -360,9 +390,31 @@ export function useServiceAccessIds(workspaceId?: string, enabled = true) {
     : { ids: new Set<string>(), isReady: false, status: 'loading' as const }
 }
 
+// These links use hard deletes. The mutation adapter obtains the deleted
+// payload from its mirror. Restore the scoped rows first in the same transaction
+// so a missing mirror entry cannot leave a stale grant in SQLite.
+async function deleteAccessRows<T extends { id: string }>(
+  workspaceId: string,
+  table: Pick<Table<T, string>, 'name' | 'get' | 'bulkGet'> & {
+    bulkPut(rows: NoInfer<T>[]): PromiseLike<unknown>
+    bulkDelete(ids: string[]): PromiseLike<unknown>
+  },
+  filters: Record<string, string>,
+  cached: () => Promise<unknown>,
+) {
+  if (!localProductWorkspace(workspaceId)) return cached()
+  const rows = await sqliteProductRows(workspaceId, table, filters)
+  if (!rows.length) return
+  await table.bulkPut(rows)
+  await table.bulkDelete(rows.map(row => row.id))
+}
+
 export async function listServiceAccessCategories(workspaceId: string): Promise<ServiceAccessCategorySummary[]> {
   if (usesLocalStockExecution(workspaceId)) {
-    const rows = await db.service_access_categories.where('workspaceId').equals(workspaceId).sortBy('nameKey')
+    const rows = localProductWorkspace(workspaceId)
+      ? (await sqliteProductRows(workspaceId, db.service_access_categories, { isDeleted: false }))
+        .sort((a, b) => a.nameKey.localeCompare(b.nameKey) || a.id.localeCompare(b.id))
+      : await db.service_access_categories.where('workspaceId').equals(workspaceId).sortBy('nameKey')
     return rows.map(normalizeLocalCategory)
   }
 
@@ -385,7 +437,8 @@ export async function listServiceAccessCategories(workspaceId: string): Promise<
 
 export async function listServiceAccessCategoryMembers(workspaceId: string): Promise<ServiceAccessCategoryMemberAssignment[]> {
   if (usesLocalStockExecution(workspaceId)) {
-    const rows = await db.service_access_category_members.where('workspaceId').equals(workspaceId).toArray()
+    const rows = await productRows(db.service_access_category_members, workspaceId, { isDeleted: false },
+      () => db.service_access_category_members.where('workspaceId').equals(workspaceId).toArray())
     return rows.map(({ categoryId, userId }) => ({ categoryId, userId }))
   }
 
@@ -434,7 +487,8 @@ export async function createServiceAccessCategory(workspaceId: string, name: str
     const trimmedName = name.trim()
     const nameKey = normalizeCategoryName(trimmedName)
     await db.transaction('rw', db.service_access_categories, async () => {
-      const existing = await db.service_access_categories.where('[workspaceId+nameKey]').equals([workspaceId, nameKey]).first()
+      const existing = await firstProductRow(db.service_access_categories, workspaceId, { nameKey, isDeleted: false },
+        () => db.service_access_categories.where('[workspaceId+nameKey]').equals([workspaceId, nameKey]).first())
       if (existing) throw new Error('A service access category with this name already exists.')
       await db.service_access_categories.add(makeLocalEntity(workspaceId, { name: trimmedName, nameKey }))
     })
@@ -458,11 +512,14 @@ export async function renameServiceAccessCategory(workspaceId: string, categoryI
     const trimmedName = name.trim()
     const nameKey = normalizeCategoryName(trimmedName)
     await db.transaction('rw', db.service_access_categories, async () => {
-      const category = await db.service_access_categories.get(categoryId)
+      const category = await productRow(db.service_access_categories, categoryId, workspaceId)
       if (!category || category.workspaceId !== workspaceId) throw new Error('The service access category is unavailable.')
-      const duplicate = await db.service_access_categories.where('[workspaceId+nameKey]').equals([workspaceId, nameKey]).first()
+      const duplicate = await firstProductRow(db.service_access_categories, workspaceId, { nameKey, isDeleted: false },
+        () => db.service_access_categories.where('[workspaceId+nameKey]').equals([workspaceId, nameKey]).first())
       if (duplicate && duplicate.id !== categoryId) throw new Error('A service access category with this name already exists.')
-      await db.service_access_categories.update(categoryId, { name: trimmedName, nameKey, updatedAt: new Date().toISOString() })
+      const changes = { name: trimmedName, nameKey, updatedAt: new Date().toISOString() }
+      if (localProductWorkspace(workspaceId)) await db.service_access_categories.put({ ...category, ...changes })
+      else await db.service_access_categories.update(categoryId, changes)
     })
     invalidateServiceAccessCache(workspaceId)
     return
@@ -483,13 +540,16 @@ export async function deleteServiceAccessCategory(workspaceId: string, categoryI
   if (usesLocalStockExecution(workspaceId)) {
     await assertLocalWorkspaceAdmin(workspaceId)
     await db.transaction('rw', db.service_access_categories, db.service_access_category_members, db.service_access_category_services, async () => {
-      const category = await db.service_access_categories.get(categoryId)
+      const category = await productRow(db.service_access_categories, categoryId, workspaceId)
       if (!category || category.workspaceId !== workspaceId) return
       await Promise.all([
-        db.service_access_category_members.where('[workspaceId+categoryId]').equals([workspaceId, categoryId]).delete(),
-        db.service_access_category_services.where('[workspaceId+categoryId]').equals([workspaceId, categoryId]).delete(),
+        deleteAccessRows(workspaceId, db.service_access_category_members, { categoryId },
+          () => db.service_access_category_members.where('[workspaceId+categoryId]').equals([workspaceId, categoryId]).delete()),
+        deleteAccessRows(workspaceId, db.service_access_category_services, { categoryId },
+          () => db.service_access_category_services.where('[workspaceId+categoryId]').equals([workspaceId, categoryId]).delete()),
       ])
-      await db.service_access_categories.delete(categoryId)
+      await deleteAccessRows(workspaceId, db.service_access_categories, { id: categoryId },
+        () => db.service_access_categories.delete(categoryId))
     })
     invalidateServiceAccessCache(workspaceId)
     return
@@ -513,7 +573,7 @@ export async function setServiceAccessCategoryMembers(categoryId: string, userId
     await assertLocalWorkspaceAdmin(workspaceId)
     const uniqueUserIds = [...new Set(userIds)]
     await db.transaction('rw', db.service_access_categories, db.service_access_category_members, db.users, db.profiles, async () => {
-      const category = await db.service_access_categories.get(categoryId)
+      const category = await productRow(db.service_access_categories, categoryId, workspaceId)
       if (!category || category.workspaceId !== workspaceId) throw new Error('The service access category is unavailable.')
       const [users, profiles] = await Promise.all([
         db.users.where('workspaceId').equals(workspaceId).toArray(),
@@ -527,7 +587,8 @@ export async function setServiceAccessCategoryMembers(categoryId: string, userId
       if (uniqueUserIds.some((userId) => !validMemberIds.has(userId))) {
         throw new Error('A selected member is no longer part of this workspace.')
       }
-      await db.service_access_category_members.where('[workspaceId+categoryId]').equals([workspaceId, categoryId]).delete()
+      await deleteAccessRows(workspaceId, db.service_access_category_members, { categoryId },
+          () => db.service_access_category_members.where('[workspaceId+categoryId]').equals([workspaceId, categoryId]).delete())
       if (uniqueUserIds.length) {
         const now = new Date().toISOString()
         await db.service_access_category_members.bulkAdd(uniqueUserIds.map((userId) => ({
@@ -560,12 +621,12 @@ export async function setServiceAccessCategoryMembers(categoryId: string, userId
 }
 
 export async function getServiceAccessSettings(serviceId: string): Promise<ServiceAccessSettings> {
-  const service = await db.products.get(serviceId)
+  const service = await productRow(db.products, serviceId)
+  if (!service && localProductWorkspace()) throw new Error('The service is unavailable.')
   if (service && isLocalWorkspaceMode(service.workspaceId)) {
-    const rows = await db.service_access_category_services
-      .where('[workspaceId+serviceId]')
-      .equals([service.workspaceId, serviceId])
-      .toArray()
+    const rows = await productRows(db.service_access_category_services, service.workspaceId,
+      { serviceId, isDeleted: false }, () => db.service_access_category_services
+        .where('[workspaceId+serviceId]').equals([service.workspaceId, serviceId]).toArray())
     return {
       categoryIds: [...new Set(rows.map((row) => row.categoryId))],
     }
@@ -586,21 +647,23 @@ export async function getServiceAccessSettings(serviceId: string): Promise<Servi
 }
 
 export async function setServiceAccessCategories(serviceId: string, categoryIds: string[]) {
-  const service = await db.products.get(serviceId)
+  const service = await productRow(db.products, serviceId)
+  if (!service && localProductWorkspace()) throw new Error('The service is unavailable.')
   if (service && isLocalWorkspaceMode(service.workspaceId)) {
     const workspaceId = service.workspaceId
     await assertLocalWorkspaceAdmin(workspaceId)
     const uniqueCategoryIds = [...new Set(categoryIds)]
     await db.transaction('rw', db.products, db.service_access_categories, db.service_access_category_services, async () => {
-      const currentService = await db.products.get(serviceId)
+      const currentService = await productRow(db.products, serviceId, workspaceId)
       if (!currentService || currentService.workspaceId !== workspaceId || currentService.isService !== true || currentService.isDeleted) {
         throw new Error('The service is unavailable.')
       }
-      const categories = await Promise.all(uniqueCategoryIds.map((categoryId) => db.service_access_categories.get(categoryId)))
+      const categories = await Promise.all(uniqueCategoryIds.map((categoryId) => productRow(db.service_access_categories, categoryId, workspaceId)))
       if (categories.some((category) => !category || category.workspaceId !== workspaceId)) {
         throw new Error('A selected access category is unavailable in this workspace.')
       }
-      await db.service_access_category_services.where('[workspaceId+serviceId]').equals([workspaceId, serviceId]).delete()
+      await deleteAccessRows(workspaceId, db.service_access_category_services, { serviceId },
+          () => db.service_access_category_services.where('[workspaceId+serviceId]').equals([workspaceId, serviceId]).delete())
       if (uniqueCategoryIds.length) {
         const now = new Date().toISOString()
         await db.service_access_category_services.bulkAdd(uniqueCategoryIds.map((categoryId) => ({

@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -189,6 +190,8 @@ function receivedPurchaseOrderInput(
         createdBy: null
     }
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('Price Book order pricing', () => {
     beforeAll(async () => {

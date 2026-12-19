@@ -9,6 +9,8 @@ import { generateId, toSnakeCase } from "@/lib/utils";
 import { isLocalWorkspaceMode } from "@/workspace/workspaceMode";
 
 import { db } from "./database";
+import { localProductWorkspace, productRow, productRows } from './productSqlite'
+import type { PartnerLocalWrites } from './partnerLocalWrites'
 import { addToOfflineMutations, fetchTableFromSupabase } from "./hooks";
 import type {
   Agent,
@@ -204,6 +206,7 @@ export function useFleetAssignments(workspaceId?: string) {
 export async function createFleetVehicle(
   workspaceId: string,
   input: SaveFleetVehicleInput,
+  writes?: PartnerLocalWrites,
 ) {
   const plateNumber = input.plateNumber.trim().toUpperCase();
   const model = input.model.trim();
@@ -211,7 +214,9 @@ export async function createFleetVehicle(
     throw new Error("Plate number and model are required");
   }
 
-  const duplicate = await db.fleet_vehicles
+  const duplicate = localProductWorkspace(workspaceId)
+    ? (await productRows(db.fleet_vehicles, workspaceId, { normalizedPlate: plateNumber, isDeleted: false }, () => Promise.resolve([])))[0]
+    : await db.fleet_vehicles
     .where("workspaceId")
     .equals(workspaceId)
     .and(
@@ -243,7 +248,8 @@ export async function createFleetVehicle(
     ...getSyncMetadata(workspaceId, now),
   };
 
-  await db.fleet_vehicles.put(vehicle);
+  if (writes) writes.put(db.fleet_vehicles, vehicle)
+  else await db.fleet_vehicles.put(vehicle);
   await syncUpsert(VEHICLES_TABLE, vehicle);
   return vehicle;
 }
@@ -328,10 +334,11 @@ export async function deleteFleetVehicle(vehicleId: string) {
 export async function createFleetAssignment(
   workspaceId: string,
   input: CreateFleetAssignmentInput,
+  writes?: PartnerLocalWrites,
 ) {
   const [vehicle, agent] = await Promise.all([
-    db.fleet_vehicles.get(input.vehicleId),
-    db.agents.get(input.agentId),
+    writes ? writes.get(db.fleet_vehicles, input.vehicleId) : productRow(db.fleet_vehicles, input.vehicleId, workspaceId),
+    writes ? writes.get(db.agents, input.agentId) : productRow(db.agents, input.agentId, workspaceId),
   ]);
   if (!vehicle || vehicle.isDeleted || vehicle.workspaceId !== workspaceId) {
     throw new Error("Vehicle not found");
@@ -340,7 +347,9 @@ export async function createFleetAssignment(
     throw new Error("Agent not found");
   }
 
-  const activeAssignments = await db.fleet_vehicle_assignments
+  const activeAssignments = localProductWorkspace(workspaceId)
+    ? await productRows(db.fleet_vehicle_assignments, workspaceId, { status: 'active', isDeleted: false }, () => Promise.resolve([]))
+    : await db.fleet_vehicle_assignments
     .where("[workspaceId+status]")
     .equals([workspaceId, "active"])
     .and((row) => !row.isDeleted)
@@ -370,13 +379,15 @@ export async function createFleetAssignment(
     ...getSyncMetadata(workspaceId, now),
   };
 
-  await db.fleet_vehicle_assignments.put(assignment);
+  if (writes) writes.put(db.fleet_vehicle_assignments, assignment)
+  else await db.fleet_vehicle_assignments.put(assignment);
   await syncUpsert(ASSIGNMENTS_TABLE, assignment);
   return assignment;
 }
 
-export async function endFleetAssignment(assignmentId: string) {
-  const existing = await db.fleet_vehicle_assignments.get(assignmentId);
+export async function endFleetAssignment(assignmentId: string, workspaceId?: string, writes?: PartnerLocalWrites) {
+  const existing = writes ? await writes.get(db.fleet_vehicle_assignments, assignmentId)
+    : await productRow(db.fleet_vehicle_assignments, assignmentId, workspaceId);
   if (!existing || existing.isDeleted || existing.status === "ended") {
     return;
   }
@@ -390,14 +401,15 @@ export async function endFleetAssignment(assignmentId: string) {
     version: existing.version + 1,
     ...getSyncMetadata(existing.workspaceId, now),
   };
-  await db.fleet_vehicle_assignments.put(ended);
+  if (writes) writes.put(db.fleet_vehicle_assignments, ended)
+  else await db.fleet_vehicle_assignments.put(ended);
   await syncUpsert(ASSIGNMENTS_TABLE, ended);
   return ended;
 }
 
-export async function ensureDriverFleetAssignment(agent: Agent) {
+export async function ensureDriverFleetAssignment(agent: Agent, writes?: PartnerLocalWrites) {
   if (agent.status !== "active") {
-    await endActiveFleetAssignmentsForAgent(agent.id);
+    await endActiveFleetAssignmentsForAgent(agent.id, agent.workspaceId, writes);
     return;
   }
 
@@ -409,7 +421,10 @@ export async function ensureDriverFleetAssignment(agent: Agent) {
     return;
   }
 
-  const activeAssignment = await db.fleet_vehicle_assignments
+  const activeAssignment = localProductWorkspace(agent.workspaceId)
+    ? (await productRows(db.fleet_vehicle_assignments, agent.workspaceId,
+      { agentId: agent.id, status: 'active', isDeleted: false }, () => Promise.resolve([])))[0]
+    : await db.fleet_vehicle_assignments
     .where("[workspaceId+agentId]")
     .equals([agent.workspaceId, agent.id])
     .and((row) => !row.isDeleted && row.status === "active")
@@ -419,7 +434,10 @@ export async function ensureDriverFleetAssignment(agent: Agent) {
   }
 
   const normalizedPlate = agent.plateNumber.trim().toUpperCase();
-  let vehicle = await db.fleet_vehicles
+  let vehicle = localProductWorkspace(agent.workspaceId)
+    ? (await productRows(db.fleet_vehicles, agent.workspaceId,
+      { normalizedPlate, isDeleted: false }, () => Promise.resolve([])))[0]
+    : await db.fleet_vehicles
     .where("workspaceId")
     .equals(agent.workspaceId)
     .and(
@@ -434,23 +452,26 @@ export async function ensureDriverFleetAssignment(agent: Agent) {
       model: agent.carModel,
       status: "active",
       notes: "Created from the driver profile",
-    });
+    }, writes);
   }
 
   return createFleetAssignment(agent.workspaceId, {
     vehicleId: vehicle.id,
     agentId: agent.id,
     notes: "Created from the driver profile",
-  });
+  }, writes);
 }
 
-export async function endActiveFleetAssignmentsForAgent(agentId: string) {
-  const assignments = await db.fleet_vehicle_assignments
+export async function endActiveFleetAssignmentsForAgent(agentId: string, workspaceId?: string, writes?: PartnerLocalWrites) {
+  const assignments = workspaceId && localProductWorkspace(workspaceId)
+    ? await productRows(db.fleet_vehicle_assignments, workspaceId,
+      { agentId, status: 'active', isDeleted: false }, () => Promise.resolve([]))
+    : await db.fleet_vehicle_assignments
     .where("agentId")
     .equals(agentId)
     .and((row) => !row.isDeleted && row.status === "active")
     .toArray();
   await Promise.all(
-    assignments.map((assignment) => endFleetAssignment(assignment.id)),
+    assignments.map((assignment) => endFleetAssignment(assignment.id, workspaceId, writes)),
   );
 }

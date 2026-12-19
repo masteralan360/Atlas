@@ -2,6 +2,7 @@ import { createAdminClient } from '../_shared/supabase.ts'
 import { errorResponse, jsonResponse } from '../_shared/http.ts'
 import {
     evaluateJumlaKhaleejOrderRewards,
+    isJumlaKhaleejRewardEligible,
     type JumlaKhaleejRewardMilestone
 } from '../_shared/jumlaKhaleejOrderRewards.ts'
 import {
@@ -22,6 +23,7 @@ Deno.serve(async (req) => {
 
     try {
         const url = new URL(req.url)
+        const isNewVisitor = url.searchParams.get('new_visitor') === 'true'
         const mode = parseWebsiteStorefrontMode(url.searchParams.get('mode'))
         if (!mode) return errorResponse('A valid storefront mode is required')
 
@@ -43,13 +45,13 @@ Deno.serve(async (req) => {
 
         const { data: rows, error: milestonesError } = await adminClient
             .from('storefront_order_reward_milestones')
-            .select('id, threshold, node_type, node_types')
+            .select('id, threshold, node_type, node_types, is_regular_enabled, is_new_visitor_enabled')
             .eq('rule_set_id', ruleSet.id)
             .order('threshold', { ascending: true })
 
         if (milestonesError) return errorResponse(milestonesError.message, 500)
 
-        const milestones: JumlaKhaleejRewardMilestone[] = (rows ?? []).map((row) => ({
+        const milestones: JumlaKhaleejRewardMilestone[] = (rows ?? []).filter((row) => isJumlaKhaleejRewardEligible(row, isNewVisitor)).map((row) => ({
             id: String(row.id),
             threshold: String(row.threshold),
             node_type: row.node_type as JumlaKhaleejRewardMilestone['node_type'],

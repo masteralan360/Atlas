@@ -8,6 +8,8 @@ import { runSupabaseAction } from "@/lib/supabaseRequest";
 import { isOnline } from "@/lib/network";
 import { generateId, toCamelCase, toSnakeCase } from "@/lib/utils";
 import { isLocalWorkspaceMode } from "@/workspace/workspaceMode";
+import { localProductWorkspace } from './productSqlite'
+import { readSqliteVehicleSuggestions } from './autocompleteSqlite'
 
 import { db } from "./database";
 import { toLiveCollection } from "./liveCollection";
@@ -268,6 +270,9 @@ export async function searchRentalVehicleAutocompleteSuggestions(
   if (!workspaceId || normalizedSearch.length < 2) return [];
 
   const excludedIds = [...new Set((options.excludeVehicleIds ?? []).filter(Boolean))];
+  if (localProductWorkspace(workspaceId)) {
+    return readSqliteVehicleSuggestions(workspaceId, normalizedSearch, { ...options, excludeVehicleIds: excludedIds })
+  }
   if (isOnline(workspaceId) && shouldUseCloudRentalData(workspaceId)) {
     const client = getSupabaseClientForTable(VEHICLES_TABLE);
     const response = await runSupabaseAction("carRental.vehicleAutocompleteSearch", () =>

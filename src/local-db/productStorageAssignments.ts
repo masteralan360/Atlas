@@ -1,4 +1,4 @@
-import { useLiveQuery } from 'dexie-react-hooks'
+import { productRow, productRows, useProductRead } from '@/local-db/productSqlite'
 import { isOnline } from '@/lib/network'
 import { getSupabaseClientForTable } from '@/lib/supabaseSchema'
 import { normalizeSupabaseActionError, runSupabaseAction } from '@/lib/supabaseRequest'
@@ -14,13 +14,14 @@ export function productStorageAssignmentId(productId: string, storageId: string)
 }
 
 export function useProductStorageAssignments(workspaceId: string | undefined) {
-  const rows = useLiveQuery(
+  const rows = useProductRead(workspaceId, 'storage-assignments',
     () => workspaceId
-      ? db.product_storage_assignments
+      ? productRows(db.product_storage_assignments, workspaceId, { isDeleted: false },
+          () => db.product_storage_assignments
         .where('workspaceId')
         .equals(workspaceId)
         .and((row) => !row.isDeleted)
-        .toArray()
+        .toArray())
       : [],
     [workspaceId],
   )
@@ -33,16 +34,18 @@ export async function getProductStorageAssignments(
 ) {
   if (productIds && productIds.length === 0) return []
   const rows = productIds
-    ? await db.product_storage_assignments
+    ? await productRows(db.product_storage_assignments, workspaceId, { productId: productIds, isDeleted: false },
+        () => db.product_storage_assignments
       .where('[workspaceId+productId]')
       .anyOf(productIds.map((productId) => [workspaceId, productId]))
       .and((row) => !row.isDeleted)
-      .toArray()
-    : await db.product_storage_assignments
+      .toArray())
+    : await productRows(db.product_storage_assignments, workspaceId, { isDeleted: false },
+        () => db.product_storage_assignments
       .where('workspaceId')
       .equals(workspaceId)
       .and((row) => !row.isDeleted)
-      .toArray()
+      .toArray())
   return rows
 }
 
@@ -59,11 +62,11 @@ export async function ensureProductStorageAssignment(
   if (!workspaceId || !productId || !storageId) return null
 
   const id = productStorageAssignmentId(productId, storageId)
-  const existing = await db.product_storage_assignments.get(id)
+  const existing = await productRow(db.product_storage_assignments, id, workspaceId)
   const now = new Date().toISOString()
   const isCloudWorkspace = !isLocalWorkspaceMode(workspaceId)
   const updateProductScope = async (isRemoteAuthoritative: boolean) => {
-    const product = await db.products.get(productId)
+    const product = await productRow(db.products, productId, workspaceId)
     if (!product || product.isService || product.storageScope === 'storage') return
     const updatedProduct = {
       ...product,
@@ -146,7 +149,7 @@ export async function removeProductStorageAssignment(
   storageId: string,
 ) {
   const id = productStorageAssignmentId(productId, storageId)
-  const existing = await db.product_storage_assignments.get(id)
+  const existing = await productRow(db.product_storage_assignments, id, workspaceId)
   if (!existing || existing.isDeleted) return existing ?? null
 
   const now = new Date().toISOString()

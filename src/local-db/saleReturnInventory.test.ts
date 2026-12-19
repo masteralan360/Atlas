@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -96,6 +97,8 @@ async function restoreReturnInventory(quantityDelta: number) {
         }
     })
 }
+
+useProductSqliteTestDb(WORKSPACE_ID)
 
 describe('Local mode sale return inventory for staff', () => {
     beforeAll(async () => {

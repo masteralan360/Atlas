@@ -1,11 +1,12 @@
+import { sqliteReservationDetails } from './productReservationsSqlite'
+import { useLiveQuery } from 'dexie-react-hooks'
 import { useMemo } from 'react'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { readOfflineStockAvailability } from './offlineStockAvailability'
-import { useLiveQuery } from 'dexie-react-hooks'
 import { useQuery } from '@tanstack/react-query'
 import { supabase } from '@/auth/supabase'
 import { useOptionalAuth } from '@/auth'
-import { isLocalWorkspaceMode } from '@/workspace/workspaceMode'
+import { isLocalWorkspaceMode, isStrictLocalWorkspaceMode } from '@/workspace/workspaceMode'
 import { isVirtualStorageId } from '@/lib/catalogItem'
 import { getOrderLineInventoryQuantity } from '@/lib/orderLineItems'
 import { QUANTITY_EPSILON, roundQuantity } from '@/lib/quantity'
@@ -122,7 +123,8 @@ export function useStockAvailability(
   const signature = JSON.stringify([...new Map(stockPositionsExcludingVirtual(positions).map(p => [stockPositionKey(p), { productId: p.productId, storageId: p.storageId }])).values()]
     .sort((a, b) => stockPositionKey(a).localeCompare(stockPositionKey(b))))
   const scopedPositions = useMemo(() => JSON.parse(signature) as StockPosition[], [signature])
-  const local = !!workspaceId && (isLocalWorkspaceMode(workspaceId) || !online)
+  const sqlite = !!workspaceId && isLocalWorkspaceMode(workspaceId) && isStrictLocalWorkspaceMode(workspaceId)
+  const local = !!workspaceId && !sqlite && (isLocalWorkspaceMode(workspaceId) || !online)
   const localResult = useLiveQuery(async () => {
     if (!local || !workspaceId) return { rows: [] as StockAvailability[], error: null }
     try {
@@ -130,12 +132,13 @@ export function useStockAvailability(
     } catch (error) { return { rows: undefined, error: error instanceof Error ? error : new Error(i18n.t('inventory.offline.prepareRequired')) } }
   }, [workspaceId, signature, excludeOrderId, local])
   const query = useQuery({
+    ...(sqlite ? { networkMode: 'always' as const } : {}),
     queryKey: [...queryKeys.stockReservations.availability(workspaceId, scopedPositions, excludeOrderId, user?.id, user?.role, requireAuthoritative), permissionScope],
-    queryFn: ({ signal }) => fetchBatchedAvailability(workspaceId!, scopedPositions, excludeOrderId, requireAuthoritative, signal),
+    queryFn: ({ signal }) => sqlite ? readLocalStockAvailability(workspaceId!, scopedPositions, excludeOrderId) : fetchBatchedAvailability(workspaceId!, scopedPositions, excludeOrderId, requireAuthoritative, signal),
     enabled: !!workspaceId && !local && scopedPositions.length > 0,
     staleTime: 5000,
     retry: (failureCount, error) => !isNonRetryableStockAvailabilityError(error) && failureCount < 1,
-    refetchInterval: query => isNonRetryableStockAvailabilityError(query.state.error) ? false : 15000,
+    refetchInterval: query => sqlite || isNonRetryableStockAvailabilityError(query.state.error) ? false : 15000,
   })
   return { ...query, data: local ? localResult?.rows : query.data, error: local ? localResult?.error ?? null : query.error, isLoading: local ? localResult === undefined : query.isLoading }
 }
@@ -149,12 +152,17 @@ export function useVisibleStockReservations(workspaceId: string, position: Stock
   const own = useViewOwnRecordScope('orders.view_own')
   const access = useStorageAccess(workspaceId)
   const scope = `${access.signature}:${permissions?.permissionKeys.join(',') ?? ''}:${own.isRestricted}`
-  const local = isLocalWorkspaceMode(workspaceId)
-  const localPage = useLiveQuery(async (): Promise<VisibleStockReservationsPage | undefined> => {
-    if (!enabled || !local) return undefined
+  const sqlite = isLocalWorkspaceMode(workspaceId) && isStrictLocalWorkspaceMode(workspaceId)
+  const local = !sqlite && isLocalWorkspaceMode(workspaceId)
+  const readPage = async (): Promise<VisibleStockReservationsPage> => {
     if (isVirtualStockPosition(position)) return { total: 0, rows: [] }
     if (user?.role !== 'admin' && !permissions?.permissionKeys.includes('orders.saleOrdersAccess')) return { total: 0, rows: [] }
     const storageAccess = await getCurrentStorageAccess(workspaceId)
+    if (isStrictLocalWorkspaceMode(workspaceId)) {
+      if (storageAccess.isReady === false || (own.isRestricted && !user?.id)) return { total: 0, rows: [] }
+      return sqliteReservationDetails(workspaceId, position, page,
+        storageAccess.isAdmin ? [] : [...storageAccess.excludedStorageIds], own.isRestricted ? user?.id : undefined)
+    }
     let total = 0
     const rows: VisibleStockReservation[] = []
     // Keep only the requested page while traversing the indexed active scope.
@@ -168,10 +176,14 @@ export function useVisibleStockReservations(workspaceId: string, position: Stock
         total++
     })
     return { total, rows }
-  }, [workspaceId, position.productId, position.storageId, page, enabled, local, user?.id, scope])
+  }
+  const localPage = useLiveQuery(() => enabled && local ? readPage() : undefined,
+    [workspaceId, position.productId, position.storageId, page, enabled, local, user?.id, scope])
   const remote = useQuery({
+    ...(sqlite ? { networkMode: 'always' as const } : {}),
     queryKey: [...queryKeys.stockReservations.details(workspaceId, position.productId, position.storageId, page, user?.id, user?.role), scope],
     queryFn: async ({ signal }): Promise<VisibleStockReservationsPage> => {
+      if (sqlite) return readPage()
       const { data, error } = await supabase.rpc('get_visible_stock_reservations', {
         p_workspace_id: workspaceId, p_product_id: position.productId, p_storage_id: position.storageId, p_offset: (page - 1) * 20,
       }).abortSignal(signal)
@@ -181,7 +193,7 @@ export function useVisibleStockReservations(workspaceId: string, position: Stock
           && typeof row.order_number === 'string' && typeof row.created_at === 'string'
           && typeof row.quantity === 'number' && Number.isFinite(row.quantity) && row.quantity >= 0)) throw new Error('Invalid reservation page')
       return data as VisibleStockReservationsPage
-    }, enabled: enabled && !local && isValidStockPosition(position),
+    }, enabled: enabled && !local && (sqlite || isValidStockPosition(position)),
   })
   return { data: local ? localPage : remote.data, isLoading: local ? localPage === undefined : remote.isFetching, error: remote.error }
 }

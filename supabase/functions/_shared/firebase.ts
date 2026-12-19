@@ -318,3 +318,22 @@ export async function sendFirebasePush(target: PushNotificationTarget): Promise<
 
     return JSON.parse(rawBody) as FirebaseSendResult
 }
+
+export async function sendFirebaseTopicPush(message: {
+    topic: string
+    notification: { title: string; body: string }
+    data: Record<string, string>
+    android?: Record<string, unknown>
+    apns?: Record<string, unknown>
+}): Promise<FirebaseSendResult> {
+    const accessToken = await getAccessToken()
+    const projectId = readServiceAccount().project_id
+    const response = await fetch(`https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ message }),
+    })
+    const body = await response.text()
+    if (!response.ok) throw parseFirebaseError(response.status, body)
+    return JSON.parse(body) as FirebaseSendResult
+}

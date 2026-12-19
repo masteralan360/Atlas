@@ -21,7 +21,7 @@ import { useWorkspace } from '@/workspace/WorkspaceContext'
 import { useWorkspacePermissions } from '@/permissions'
 import { applySalesOrderReturnQuantities, useSalesOrderReturnItemsForWorkspace, useSalesOrders } from '@/local-db/orders'
 import { useActivityTransactionLinesForWorkspace, useActivityTransactions } from '@/local-db/activities'
-import { useAgents, useBusinessPartners } from '@/local-db/businessPartners'
+import { useAgents, useBusinessPartnerIdentities } from '@/local-db/businessPartners'
 import { useClinicalAppointments } from '@/local-db/clinicalAppointments'
 
 import { useExchangeTransactions } from '@/local-db/currencyExchange'
@@ -299,7 +299,7 @@ export function Dashboard() {
         () => applySalesOrderReturnQuantities(rawOrders, orderReturnItems).filter((order) => !order.isArchived),
         [rawOrders, orderReturnItems],
     )
-    const partners = useBusinessPartners(revenueWorkspaceId, { includeAgentRoles: true })
+    const partners = useBusinessPartnerIdentities(revenueWorkspaceId, { includeAgentRoles: true })
     const agents = useAgents(revenueWorkspaceId)
     const workspaceUsers = useWorkspaceUsers(revenueWorkspaceId)
 

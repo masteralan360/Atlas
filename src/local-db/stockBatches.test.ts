@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { StockBatch } from './models'
 
+vi.mock('@/auth/supabase', () => ({ supabase: {} }))
+
 const testState = vi.hoisted(() => ({
     batches: [] as StockBatch[],
     inventoryByPosition: new Map<string, number>()
@@ -9,7 +11,7 @@ const testState = vi.hoisted(() => ({
 
 vi.mock('./database', () => ({
     db: {
-        products: {},
+        products: { get: vi.fn(async () => undefined) },
         stock_batches: {
             where: vi.fn(() => ({
                 equals: vi.fn(([productId, storageId]: [string, string]) => ({
@@ -48,6 +50,7 @@ vi.mock('@/hooks/useNetworkStatus', () => ({
 }))
 
 vi.mock('@/lib/network', () => ({
+    getActiveBusinessWorkspaceId: () => null,
     isOnline: vi.fn(() => false)
 }))
 

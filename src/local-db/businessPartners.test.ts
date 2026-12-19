@@ -1,4 +1,5 @@
 import 'fake-indexeddb/auto'
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { setActiveBusinessUser, setNetworkStatus } from '@/lib/network'
@@ -168,6 +169,8 @@ function installBrowserStorage() {
     })
 }
 
+const sqlite = useProductSqliteTestDb(WORKSPACE_ID)
+
 describe('business partner agent facets', () => {
     beforeAll(async () => {
         installBrowserStorage()
@@ -202,6 +205,138 @@ describe('business partner agent facets', () => {
 
     afterAll(async () => {
         await db.delete()
+    })
+
+    it('uses SQLite identity for updates even when the UI mirror is missing or stale', async () => {
+        const partner = await createBusinessPartner(WORKSPACE_ID, {
+            partnerName: 'Original', phone: '111', defaultCurrency: 'usd', creditLimit: 0, role: 'customer'
+        })
+        await sqlite().execute(
+            "UPDATE local_entities SET payload=json_set(payload,'$.phone','222','$.version',json_extract(payload,'$.version')+1) WHERE entity_type=? AND entity_id=?",
+            ['business_partners', partner.id]
+        )
+        // Remove only the IndexedDB mirror, bypassing the Local write adapter.
+        const native = db.backendDB().transaction('business_partners', 'readwrite')
+        await new Promise<void>((resolve, reject) => {
+            native.objectStore('business_partners').delete(partner.id)
+            native.oncomplete = () => resolve()
+            native.onerror = () => reject(native.error)
+        })
+        const updated = await updateBusinessPartner(partner.id, { partnerName: 'Updated' })
+        expect(updated).toMatchObject({ partnerName: 'Updated', phone: '222', version: partner.version + 2 })
+        expect(await db.business_partners.get(partner.id)).toMatchObject({ phone: '222' })
+    })
+
+    it('rolls back all Local partner records when a facet fails to commit', async () => {
+        await sqlite().execute("CREATE TRIGGER fail_partner_facet BEFORE INSERT ON local_entities WHEN NEW.entity_type='suppliers' BEGIN SELECT RAISE(ABORT,'injected facet failure'); END")
+        await expect(createBusinessPartner(WORKSPACE_ID, {
+            partnerName: 'Atomic', phone: '111', defaultCurrency: 'usd', creditLimit: 0, role: 'both'
+        })).rejects.toThrow()
+        const rows = await sqlite().select<Array<{ count: number }>>(
+            "SELECT count(*) count FROM local_entities WHERE entity_type IN ('business_partners','customers','suppliers')"
+        )
+        expect(rows[0].count).toBe(0)
+        expect(await db.business_partners.count()).toBe(0)
+    })
+
+    it('rejects a stale prepared write without overwriting the newer SQLite row', async () => {
+        const { PartnerLocalWrites } = await import('./partnerLocalWrites')
+        const partner = await createBusinessPartner(WORKSPACE_ID, {
+            partnerName: 'Original', phone: '111', defaultCurrency: 'usd', creditLimit: 0, role: 'customer'
+        })
+        const writes = new PartnerLocalWrites(WORKSPACE_ID)
+        const current = (await writes.get(db.business_partners, partner.id))!
+        writes.put(db.business_partners, { ...current, partnerName: 'Stale', version: current.version + 1 })
+        await updateBusinessPartner(partner.id, { partnerName: 'Newer' })
+        await expect(writes.commit()).rejects.toThrow('version conflict')
+        expect(await db.business_partners.get(partner.id)).toMatchObject({ partnerName: 'Newer' })
+    })
+
+    it('blocks deletion when a loan exists only in SQLite', async () => {
+        const partner = await createBusinessPartner(WORKSPACE_ID, {
+            partnerName: 'Borrower', phone: '111', defaultCurrency: 'usd', creditLimit: 0, role: 'customer'
+        })
+        await sqlite().execute(
+            'INSERT INTO local_entities(entity_type,entity_id,workspace_id,payload) VALUES (?,?,?,?)',
+            ['loans', 'loan-only-in-sqlite', WORKSPACE_ID, JSON.stringify({
+                id: 'loan-only-in-sqlite', workspaceId: WORKSPACE_ID, linkedPartyType: 'business_partner',
+                linkedPartyId: partner.id, version: 1, isDeleted: false
+            })]
+        )
+        await expect(deleteBusinessPartner(partner.id)).rejects.toThrow('transaction history')
+        expect((await db.business_partners.get(partner.id))?.isDeleted).toBe(false)
+    })
+
+    it('rolls back a Local merge when a related order cannot be committed', async () => {
+        const input = { phone: '111', defaultCurrency: 'usd' as const, creditLimit: 0, role: 'customer' as const }
+        const primary = await createBusinessPartner(WORKSPACE_ID, { ...input, partnerName: 'Primary' })
+        const secondary = await createBusinessPartner(WORKSPACE_ID, { ...input, partnerName: 'Secondary' })
+        await db.sales_orders.put({ id: 'merge-order', workspaceId: WORKSPACE_ID, businessPartnerId: secondary.id,
+            customerId: secondary.customerFacetId, version: 1, isDeleted: false, items: [] } as never)
+        await sqlite().execute("CREATE TRIGGER fail_merge_order BEFORE INSERT ON local_entities WHEN NEW.entity_type='sales_orders' BEGIN SELECT RAISE(ABORT,'injected order failure'); END")
+        await expect(mergeBusinessPartners(primary.id, secondary.id)).rejects.toThrow()
+        expect(await db.business_partners.get(secondary.id)).toMatchObject({ mergedIntoBusinessPartnerId: null })
+        const rows = await sqlite().select<Array<{ payload: string }>>(
+            'SELECT payload FROM local_entities WHERE entity_type=? AND entity_id=?', ['business_partners', secondary.id])
+        expect(JSON.parse(rows[0].payload).mergedIntoBusinessPartnerId).toBeNull()
+    })
+
+    it('includes immutable financial history through chained Local merges', async () => {
+        const input = { phone: '111', defaultCurrency: 'usd' as const, creditLimit: 0, role: 'customer' as const }
+        const first = await createBusinessPartner(WORKSPACE_ID, { ...input, partnerName: 'First' })
+        const second = await createBusinessPartner(WORKSPACE_ID, { ...input, partnerName: 'Second' })
+        const third = await createBusinessPartner(WORKSPACE_ID, { ...input, partnerName: 'Third' })
+        const insert = (table: string, row: Record<string, unknown>) => sqlite().execute(
+            'INSERT INTO local_entities(entity_type,entity_id,workspace_id,payload) VALUES (?,?,?,?)',
+            [table, row.id, WORKSPACE_ID, JSON.stringify({ ...row, workspaceId: WORKSPACE_ID, isDeleted: false })]
+        )
+        await insert('payment_transactions', { id: 'historical-payment', sourceType: 'direct_transaction', amount: 12,
+            currency: 'usd', metadata: { businessPartnerId: second.id, partnerAccountEffect: 'increase_receivable' } })
+        await insert('installment_sales', { id: 'historical-installment', customerBusinessPartnerId: second.id,
+            customerBalanceAmount: 8, currency: 'usd', status: 'active' })
+        await mergeBusinessPartners(first.id, second.id)
+        const merged = await mergeBusinessPartners(third.id, first.id)
+        const { readLocalPartnerSummaries } = await import('./businessPartners')
+        expect((await readLocalPartnerSummaries(WORKSPACE_ID, [merged]))[0].receivableBalance).toBe(20)
+        await expect(deleteBusinessPartner(third.id)).rejects.toThrow('transaction history')
+        const rows = await sqlite().select<Array<{ payload: string }>>(
+            'SELECT payload FROM local_entities WHERE entity_type=? AND entity_id=?', ['payment_transactions', 'historical-payment'])
+        expect(JSON.parse(rows[0].payload).metadata.businessPartnerId).toBe(second.id)
+    })
+
+    it('derives Local partner balances from SQLite without updating the stored partner', async () => {
+        const { readLocalPartnerSummaries, recalculateBusinessPartnerSummary, loadAllBusinessPartnerDirectoryRows } = await import('./businessPartners')
+        const partner = {
+            id: 'partner-summary', workspaceId: WORKSPACE_ID, partnerName: 'Summary', role: 'both',
+            defaultCurrency: 'usd', customerFacetId: 'customer-summary', supplierFacetId: 'supplier-summary',
+            totalSalesOrders: 999, receivableBalance: 999, version: 1, isDeleted: false,
+        } as unknown as import('./models').BusinessPartner
+        const insert = async (table: string, row: Record<string, unknown>) => sqlite().execute(
+            'INSERT INTO local_entities(entity_type,entity_id,workspace_id,payload) VALUES (?,?,?,?)',
+            [table, row.id, WORKSPACE_ID, JSON.stringify({ ...row, workspaceId: WORKSPACE_ID, isDeleted: false })]
+        )
+        await insert('business_partners', partner as unknown as Record<string, unknown>)
+        await insert('sales_orders', { id: 'sale-1', businessPartnerId: partner.id, status: 'completed', total: 100, paidAmount: 70, currency: 'usd' })
+        await insert('sales_orders', { id: 'sale-2', customerId: 'customer-summary', status: 'pending', total: 50, paidAmount: 0, currency: 'usd' })
+        await insert('purchase_orders', { id: 'purchase-1', supplierId: 'supplier-summary', status: 'received', total: 40, paidAmount: 10, currency: 'usd' })
+        await insert('payment_transactions', { id: 'direct-1', sourceType: 'direct_transaction', amount: 10, currency: 'usd',
+            metadata: { businessPartnerId: partner.id, partnerAccountEffect: 'increase_receivable' } })
+        const [summary] = await readLocalPartnerSummaries(WORKSPACE_ID, [partner])
+        expect(summary).toMatchObject({ totalSalesOrders: 2, totalSalesValue: 100, receivableBalance: 90,
+            totalPurchaseOrders: 1, totalPurchaseValue: 40, payableBalance: 30, netExposure: 60 })
+        const { queryClient } = await import('@/query/queryClient')
+        const { queryKeys } = await import('@/query/queryKeys')
+        const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+        await db.sales_orders.put({ id: 'sale-3', workspaceId: WORKSPACE_ID, businessPartnerId: partner.id,
+            status: 'draft', total: 20, paidAmount: 0, currency: 'usd', items: [], version: 1,
+            isDeleted: false } as unknown as import('./models').SalesOrder)
+        expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({ queryKey: queryKeys.businessPartners.all(WORKSPACE_ID) }))
+        expect((await readLocalPartnerSummaries(WORKSPACE_ID, [partner]))[0].totalSalesOrders).toBe(3)
+        const directory = await loadAllBusinessPartnerDirectoryRows(WORKSPACE_ID, {}, { featureEnabled: false, userId: null, role: null })
+        expect(directory.find(row => row.id === partner.id)).toMatchObject({ totalSalesOrders: 3, receivableBalance: 90 })
+        await recalculateBusinessPartnerSummary(WORKSPACE_ID, partner.id)
+        const rows = await sqlite().select<Array<{ payload: string }>>('SELECT payload FROM local_entities WHERE entity_id=?', [partner.id])
+        expect(JSON.parse(rows[0].payload)).toMatchObject({ totalSalesOrders: 999, receivableBalance: 999, version: 1 })
     })
 
     it('rejects the Agent role without module access', async () => {
@@ -281,11 +416,13 @@ describe('business partner agent facets', () => {
         expect((await db.suppliers.get(partner.supplierFacetId!))?.partnerName).toBe('Northwind Group')
     })
 
-    it('preserves financial summaries on contact edits and recalculates them when the currency changes', async () => {
+    it('keeps stored summaries untouched and derives them in the current currency on demand', async () => {
         const partner = await createBusinessPartner(WORKSPACE_ID, {
             partnerName: 'Fast contact edit', phone: '07500000301', defaultCurrency: 'usd', creditLimit: 0, role: 'customer'
         })
-        await db.business_partners.update(partner.id, { totalSalesValue: 120, receivableBalance: 40, netExposure: 40 })
+        // Simulate legacy stored totals while leaving the UI mirror stale.
+        await sqlite().execute("UPDATE local_entities SET payload=json_set(payload,'$.totalSalesValue',120,'$.receivableBalance',40,'$.netExposure',40) WHERE entity_type=? AND entity_id=?",
+            ['business_partners', partner.id])
         clearCrudTrace()
         setCrudDebuggerEnabled(true)
         try {
@@ -294,7 +431,11 @@ describe('business partner agent facets', () => {
             expect(await db.business_partners.get(partner.id)).toMatchObject({ totalSalesValue: 120, receivableBalance: 40, netExposure: 40 })
             expect(await db.customers.get(partner.customerFacetId!)).toMatchObject({ partnerName: 'Updated contact', phone: '07500000302' })
             await updateBusinessPartner(partner.id, { defaultCurrency: 'iqd' })
-            expect(await db.business_partners.get(partner.id)).toMatchObject({ defaultCurrency: 'iqd', totalSalesValue: 0, receivableBalance: 0, netExposure: 0 })
+            const stored = await db.business_partners.get(partner.id)
+            expect(stored).toMatchObject({ defaultCurrency: 'iqd', totalSalesValue: 120, receivableBalance: 40, netExposure: 40 })
+            const { readLocalPartnerSummaries } = await import('./businessPartners')
+            expect((await readLocalPartnerSummaries(WORKSPACE_ID, [stored!]))[0])
+                .toMatchObject({ defaultCurrency: 'iqd', totalSalesValue: 0, receivableBalance: 0, netExposure: 0 })
         } finally {
             setCrudDebuggerEnabled(false)
             clearCrudTrace()
@@ -379,7 +520,7 @@ describe('business partner agent facets', () => {
             creditLimit: 0,
             role: 'both'
         })
-        const staleCustomer = { ...partner, role: 'customer' as const }
+        const staleCustomer = { ...partner, role: 'customer' as const, version: partner.version + 1 }
         await db.business_partners.put(staleCustomer)
 
         writeWorkspaceModeSnapshot({ workspaceId: WORKSPACE_ID, dataMode: 'cloud' })
@@ -510,7 +651,8 @@ describe('business partner agent facets', () => {
         await db.business_partners.put({
             ...partner,
             staffVisibility: 'owner_private',
-            ownerUserId: '00000000-0000-4000-8000-000000000029'
+            ownerUserId: '00000000-0000-4000-8000-000000000029',
+            version: partner.version + 1
         } as typeof partner)
 
         await expect(canAccessBusinessPartnerInLocalCache(

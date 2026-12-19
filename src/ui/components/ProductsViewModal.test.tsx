@@ -8,7 +8,9 @@ const { filterSelectableProducts } = vi.hoisted(() => ({
     filterSelectableProducts: vi.fn((products: unknown[]) => products)
 }))
 
-vi.hoisted(() => {
+vi.hoisted(async () => {
+    const { installTestBrowser } = await import('@/dev/testing/fixtures/browser')
+    installTestBrowser()
     Object.defineProperty(globalThis, 'localStorage', {
         configurable: true,
         value: {

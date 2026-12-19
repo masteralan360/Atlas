@@ -1,3 +1,4 @@
+import { productRow, productRows } from '@/local-db/productSqlite'
 import { awaitStockDependency } from './offlineStockContext'
 import { currentStockOperation, usesLocalStockExecution } from './offlineStockContext'
 import { needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
@@ -195,7 +196,7 @@ async function saveLocal(input: PosCheckoutInput, loanDependencies?: LoanBusines
         const accessibleServiceIds = await getLocalAccessibleServiceIdsInCurrentTransaction(p.workspace_id)
         const sequenceId = await generateLocalSaleSequenceId(p.workspace_id)
         for (const item of p.items) {
-            const product = await db.products.get(item.product_id)
+            const product = await productRow(db.products, item.product_id, p.workspace_id)
             if (!product || product.isDeleted || product.workspaceId !== p.workspace_id
                 || (isService(product) ? item.storage_id !== null : !item.storage_id)) {
                 throw new Error(i18n.t('pos.stockMismatch'))
@@ -212,11 +213,12 @@ async function saveLocal(input: PosCheckoutInput, loanDependencies?: LoanBusines
             }
             const unitFactor = item.unit_factor ?? 1
             const inventoryQuantity = item.inventory_quantity ?? item.quantity
-            const configuredUoms = await db.product_uoms
+            const configuredUoms = await productRows(db.product_uoms, p.workspace_id, { productId: item.product_id, isDeleted: false, isActive: true },
+                () => db.product_uoms
                 .where('[workspaceId+productId]')
                 .equals([p.workspace_id, item.product_id])
                 .and((row) => !row.isDeleted && row.isActive)
-                .toArray()
+                .toArray())
             const selectedUom = item.selling_uom_id
                 ? configuredUoms.find((row) => row.id === item.selling_uom_id)
                 : configuredUoms.find((row) => row.unitRef === item.selling_unit_ref)

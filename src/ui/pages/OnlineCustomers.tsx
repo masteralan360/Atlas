@@ -4,7 +4,7 @@ import { Search, Store, Users } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { useAuth } from '@/auth/AuthContext'
-import { useBusinessPartners } from '@/local-db'
+import { useBusinessPartnerIdentities } from '@/local-db'
 import { ModulePageFreshness } from '@/ui/components/ModulePageFreshness'
 import { Input } from '@/ui/components/input'
 import {
@@ -19,7 +19,7 @@ export function OnlineCustomers() {
     const { t } = useTranslation()
     const { user } = useAuth()
     const [search, setSearch] = useState('')
-    const partners = useBusinessPartners(user?.workspaceId)
+    const partners = useBusinessPartnerIdentities(user?.workspaceId)
 
     const onlineCustomers = useMemo(
         () => partners

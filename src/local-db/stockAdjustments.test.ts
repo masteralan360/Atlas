@@ -1,3 +1,4 @@
+import { useProductSqliteTestDb } from './productSqliteTestDb'
 import 'fake-indexeddb/auto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -81,6 +82,8 @@ async function seedInventory(quantity: number) {
     })
 }
 
+const sqlite = useProductSqliteTestDb(WORKSPACE_ID)
+
 describe('stock adjustments', () => {
     beforeAll(async () => {
         installBrowserGlobals()
@@ -103,6 +106,34 @@ describe('stock adjustments', () => {
         setActiveBusinessUser(null)
     })
     afterAll(async () => { await db.delete() })
+
+    it('uses SQLite stock when the inventory and product mirrors disagree with it', async () => {
+        await sqlite().execute(`UPDATE local_entities SET payload = json_set(payload, '$.quantity', 8)
+            WHERE entity_type IN ('inventory', 'products') AND workspace_id = ?`, [WORKSPACE_ID])
+        const adjustment = await createStockAdjustment(WORKSPACE_ID, {
+            productId: PRODUCT_ID, storageId: STORAGE_ID, adjustmentType: 'increase',
+            quantity: 1, targetQuantity: 11, reason: 'purchase',
+        })
+        expect(adjustment).toMatchObject({ previousQuantity: 8, newQuantity: 11, quantity: 3 })
+        expect(await db.products.get(PRODUCT_ID)).toMatchObject({ quantity: 11 })
+        expect(await sqlite().select(`SELECT json_extract(payload, '$.quantity') quantity FROM local_entities
+            WHERE entity_type IN ('inventory', 'products')`)).toEqual([{ quantity: 11 }, { quantity: 11 }])
+        expect(await db.offline_mutations.count()).toBe(0)
+    })
+
+    it('rolls back stock, product and history when SQLite rejects an adjustment', async () => {
+        await sqlite().execute(`CREATE TRIGGER reject_adjustment BEFORE INSERT ON local_entities
+            WHEN NEW.entity_type = 'inventory_transactions' BEGIN SELECT RAISE(ABORT, 'rejected'); END`)
+        await expect(createStockAdjustment(WORKSPACE_ID, {
+            productId: PRODUCT_ID, storageId: STORAGE_ID, adjustmentType: 'increase',
+            quantity: 3, reason: 'purchase',
+        })).rejects.toThrow()
+        expect(await db.products.get(PRODUCT_ID)).toMatchObject({ quantity: 4 })
+        expect(await db.inventory.toArray()).toMatchObject([{ quantity: 4 }])
+        expect(await db.inventory_transactions.count()).toBe(0)
+        expect(await sqlite().select(`SELECT json_extract(payload, '$.quantity') quantity FROM local_entities
+            WHERE entity_type IN ('inventory', 'products')`)).toEqual([{ quantity: 4 }, { quantity: 4 }])
+    })
 
     it('uses the requested final quantity when creating the adjustment', async () => {
         const adjustment = await createStockAdjustment(WORKSPACE_ID, {

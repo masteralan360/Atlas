@@ -1,3 +1,5 @@
+import { sqliteInventoryPositions, sqliteProductReservations } from './productReservationsSqlite'
+import { localProductWorkspace, firstProductRow, productRow, productRows, productRowsById } from '@/local-db/productSqlite'
 import { awaitStockDependency } from './offlineStockContext'
 import { currentStockOperation, usesLocalStockExecution } from './offlineStockContext'
 import { needsOfflineStockOperation, runOfflineStockOperation } from './offlineStockOperations'
@@ -56,6 +58,8 @@ import { SALES_ORDER_PERMISSION_STATUSES } from '@/permissions/workspacePermissi
 import i18n from '@/i18n/config'
 
 import { db } from './database'
+import { allocateLocalOrderNumber, localOrderWorkspace, localOrderRows, readOrderForOperation, scanLocalOrders } from './orderSqlite'
+import { useOrderReadState } from './useOrderReadState'
 import { hydrateOrderFinancingFromSupabase } from './orderFinancingHydration'
 import { invalidateOrdersList } from '@/query/invalidateOrdersList'
 import { useLiveCollection } from './liveCollection'
@@ -267,7 +271,7 @@ async function runSalesOrderCrud<T>(
     entityId?: string,
     parentTrace?: CrudTraceHandle
 ) {
-    const scope = workspaceId ?? (entityId ? (await db.sales_orders.get(entityId))?.workspaceId : undefined)
+    const scope = workspaceId ?? (entityId ? (await readOrderForOperation('sales_orders', entityId))?.workspaceId : undefined)
     if (action !== 'read' && scope && await needsOfflineStockOperation(scope)) {
         return runOfflineStockOperation(scope, 'sales_order', () => execute(parentTrace))
     }
@@ -294,7 +298,7 @@ async function assertSalesOrderMinimumPrices(
     const productIds = Array.from(new Set(order.items.map((item) => item.productId)))
     const products = catalog || options?.minimumPriceValidationItems
         ? []
-        : await db.products.bulkGet(productIds)
+        : await productRowsById(db.products, productIds, order.workspaceId)
     const productMap = catalog ?? new Map(products.filter((product): product is Product => !!product).map((product) => [product.id, product]))
     const items = options?.minimumPriceValidationItems ?? order.items.map((item) => {
         const product = productMap.get(item.productId)
@@ -781,6 +785,7 @@ async function generateLocalDocumentNumber(tableName: OrderTableName, workspaceI
 
 async function getInitialOrderNumber(tableName: OrderTableName, workspaceId: string) {
     if (!shouldUseCloudBusinessData(workspaceId)) {
+        if (localOrderWorkspace(workspaceId)) return allocateLocalOrderNumber(tableName, workspaceId)
         return generateLocalDocumentNumber(tableName, workspaceId)
     }
 
@@ -792,6 +797,7 @@ async function getInitialOrderNumber(tableName: OrderTableName, workspaceId: str
 }
 
 export function recalculateCustomerSummary(workspaceId: string, customerId: string, options?: { ensureSync?: boolean }) {
+    if (localOrderWorkspace(workspaceId)) return db.customers.get(customerId)
     if (shouldUseCloudBusinessData(workspaceId)) {
         invalidatePartnerSummaries(workspaceId)
         return db.customers.get(customerId)
@@ -810,7 +816,13 @@ async function calculateCustomerSummary(workspaceId: string, customerId: string,
         return customer
     }
 
-    const orders = await db.sales_orders
+    const orders = localOrderWorkspace(workspaceId)
+        ? await (async () => {
+            const rows: SalesOrder[] = []
+            for await (const row of scanLocalOrders('sales_orders', workspaceId, undefined, undefined, { field: 'customerId', value: customerId })) rows.push(row as SalesOrder)
+            return rows.filter(row => !row.isDeleted)
+        })()
+        : await db.sales_orders
         .where('customerId')
         .equals(customerId)
         .and((item) => !item.isDeleted)
@@ -873,6 +885,7 @@ async function calculateCustomerSummary(workspaceId: string, customerId: string,
 }
 
 export async function recalculateSupplierSummary(workspaceId: string, supplierId: string) {
+    if (localOrderWorkspace(workspaceId)) return db.suppliers.get(supplierId)
     if (shouldUseCloudBusinessData(workspaceId)) {
         invalidatePartnerSummaries(workspaceId)
         return db.suppliers.get(supplierId)
@@ -882,7 +895,13 @@ export async function recalculateSupplierSummary(workspaceId: string, supplierId
         return supplier
     }
 
-    const orders = await db.purchase_orders
+    const orders = localOrderWorkspace(workspaceId)
+        ? await (async () => {
+            const rows: PurchaseOrder[] = []
+            for await (const row of scanLocalOrders('purchase_orders', workspaceId, undefined, undefined, { field: 'supplierId', value: supplierId })) rows.push(row as PurchaseOrder)
+            return rows.filter(row => !row.isDeleted)
+        })()
+        : await db.purchase_orders
         .where('supplierId')
         .equals(supplierId)
         .and((item) => !item.isDeleted)
@@ -921,6 +940,7 @@ export async function recalculateSupplierSummary(workspaceId: string, supplierId
 }
 
 export async function recalculateAllSupplierSummaries(workspaceId: string) {
+    if (localOrderWorkspace(workspaceId)) return
     const suppliers = await db.suppliers
         .where('workspaceId')
         .equals(workspaceId)
@@ -1021,6 +1041,7 @@ async function normalizePurchaseOrderCounterparty(
 }
 
 async function recalculateCustomerAndPartnerSummaries(workspaceId: string, customerId?: string | null, businessPartnerId?: string | null) {
+    if (localOrderWorkspace(workspaceId)) return
     const tasks: Array<Promise<unknown>> = []
     if (customerId) {
         tasks.push(recalculateCustomerSummary(workspaceId, customerId))
@@ -1032,6 +1053,7 @@ async function recalculateCustomerAndPartnerSummaries(workspaceId: string, custo
 }
 
 async function refreshSavedSalesOrderSummaries(orders: SalesOrder[], _options?: OrderFormSaveOptions) {
+    if (orders.every(order => localOrderWorkspace(order.workspaceId))) return
     const counterparties = new Map(orders.map((order) => [
         `${order.workspaceId}:${order.customerId}:${order.businessPartnerId || ''}`,
         order
@@ -1042,6 +1064,7 @@ async function refreshSavedSalesOrderSummaries(orders: SalesOrder[], _options?: 
 }
 
 async function recalculateSupplierAndPartnerSummaries(workspaceId: string, supplierId?: string | null, businessPartnerId?: string | null) {
+    if (localOrderWorkspace(workspaceId)) return
     const tasks: Array<Promise<unknown>> = []
     if (supplierId) {
         tasks.push(recalculateSupplierSummary(workspaceId, supplierId))
@@ -1176,7 +1199,9 @@ async function assertOrderStorageAccess(order: SalesOrder | PurchaseOrder) {
 }
 
 async function getReservedQuantityMaps(workspaceId: string, products: ReadonlyMap<string, Product>, excludeOrderId?: string) {
-    const orders = await db.sales_orders
+    const orders = localProductWorkspace(workspaceId)
+        ? await sqliteProductReservations(workspaceId, [...products.keys()], excludeOrderId)
+        : await db.sales_orders
         .where('[workspaceId+status]')
         .equals([workspaceId, 'pending'])
         .and((order) => !order.isDeleted && order.id !== excludeOrderId
@@ -1255,7 +1280,7 @@ async function assertSalesStockAvailable(order: SalesOrder, excludeOrderId?: str
         ...order.items.map((item) => item.productId),
         ...(previousOrder?.items.map((item) => item.productId) ?? [])
     ]))
-    const productMap = catalog ?? new Map((await db.products.bulkGet(productIds))
+    const productMap = catalog ?? new Map((await productRowsById(db.products, productIds, order.workspaceId))
         .filter((product): product is Product => !!product).map((product) => [product.id, product]))
     const previousQuantityByPosition = new Map<string, number>()
     if (previousOrder) {
@@ -1336,7 +1361,9 @@ async function assertSalesStockAvailable(order: SalesOrder, excludeOrderId?: str
 
     const [reservations, inventoryRows] = await Promise.all([
         getReservedQuantityMaps(order.workspaceId, productMap, excludeOrderId),
-        db.inventory.where('[productId+storageId]')
+        localProductWorkspace(order.workspaceId)
+            ? sqliteInventoryPositions(order.workspaceId, requirementsToValidate)
+            : db.inventory.where('[productId+storageId]')
             .anyOf(requirementsToValidate.map(({ productId, storageId }) => [productId, storageId]))
             .and((row) => row.workspaceId === order.workspaceId && !row.isDeleted)
             .toArray()
@@ -1392,7 +1419,7 @@ async function assertSalesStockAvailable(order: SalesOrder, excludeOrderId?: str
 }
 
 async function assertSalesOrderServiceAccess(order: SalesOrder, products?: Array<Product | undefined>) {
-    const productRows = products ?? await db.products.bulkGet(Array.from(new Set(order.items.map((item) => item.productId))))
+    const productRows = products ?? await productRowsById(db.products, Array.from(new Set(order.items.map((item) => item.productId))), order.workspaceId)
     const productMap = new Map(productRows.filter((product): product is Product => !!product).map((product) => [product.id, product]))
     const serviceIds = Array.from(new Set(order.items
         .map((item) => productMap.get(item.productId))
@@ -1410,7 +1437,7 @@ async function assertSalesOrderServiceAccess(order: SalesOrder, products?: Array
 
 async function assertSalesOrderProductsAvailable(order: SalesOrder, catalog?: ReadonlyMap<string, Product>) {
     const productIds = Array.from(new Set(order.items.map((item) => item.productId)))
-    const products = catalog ? [...catalog.values()] : await db.products.bulkGet(productIds)
+    const products = catalog ? [...catalog.values()] : await productRowsById(db.products, productIds, order.workspaceId)
     const productMap = new Map(products.filter((product): product is Product => !!product).map((product) => [product.id, product]))
     await assertSalesOrderServiceAccess(order, products)
 
@@ -1429,7 +1456,8 @@ async function assertSalesOrderProductsAvailable(order: SalesOrder, catalog?: Re
 }
 
 async function assertPurchaseOrderItemsAreInventoryProducts(order: PurchaseOrder) {
-    const products = await db.products.where('id').anyOf(order.items.map((item) => item.productId)).toArray()
+    const products = await productRows(db.products, order.workspaceId, { id: order.items.map((item) => item.productId) },
+        () => db.products.where('id').anyOf(order.items.map((item) => item.productId)).toArray())
     const productMap = new Map(products.map((product) => [product.id, product]))
 
     for (const item of order.items) {
@@ -1458,14 +1486,16 @@ function waitForInventoryConflictRetry(retryAfterMs: number) {
 async function deductInventoryForSalesOrder(
     order: SalesOrder,
     conflictRetryCount = 0,
-    completionCatalog?: ReadonlyMap<string, Product>
+    completionCatalog?: ReadonlyMap<string, Product>,
+    persistLocalOrder?: (items: SalesOrder['items']) => Promise<void>
 ) {
     const now = new Date().toISOString()
     const changedInventoryRows: Inventory[] = []
     const changedBatches: StockBatch[] = []
     const updatedItems = [...order.items]
-    const productMap = completionCatalog ?? new Map((await db.products.where('id')
-        .anyOf(order.items.map((item) => item.productId)).toArray()).map((product) => [product.id, product]))
+    const productMap = completionCatalog ?? new Map((await productRows(db.products, order.workspaceId, { id: order.items.map((item) => item.productId) },
+        () => db.products.where('id')
+        .anyOf(order.items.map((item) => item.productId)).toArray())).map((product) => [product.id, product]))
     const completeRemotely = !!completionCatalog
     const physicalItems = order.items
         .map((item, index) => ({ item, index, product: productMap.get(item.productId) }))
@@ -1565,7 +1595,8 @@ async function deductInventoryForSalesOrder(
         }
     } else await db.transaction(
         'rw',
-        [db.inventory, db.inventory_transactions, db.products, db.storages, db.stock_batches],
+        [db.inventory, db.inventory_transactions, db.products, db.storages, db.stock_batches,
+            ...(persistLocalOrder ? [db.sales_orders] : [])],
         async () => {
             for (const plan of salePlans) {
                 const committedBatches = await commitStockBatchAllocations(
@@ -1628,6 +1659,7 @@ async function deductInventoryForSalesOrder(
                     throw new Error(`Product not found: ${productId}`)
                 }
             }
+            if (persistLocalOrder) await persistLocalOrder(updatedItems)
         }
     )
 
@@ -1948,7 +1980,7 @@ export async function mirrorLinkedOrderPaymentState(loan: Loan) {
 
     const orderTable = loan.orderType === 'sales' ? db.sales_orders : db.purchase_orders
     const tableName: OrderTableName = loan.orderType === 'sales' ? 'sales_orders' : 'purchase_orders'
-    const order = await orderTable.get(loan.orderId) as SalesOrder | PurchaseOrder | undefined
+    const order = await readOrderForOperation(tableName, loan.orderId, loan.workspaceId)
     if (!order || order.isDeleted) {
         return
     }
@@ -2064,7 +2096,7 @@ async function getPurchaseOrderReceiptLinePlans(order: PurchaseOrder): Promise<P
     const receiptSources = getPurchaseOrderReceiptSources(order)
 
     return Promise.all(order.items.map(async (item, itemIndex) => {
-        const product = await db.products.get(item.productId)
+        const product = await productRow(db.products, item.productId, order.workspaceId)
         if (!product || product.isDeleted) {
             throw new Error(`Product not found: ${item.productName}`)
         }
@@ -2137,11 +2169,12 @@ async function receiveInventoryForPurchaseOrder(order: PurchaseOrder) {
     const changedInventoryTransactions: InventoryTransaction[] = []
     const affectedProductIds = new Set<string>()
     const receiptPlans = await getPurchaseOrderReceiptLinePlans(order)
-    const existingLedgerRows = await db.inventory_transactions
+    const existingLedgerRows = await productRows(db.inventory_transactions, order.workspaceId, { referenceId: order.id, isDeleted: false, transactionType: 'purchase' },
+        () => db.inventory_transactions
         .where('referenceId')
         .equals(order.id)
         .and((row) => row.transactionType === 'purchase' && !row.isDeleted)
-        .toArray()
+        .toArray())
     if (existingLedgerRows.length > 0) {
         return {
             changedInventoryRows,
@@ -2166,10 +2199,11 @@ async function receiveInventoryForPurchaseOrder(order: PurchaseOrder) {
             sourceItemId
         } = plan
         if (shouldCreatePurchaseBatch) {
-            const existingReceiptBatch = await db.stock_batches
+            const existingReceiptBatch = await firstProductRow(db.stock_batches, order.workspaceId, { sourcePurchaseOrderId: order.id, sourcePurchaseOrderItemId: sourceItemId },
+                () => db.stock_batches
                 .where('[sourcePurchaseOrderId+sourcePurchaseOrderItemId]')
                 .equals([order.id, sourceItemId])
-                .first()
+                .first())
             if (existingReceiptBatch) {
                 throw new Error(i18n.t('orders.receiptErrors.partialReceipt'))
             }
@@ -2606,7 +2640,8 @@ export function useSalesOrders(workspaceId: string | undefined, startDate?: stri
     const storageAccess = useStorageAccess(workspaceId)
     const serviceAccess = useServiceAccessIds(workspaceId, enabled)
 
-    const orders = useLiveQuery(
+    const ordersState = useOrderReadState(
+        workspaceId, 'sales-collection',
         async () => {
             if (!workspaceId || !enabled || !serviceAccess.isReady) return []
 
@@ -2630,7 +2665,10 @@ export function useSalesOrders(workspaceId: string | undefined, startDate?: stri
                     true
                 )
                 : db.sales_orders.where('workspaceId').equals(workspaceId)
-            const rows = await query.and((order) => (
+            const source = localOrderWorkspace(workspaceId)
+                ? await localOrderRows('sales_orders', workspaceId, startDate, endDate)
+                : await query.toArray()
+            const rows = source.filter((order) => (
                 !order.isDeleted
                 && (
                     !viewOwnScope.isRestricted
@@ -2640,7 +2678,7 @@ export function useSalesOrders(workspaceId: string | undefined, startDate?: stri
                         || Boolean(order.salesAccountAgentId && linkedSalesAccountAgentIds.has(order.salesAccountAgentId))
                     ))
                 )
-            )).toArray()
+            ))
             const [accessiblePartnerIds, accessibleCustomerIds] = await Promise.all([
                 getAccessibleBusinessPartnerIdsInLocalCache(
                     workspaceId,
@@ -2676,6 +2714,7 @@ export function useSalesOrders(workspaceId: string | undefined, startDate?: stri
         }
     }, [enabled, online, workspaceId, viewOwnScope.isRestricted, viewOwnScope.isCoachOwnOnly, viewOwnScope.userId, assignedOrderAccess, agentSalesAccountsFeatureEnabled])
 
+    const orders = ordersState.data
     return useLiveCollection(orders, Boolean(workspaceId) && enabled && orders === undefined)
 }
 
@@ -2693,7 +2732,8 @@ export function useArchivedSalesOrders(workspaceId: string | undefined, enabled 
     const storageAccess = useStorageAccess(workspaceId)
     const serviceAccess = useServiceAccessIds(workspaceId, enabled)
 
-    const orders = useLiveQuery(
+    const ordersState = useOrderReadState(
+        workspaceId, 'archived-sales',
         async () => {
             if (!workspaceId || !enabled || !serviceAccess.isReady) return []
 
@@ -2709,7 +2749,10 @@ export function useArchivedSalesOrders(workspaceId: string | undefined, enabled 
                     agentSalesAccountsFeatureEnabled
                 )
                 : new Set<string>()
-            const rows = await db.sales_orders.where('workspaceId').equals(workspaceId).and((order) => (
+            const source = localOrderWorkspace(workspaceId)
+                ? await localOrderRows('sales_orders', workspaceId)
+                : await db.sales_orders.where('workspaceId').equals(workspaceId).toArray()
+            const rows = source.filter((order) => (
                 !order.isDeleted
                 && order.isArchived === true
                 && (
@@ -2720,7 +2763,7 @@ export function useArchivedSalesOrders(workspaceId: string | undefined, enabled 
                         || Boolean(order.salesAccountAgentId && linkedSalesAccountAgentIds.has(order.salesAccountAgentId))
                     ))
                 )
-            )).toArray()
+            ))
             const [accessiblePartnerIds, accessibleCustomerIds] = await Promise.all([
                 getAccessibleBusinessPartnerIdsInLocalCache(
                     workspaceId,
@@ -2747,7 +2790,7 @@ export function useArchivedSalesOrders(workspaceId: string | undefined, enabled 
         [workspaceId, enabled, serviceAccess.ids, serviceAccess.isReady, storageAccess.signature, viewOwnScope.isRestricted, viewOwnScope.isCoachOwnOnly, viewOwnScope.userId, assignedOrderAccess, agentSalesAccountsFeatureEnabled]
     )
 
-    return orders ?? []
+    return ordersState.data ?? []
 }
 
 export function usePurchaseOrders(workspaceId: string | undefined, startDate?: string, endDate?: string, enabled = true) {
@@ -2755,7 +2798,8 @@ export function usePurchaseOrders(workspaceId: string | undefined, startDate?: s
     const viewOwnScope = useViewOwnRecordScope('orders.view_own')
     const storageAccess = useStorageAccess(workspaceId)
 
-    const orders = useLiveQuery(
+    const ordersState = useOrderReadState(
+        workspaceId, 'purchase-collection',
         async () => {
             if (!workspaceId || !enabled) return []
             const query = startDate || endDate
@@ -2766,11 +2810,12 @@ export function usePurchaseOrders(workspaceId: string | undefined, startDate?: s
                     true
                 )
                 : db.purchase_orders.where('workspaceId').equals(workspaceId)
-            const rows = await query
-                .and((order) => !order.isDeleted && (
+            const source = localOrderWorkspace(workspaceId)
+                ? await localOrderRows('purchase_orders', workspaceId, startDate, endDate)
+                : await query.toArray()
+            const rows = source.filter((order) => !order.isDeleted && (
                     !viewOwnScope.isRestricted || order.createdBy === viewOwnScope.userId
                 ))
-                .toArray()
             const [accessiblePartnerIds, accessibleSupplierIds] = await Promise.all([
                 getAccessibleBusinessPartnerIdsInLocalCache(
                     workspaceId,
@@ -2800,6 +2845,7 @@ export function usePurchaseOrders(workspaceId: string | undefined, startDate?: s
         }
     }, [enabled, online, workspaceId, viewOwnScope.isRestricted, viewOwnScope.userId])
 
+    const orders = ordersState.data
     return useLiveCollection(orders, Boolean(workspaceId) && enabled && orders === undefined)
 }
 
@@ -2807,14 +2853,17 @@ export function useArchivedPurchaseOrders(workspaceId: string | undefined, enabl
     const viewOwnScope = useViewOwnRecordScope('orders.view_own')
     const storageAccess = useStorageAccess(workspaceId)
 
-    const orders = useLiveQuery(async () => {
+    const ordersState = useOrderReadState(workspaceId, 'archived-purchase', async () => {
         if (!workspaceId || !enabled) return []
 
-        const rows = await db.purchase_orders.where('workspaceId').equals(workspaceId).and((order) => (
+        const source = localOrderWorkspace(workspaceId)
+            ? await localOrderRows('purchase_orders', workspaceId)
+            : await db.purchase_orders.where('workspaceId').equals(workspaceId).toArray()
+        const rows = source.filter((order) => (
             !order.isDeleted
             && order.isArchived === true
             && (!viewOwnScope.isRestricted || order.createdBy === viewOwnScope.userId)
-        )).toArray()
+        ))
         const [accessiblePartnerIds, accessibleSupplierIds] = await Promise.all([
             getAccessibleBusinessPartnerIdsInLocalCache(
                 workspaceId,
@@ -2836,7 +2885,7 @@ export function useArchivedPurchaseOrders(workspaceId: string | undefined, enabl
             .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
     }, [workspaceId, enabled, storageAccess.signature, viewOwnScope.isRestricted, viewOwnScope.userId])
 
-    return orders ?? []
+    return ordersState.data ?? []
 }
 
 /**
@@ -2850,20 +2899,20 @@ export function useOrderStorageWriteAccess(
     workspaceId?: string
 ) {
     const storageAccess = useStorageAccess(workspaceId)
-    const allowed = useLiveQuery(async () => {
+    const allowedState = useOrderReadState(workspaceId, 'storage-write-access', async () => {
         if (!orderId || !orderType || storageAccess.isReady === false) {
             return false
         }
 
         const order = orderType === 'sales'
-            ? await db.sales_orders.get(orderId)
-            : await db.purchase_orders.get(orderId)
+            ? await readOrderForOperation('sales_orders', orderId, workspaceId)
+            : await readOrderForOperation('purchase_orders', orderId, workspaceId)
         return !!order
             && !order.isDeleted
             && canAccessOrderForStorageAccess(order, storageAccess)
     }, [orderId, orderType, storageAccess.signature])
 
-    return allowed === true
+    return allowedState.data === true
 }
 
 export type OrderRecordLookup<T> =
@@ -2880,7 +2929,7 @@ async function filterSalesOrdersByServiceAccess(
 
     const productIds = Array.from(new Set(orders.flatMap((order) => order.items.map((item) => item.productId))))
     if (productIds.length === 0) return orders
-    const products = await db.products.bulkGet(productIds)
+    const products = await productRowsById(db.products, productIds, orders[0].workspaceId)
     const serviceIds = new Set(
         products
             .filter((product): product is Product => !!product && isService(product))
@@ -2907,7 +2956,7 @@ export function useSalesOrderLookup(orderId: string | undefined, refreshKey = 0)
     const storageAccess = useStorageAccess(undefined)
     const serviceAccess = useServiceAccessIds(undefined)
     const tracedReadOrderIdRef = useRef<string | undefined>(undefined)
-    const lookup = useLiveQuery<OrderRecordLookup<SalesOrder>>(async () => {
+    const lookupState = useOrderReadState(activeWorkspace?.id, 'sales-order-detail', async (): Promise<OrderRecordLookup<SalesOrder>> => {
         if (!serviceAccess.isReady) return { status: 'loading' }
         if (!orderId) return { status: 'not-found' }
 
@@ -2916,7 +2965,7 @@ export function useSalesOrderLookup(orderId: string | undefined, refreshKey = 0)
                 trace,
                 'crudDebugger.stages.salesOrderLocalRead',
                 'data',
-                () => db.sales_orders.get(orderId),
+                () => readOrderForOperation('sales_orders', orderId, activeWorkspace?.id),
                 'crudDebugger.details.dexiePersistence'
             )
             if (!order || order.isDeleted) return { status: 'not-found' }
@@ -2970,7 +3019,7 @@ export function useSalesOrderLookup(orderId: string | undefined, refreshKey = 0)
         }
     }, [orderId, refreshKey, serviceAccess.ids, serviceAccess.isReady, storageAccess.signature, viewOwnScope.isRestricted, viewOwnScope.isCoachOwnOnly, viewOwnScope.userId, permissionKeys, features.agent_sales_accounts, activeWorkspace?.id])
 
-    return lookup ?? { status: 'loading' }
+    return lookupState.error ? { status: 'error' } : lookupState.data ?? { status: 'loading' }
 }
 
 export function useSalesOrder(orderId: string | undefined) {
@@ -2981,14 +3030,14 @@ export function useSalesOrder(orderId: string | undefined) {
 export function useSalesOrderReturns(orderId: string | undefined, workspaceId?: string) {
     const online = useNetworkStatus()
     const serviceAccess = useServiceAccessIds(workspaceId)
-    const returns = useLiveQuery<OrderReturn[]>(async () => {
+    const returns = useOrderReadState<OrderReturn[]>(workspaceId, 'sales-returns', async () => {
         if (!orderId || !serviceAccess.isReady) return []
         const rows = await db.order_returns
             .where('orderId')
             .equals(orderId)
             .and((item) => !item.isDeleted && item.status === 'posted')
             .toArray()
-        const order = await db.sales_orders.get(orderId)
+        const order = await readOrderForOperation('sales_orders', orderId, workspaceId)
         if (!order || !(await canReadSalesOrderServices(order, serviceAccess.ids))) return []
         return rows.sort((left, right) => right.returnedAt.localeCompare(left.returnedAt))
     }, [orderId, serviceAccess.ids, serviceAccess.isReady])
@@ -3000,22 +3049,22 @@ export function useSalesOrderReturns(orderId: string | undefined, workspaceId?: 
         }
     }, [online, workspaceId])
 
-    return returns ?? []
+    return returns.data ?? []
 }
 
 /** Loads posted returns across a workspace for derived account statements. */
 export function useSalesOrderReturnsForWorkspace(workspaceId: string | undefined) {
     const online = useNetworkStatus()
     const serviceAccess = useServiceAccessIds(workspaceId)
-    const returns = useLiveQuery<OrderReturn[]>(async () => {
+    const returns = useOrderReadState<OrderReturn[]>(workspaceId, 'workspace-sales-returns', async () => {
         if (!workspaceId || !serviceAccess.isReady) return []
         const [rows, orders] = await Promise.all([
             db.order_returns.where('workspaceId').equals(workspaceId)
                 .and((item) => !item.isDeleted && item.status === 'posted').toArray(),
-            db.sales_orders.where('workspaceId').equals(workspaceId)
-                .and((order) => !order.isDeleted).toArray(),
+            localOrderWorkspace(workspaceId) ? localOrderRows('sales_orders', workspaceId)
+                : db.sales_orders.where('workspaceId').equals(workspaceId).and((order) => !order.isDeleted).toArray(),
         ])
-        const accessibleOrders = await filterSalesOrdersByServiceAccess(orders, serviceAccess.ids)
+        const accessibleOrders = await filterSalesOrdersByServiceAccess(orders.filter(order => !order.isDeleted), serviceAccess.ids)
         const accessibleOrderIds = new Set(accessibleOrders.map((order) => order.id))
         return rows.filter((item) => accessibleOrderIds.has(item.orderId))
     }, [workspaceId, serviceAccess.ids, serviceAccess.isReady])
@@ -3027,17 +3076,17 @@ export function useSalesOrderReturnsForWorkspace(workspaceId: string | undefined
         }
     }, [online, workspaceId])
 
-    return useLiveCollection(returns, Boolean(workspaceId) && returns === undefined)
+    return useLiveCollection(returns.data, Boolean(workspaceId) && returns.data === undefined)
 }
 
 export function useSalesOrderReturnItems(orderId: string | undefined, workspaceId?: string) {
     const online = useNetworkStatus()
     const serviceAccess = useServiceAccessIds(workspaceId)
-    const items = useLiveQuery<OrderReturnItem[]>(async () => {
+    const items = useOrderReadState<OrderReturnItem[]>(workspaceId, 'sales-return-items', async () => {
         if (!orderId || !serviceAccess.isReady) return []
         const [rows, order] = await Promise.all([
             db.order_return_items.where('orderId').equals(orderId).and((item) => !item.isDeleted).toArray(),
-            db.sales_orders.get(orderId),
+            readOrderForOperation('sales_orders', orderId, workspaceId),
         ])
         if (!order || !(await canReadSalesOrderServices(order, serviceAccess.ids))) return []
         return rows
@@ -3049,7 +3098,7 @@ export function useSalesOrderReturnItems(orderId: string | undefined, workspaceI
         }
     }, [online, workspaceId])
 
-    return items ?? []
+    return items.data ?? []
 }
 
 /**
@@ -3060,13 +3109,14 @@ export function useSalesOrderReturnItems(orderId: string | undefined, workspaceI
 export function useSalesOrderReturnItemsForWorkspace(workspaceId?: string) {
     const online = useNetworkStatus()
     const serviceAccess = useServiceAccessIds(workspaceId)
-    const items = useLiveQuery<OrderReturnItem[]>(async () => {
+    const items = useOrderReadState<OrderReturnItem[]>(workspaceId, 'workspace-sales-return-items', async () => {
         if (!workspaceId || !serviceAccess.isReady) return []
         const [rows, orders] = await Promise.all([
             db.order_return_items.where('workspaceId').equals(workspaceId).and((item) => !item.isDeleted).toArray(),
-            db.sales_orders.where('workspaceId').equals(workspaceId).and((order) => !order.isDeleted).toArray(),
+            localOrderWorkspace(workspaceId) ? localOrderRows('sales_orders', workspaceId)
+                : db.sales_orders.where('workspaceId').equals(workspaceId).and((order) => !order.isDeleted).toArray(),
         ])
-        const accessibleOrders = await filterSalesOrdersByServiceAccess(orders, serviceAccess.ids)
+        const accessibleOrders = await filterSalesOrdersByServiceAccess(orders.filter(order => !order.isDeleted), serviceAccess.ids)
         const accessibleOrderIds = new Set(accessibleOrders.map((order) => order.id))
         return rows.filter((item) => accessibleOrderIds.has(item.orderId))
     }, [workspaceId, serviceAccess.ids, serviceAccess.isReady])
@@ -3077,7 +3127,7 @@ export function useSalesOrderReturnItemsForWorkspace(workspaceId?: string) {
         }
     }, [online, workspaceId])
 
-    return useLiveCollection(items, Boolean(workspaceId) && items === undefined)
+    return useLiveCollection(items.data, Boolean(workspaceId) && items.data === undefined)
 }
 
 /** Project immutable return rows onto order line items for sales-history and analytics views. */
@@ -3112,10 +3162,11 @@ export function applySalesOrderReturnQuantities(
 export function usePurchaseOrderLookup(orderId: string | undefined, refreshKey = 0): OrderRecordLookup<PurchaseOrder> {
     const viewOwnScope = useViewOwnRecordScope('orders.view_own')
     const storageAccess = useStorageAccess(undefined)
-    const lookup = useLiveQuery<OrderRecordLookup<PurchaseOrder>>(async () => {
+    const { activeWorkspace } = useWorkspace()
+    const lookupState = useOrderReadState(activeWorkspace?.id, 'purchase-order-detail', async (): Promise<OrderRecordLookup<PurchaseOrder>> => {
         try {
             if (!orderId) return { status: 'not-found' }
-            const order = await db.purchase_orders.get(orderId)
+            const order = await readOrderForOperation('purchase_orders', orderId, activeWorkspace?.id)
             if (!order || order.isDeleted) return { status: 'not-found' }
 
             const visible = order.businessPartnerId
@@ -3131,7 +3182,7 @@ export function usePurchaseOrderLookup(orderId: string | undefined, refreshKey =
         }
     }, [orderId, refreshKey, storageAccess.signature, viewOwnScope.isRestricted, viewOwnScope.userId])
 
-    return lookup ?? { status: 'loading' }
+    return lookupState.error ? { status: 'error' } : lookupState.data ?? { status: 'loading' }
 }
 
 export function usePurchaseOrder(orderId: string | undefined) {
@@ -3215,7 +3266,7 @@ export async function rebuildOrderPaymentState(
         options.trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => orderTable.get(orderId) as Promise<SalesOrder | PurchaseOrder | undefined>,
+        () => readOrderForOperation(orderType === 'sales' ? 'sales_orders' : 'purchase_orders', orderId),
         'crudDebugger.details.dexiePersistence'
     )
     if (!order || order.isDeleted) {
@@ -3389,7 +3440,7 @@ export async function rebuildOrderPaymentState(
                 )
             )
         }
-        await measureSalesOrderStage(
+        if (!localOrderWorkspace(order.workspaceId)) await measureSalesOrderStage(
             options.trace,
             'crudDebugger.stages.salesOrderSummary',
             'response',
@@ -3402,7 +3453,7 @@ export async function rebuildOrderPaymentState(
         )
     } else {
         const purchaseOrder = updated as PurchaseOrder
-        await measureSalesOrderStage(
+        if (!localOrderWorkspace(order.workspaceId)) await measureSalesOrderStage(
             options.trace,
             'crudDebugger.stages.salesOrderSummary',
             'response',
@@ -3435,13 +3486,12 @@ async function recordOrderPaymentInternal(
     },
     trace?: CrudTraceHandle
 ) {
-    const orderTable = input.orderType === 'sales' ? db.sales_orders : db.purchase_orders
     const sourceType = input.orderType === 'sales' ? 'sales_order' : 'purchase_order'
     const order = await measureSalesOrderStage(
         trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => orderTable.get(input.orderId) as Promise<SalesOrder | PurchaseOrder | undefined>,
+        () => readOrderForOperation(input.orderType === 'sales' ? 'sales_orders' : 'purchase_orders', input.orderId, workspaceId),
         'crudDebugger.details.dexiePersistence'
     )
     if (!order || order.isDeleted || order.workspaceId !== workspaceId) {
@@ -3752,7 +3802,7 @@ async function createSalesOrderInternal(
     data: CreateOrderInput<SalesOrder>,
     createdBy?: string | null,
     options?: OrderFormSaveOptions
-) {
+): Promise<SalesOrder> {
     reportOrderSaveProgress(options, 'preparing')
     if (options?.orderId) options.trace?.setEntityId(options.orderId)
     if (options?.orderId) {
@@ -3760,7 +3810,7 @@ async function createSalesOrderInternal(
             options.trace,
             'crudDebugger.stages.salesOrderLocalRead',
             'data',
-            () => db.sales_orders.get(options.orderId!),
+            () => readOrderForOperation('sales_orders', options.orderId!, workspaceId),
             'crudDebugger.details.dexiePersistence'
         )
         if (saved && saved.workspaceId !== workspaceId) throw new Error('Sales order workspace mismatch')
@@ -3774,7 +3824,7 @@ async function createSalesOrderInternal(
                 options.trace,
                 'crudDebugger.stages.salesOrderResponse',
                 'response',
-                () => db.sales_orders.get(saved.id),
+                () => readOrderForOperation('sales_orders', saved.id, workspaceId),
                 'crudDebugger.details.salesOrderAtomicResponse'
             )) as SalesOrder
             if (!isOrderApprovalRequested(confirmed)) {
@@ -3786,7 +3836,7 @@ async function createSalesOrderInternal(
                 })
             }
             invalidateOrdersList(workspaceId, 'sales')
-            await measureSalesOrderStage(
+            if (!localOrderWorkspace(workspaceId)) await measureSalesOrderStage(
                 options.trace,
                 'crudDebugger.stages.salesOrderSummary',
                 'response',
@@ -3848,7 +3898,7 @@ async function createSalesOrderInternal(
         options?.trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => db.sales_orders.get(order.id),
+        () => readOrderForOperation('sales_orders', order.id, workspaceId),
         'crudDebugger.details.dexiePersistence'
     )
     if (atomicallySavedOrder?.syncStatus === 'synced') Object.assign(order, atomicallySavedOrder)
@@ -3861,34 +3911,42 @@ async function createSalesOrderInternal(
     )
 
     if (status === 'completed') {
+        let locallyCommittedOrder: SalesOrder | undefined
         const fulfillment = await measureSalesOrderStage(
             options?.trace,
             'crudDebugger.stages.salesOrderInventory',
             'unknown',
-            () => deductInventoryForSalesOrder(order),
+            () => deductInventoryForSalesOrder(order, 0, undefined, localOrderWorkspace(workspaceId) ? async (items) => {
+                const now = new Date().toISOString()
+                locallyCommittedOrder = { ...order, items, actualDeliveryDate: now, updatedAt: now, version: order.version + 1 }
+                await db.sales_orders.put(locallyCommittedOrder)
+            } : undefined),
             'crudDebugger.details.salesOrderInventoryBoundary'
         )
-        order.items = fulfillment.updatedItems
-        const now = new Date().toISOString()
-        await measureSalesOrderStage(
-            options?.trace,
-            'crudDebugger.stages.salesOrderLocalWrite',
-            'persistence',
-            () => db.sales_orders.update(order.id, {
-                items: fulfillment.updatedItems,
-                actualDeliveryDate: now,
-                updatedAt: now
-            }),
-            'crudDebugger.details.dexiePersistence'
-        )
+        if (locallyCommittedOrder) Object.assign(order, locallyCommittedOrder)
+        else {
+            order.items = fulfillment.updatedItems
+            const now = new Date().toISOString()
+            order.actualDeliveryDate = now
+            order.updatedAt = now
+            order.version += 1
+            await measureSalesOrderStage(
+                options?.trace,
+                'crudDebugger.stages.salesOrderLocalWrite',
+                'persistence',
+                () => db.sales_orders.put(order),
+                'crudDebugger.details.dexiePersistence'
+            )
+        }
     } else if (status === 'pending') {
+        order.reservedAt = order.reservedAt || new Date().toISOString()
+        order.updatedAt = new Date().toISOString()
+        order.version += 1
         await measureSalesOrderStage(
             options?.trace,
             'crudDebugger.stages.salesOrderLocalWrite',
             'persistence',
-            () => db.sales_orders.update(order.id, {
-                reservedAt: order.reservedAt || new Date().toISOString()
-            }),
+            () => db.sales_orders.put(order),
             'crudDebugger.details.dexiePersistence'
         )
     }
@@ -3916,7 +3974,7 @@ async function createSalesOrderInternal(
         options?.trace,
         'crudDebugger.stages.salesOrderResponse',
         'response',
-        () => db.sales_orders.get(order.id),
+        () => readOrderForOperation('sales_orders', order.id, workspaceId),
         'crudDebugger.details.salesOrderAtomicResponse'
     )) as SalesOrder
 
@@ -3935,7 +3993,7 @@ async function createSalesOrderInternal(
     }
 
     invalidateOrdersList(workspaceId, 'sales')
-    await measureSalesOrderStage(
+    if (!localOrderWorkspace(workspaceId)) await measureSalesOrderStage(
         options?.trace,
         'crudDebugger.stages.salesOrderSummary',
         'response',
@@ -4133,11 +4191,13 @@ async function completePaidQuickSalesOrderAtomically(
     // Invalidate server summaries and refresh local reorder suggestions after
     // checkout. The committed order must not depend on these read models.
     void Promise.all([
-        recalculateCustomerSummary(order.workspaceId, completedOrder.customerId),
-        (async () => {
+        ...(!localOrderWorkspace(order.workspaceId) ? [
+          recalculateCustomerSummary(order.workspaceId, completedOrder.customerId),
+          (async () => {
             if (!completedOrder.businessPartnerId) return
             await recalculateBusinessPartnerSummary(order.workspaceId, completedOrder.businessPartnerId, { ensureSync: true })
-        })(),
+          })(),
+        ] : []),
         (async () => {
             const { evaluateReorderTransferRulesForProduct } = await awaitStockDependency(import('./reorderTransferRules'))
             await Promise.all(Array.from(new Set(completedOrder.items.map((item) => item.productId))).map((productId) =>
@@ -4480,13 +4540,13 @@ async function preparePendingFinancedSalesOrderEdit(
     }
 }
 
-async function updateSalesOrderInternal(id: string, data: Partial<SalesOrder>, options?: OrderFormSaveOptions) {
+async function updateSalesOrderInternal(id: string, data: Partial<SalesOrder>, options?: OrderFormSaveOptions): Promise<SalesOrder> {
     reportOrderSaveProgress(options, 'preparing')
     const existing = await measureSalesOrderStage(
         options?.trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => db.sales_orders.get(id),
+        () => readOrderForOperation('sales_orders', id),
         'crudDebugger.details.dexiePersistence'
     )
     if (!existing || existing.isDeleted) {
@@ -4750,7 +4810,7 @@ async function updateSalesOrderInternal(id: string, data: Partial<SalesOrder>, o
         updated.id,
         updated.createdBy
     )
-    await measureSalesOrderStage(
+    if (!localOrderWorkspace(existing.workspaceId)) await measureSalesOrderStage(
         options?.trace,
         'crudDebugger.stages.salesOrderSummary',
         'response',
@@ -5034,7 +5094,7 @@ async function updateSalesOrderStatusOnce(
         options?.trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => db.sales_orders.get(id),
+        () => readOrderForOperation('sales_orders', id),
         'crudDebugger.details.dexiePersistence'
     )
     if (!existing || existing.isDeleted) {
@@ -5045,10 +5105,6 @@ async function updateSalesOrderStatusOnce(
     options?.trace?.setWorkspaceMode(getWorkspaceDataMode(existing.workspaceId))
 
     await assertSalesOrderHidePermissions(existing.workspaceId, { status })
-
-    if (usesLocalStockExecution(existing.workspaceId) && !Dexie.currentTransaction) {
-        return db.transaction('rw', db.tables, () => updateSalesOrderStatusOnce(id, status, options))
-    }
 
     if (status === 'cancelled') {
         await measureSalesOrderStage(options?.trace, 'crudDebugger.stages.salesOrderPreparation', 'application', () => assertSalesOrderServiceAccess(existing))
@@ -5116,10 +5172,15 @@ async function updateSalesOrderStatusOnce(
             () => activateOrderFinancing('sales', existing, options),
             'crudDebugger.details.salesOrderFinanceBoundary'
         )
+        if (linkedLoanId && localOrderWorkspace(existing.workspaceId)) {
+            const current = await readOrderForOperation('sales_orders', id, existing.workspaceId)
+            if (!current || current.isDeleted) throw new Error('Sales order not found')
+            workingOrder = current
+        }
     }
     if (status === 'cancelled') {
         await cancelOrderFinancialRecords('sales', existing)
-        const currentOrder = await db.sales_orders.get(id)
+        const currentOrder = await readOrderForOperation('sales_orders', id)
         if (!currentOrder || currentOrder.isDeleted) {
             throw new Error('Sales order not found')
         }
@@ -5155,6 +5216,7 @@ async function updateSalesOrderStatusOnce(
     }
 
     let completedRemotely = false
+    let committedLocally = false
     if (status === 'completed') {
         await measureSalesOrderStage(options?.trace, 'crudDebugger.stages.salesOrderPreparation', 'application', () => assertSalesOrderProductsAvailable(updated, completionCatalog))
         await measureSalesOrderStage(options?.trace, 'crudDebugger.stages.salesOrderPreparation', 'application', () => assertSalesStockAvailable(updated, workingOrder.id, undefined, completionCatalog))
@@ -5162,7 +5224,11 @@ async function updateSalesOrderStatusOnce(
             options?.trace,
             'crudDebugger.stages.salesOrderInventory',
             'unknown',
-            () => deductInventoryForSalesOrder(updated, 0, completionCatalog),
+            () => deductInventoryForSalesOrder(updated, 0, completionCatalog,
+                localOrderWorkspace(existing.workspaceId) ? async (items) => {
+                    await db.sales_orders.put({ ...updated, items })
+                    committedLocally = true
+                } : undefined),
             'crudDebugger.details.salesOrderInventoryBoundary'
         )
         updated.items = fulfillment.updatedItems
@@ -5178,7 +5244,7 @@ async function updateSalesOrderStatusOnce(
         reservationConfirmedRemotely = true
         updated = { ...updated, syncStatus: 'synced', lastSyncedAt: now }
     }
-    if (!completedRemotely) {
+    if (!completedRemotely && !committedLocally) {
         await measureSalesOrderStage(
             options?.trace,
             'crudDebugger.stages.salesOrderLocalWrite',
@@ -5192,7 +5258,7 @@ async function updateSalesOrderStatusOnce(
         await syncUpsertEntities('sales_orders', [updated as unknown as Record<string, unknown> & { id: string; version: number }], existing.workspaceId, { trace: options?.trace })
     }
     invalidateOrdersList(existing.workspaceId, 'sales')
-    await measureSalesOrderStage(options?.trace, 'crudDebugger.stages.salesOrderSummary', 'response', () => Promise.all(
+    if (!localOrderWorkspace(existing.workspaceId)) await measureSalesOrderStage(options?.trace, 'crudDebugger.stages.salesOrderSummary', 'response', () => Promise.all(
         Array.from(new Set([
             `${workingOrder.customerId}::${workingOrder.businessPartnerId || ''}`,
             `${updated.customerId}::${updated.businessPartnerId || ''}`
@@ -5211,8 +5277,8 @@ async function updateSalesOrderStatusOnce(
     return updated
 }
 
-async function approveSalesOrderRequestInternal(id: string, reviewedBy: string | null | undefined, trace?: CrudTraceHandle) {
-    const existing = await measureSalesOrderStage(trace, 'crudDebugger.stages.salesOrderLocalRead', 'data', () => db.sales_orders.get(id), 'crudDebugger.details.dexiePersistence')
+async function approveSalesOrderRequestInternal(id: string, reviewedBy: string | null | undefined, trace?: CrudTraceHandle): Promise<SalesOrder> {
+    const existing = await measureSalesOrderStage(trace, 'crudDebugger.stages.salesOrderLocalRead', 'data', () => readOrderForOperation('sales_orders', id), 'crudDebugger.details.dexiePersistence')
     if (!existing || existing.isDeleted) {
         throw new Error('Sales order not found')
     }
@@ -5250,8 +5316,8 @@ export async function setSalesOrderPaymentStatus(
         paymentMethod?: SalesOrder['paymentMethod']
         paidAt?: string | null
     }
-) {
-    const existing = await db.sales_orders.get(id)
+): Promise<SalesOrder> {
+    const existing = await readOrderForOperation('sales_orders', id)
     if (!existing || existing.isDeleted) {
         throw new Error('Sales order not found')
     }
@@ -5317,8 +5383,8 @@ export async function setSalesOrderPaymentStatus(
     return updated
 }
 
-async function lockSalesOrderInternal(id: string, trace?: CrudTraceHandle) {
-    const existing = await measureSalesOrderStage(trace, 'crudDebugger.stages.salesOrderLocalRead', 'data', () => db.sales_orders.get(id), 'crudDebugger.details.dexiePersistence')
+async function lockSalesOrderInternal(id: string, trace?: CrudTraceHandle): Promise<SalesOrder> {
+    const existing = await measureSalesOrderStage(trace, 'crudDebugger.stages.salesOrderLocalRead', 'data', () => readOrderForOperation('sales_orders', id), 'crudDebugger.details.dexiePersistence')
     if (!existing || existing.isDeleted) {
         throw new Error('Sales order not found')
     }
@@ -5396,7 +5462,7 @@ async function createPostReturnSalesOrderAdjustmentInternal(
         trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => db.sales_orders.get(input.orderId),
+        () => readOrderForOperation('sales_orders', input.orderId),
         'crudDebugger.details.dexiePersistence'
     )
     if (!order || order.isDeleted) {
@@ -5466,10 +5532,9 @@ async function createPostReturnSalesOrderAdjustmentInternal(
     )
     await measureSalesOrderStage(
         trace,
-        'crudDebugger.stages.salesOrderSummary',
+        'crudDebugger.stages.orderPaymentCommission',
         'response',
         () => reconcileSalesOrderCommissionBestEffort(order.workspaceId, order.id, input.createdBy),
-        'crudDebugger.details.salesOrderSummaryBoundary'
     )
 
     invalidateOrdersList(order.workspaceId, 'sales')
@@ -6313,7 +6378,7 @@ const salesOrderReturnRequestsInFlight = new Map<string, { fingerprint: string; 
 
 export function returnSalesOrder(input: ReturnSalesOrderInput) {
     const execute = async () => {
-        const offlineOrder = await db.sales_orders.get(input.orderId)
+        const offlineOrder = await readOrderForOperation('sales_orders', input.orderId)
         const runReturn = () => runCrudOperation(
             { action: 'create', entityKey: 'salesOrderReturn', entityId: input.idempotencyKey || undefined },
             (trace) => returnSalesOrderOnce(input, trace)
@@ -6409,7 +6474,7 @@ async function readFreshSalesOrderFromSupabase(orderId: string, workspaceId: str
 /** Refresh the single order's return and payment evidence from Cloud/Hybrid source of truth. */
 async function refreshSalesOrderReturnContext(orderId: string, workspaceId: string, trace?: CrudTraceHandle): Promise<SalesOrder> {
     const freshOrder = await readFreshSalesOrderFromSupabase(orderId, workspaceId, trace)
-    const cachedOrder = await db.sales_orders.get(orderId)
+    const cachedOrder = await readOrderForOperation('sales_orders', orderId)
     if (cachedOrder && ((cachedOrder.syncStatus && cachedOrder.syncStatus !== 'synced')
         || Number(cachedOrder.version || 0) > Number(freshOrder.version || 0))) {
         throw new Error('return_request_identity_mismatch')
@@ -6496,7 +6561,7 @@ async function returnSalesOrderOnce(input: ReturnSalesOrderInput, trace?: CrudTr
         trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => db.sales_orders.get(input.orderId),
+        () => readOrderForOperation('sales_orders', input.orderId),
         'crudDebugger.details.dexiePersistence'
     )
     if (!order || order.isDeleted) {
@@ -6785,7 +6850,7 @@ async function returnSalesOrderOnce(input: ReturnSalesOrderInput, trace?: CrudTr
             skipCommissionReconcile: true,
             deferOrderSync: true
         }) as Promise<SalesOrder>, 'crudDebugger.details.salesOrderReturnBoundary')
-    } else {
+    } else if (!localOrderWorkspace(order.workspaceId)) {
         await measureSalesOrderStage(
             trace,
             'crudDebugger.stages.salesOrderSummary',
@@ -6820,21 +6885,20 @@ async function returnSalesOrderOnce(input: ReturnSalesOrderInput, trace?: CrudTr
 
     await measureSalesOrderStage(
         trace,
-        'crudDebugger.stages.salesOrderSummary',
+        'crudDebugger.stages.orderPaymentCommission',
         'response',
         () => reverseSalesOrderCommissionForReturnBestEffort(order.workspaceId, orderReturn.id, input.returnedBy),
-        'crudDebugger.details.salesOrderSummaryBoundary'
     )
 
     return { order: finalOrder, return: orderReturn, items: orderReturnItems }
 }
 
-async function deleteSalesOrderInternal(id: string, trace?: CrudTraceHandle) {
+async function deleteSalesOrderInternal(id: string, trace?: CrudTraceHandle): Promise<void> {
     const existing = await measureSalesOrderStage(
         trace,
         'crudDebugger.stages.salesOrderLocalRead',
         'data',
-        () => db.sales_orders.get(id),
+        () => readOrderForOperation('sales_orders', id),
         'crudDebugger.details.dexiePersistence'
     )
     if (!existing || existing.isDeleted) {
@@ -6869,14 +6933,10 @@ async function deleteSalesOrderInternal(id: string, trace?: CrudTraceHandle) {
     )
     await syncSoftDelete('sales_orders', id, existing.workspaceId, trace)
     invalidateOrdersList(existing.workspaceId, 'sales')
-    await measureSalesOrderStage(
-        trace,
-        'crudDebugger.stages.salesOrderSummary',
-        'response',
-        async () => {
-            await softDeleteOrderInstallments(id, existing.workspaceId)
-            await recalculateCustomerAndPartnerSummaries(existing.workspaceId, existing.customerId, existing.businessPartnerId)
-        },
+    await softDeleteOrderInstallments(id, existing.workspaceId)
+    if (!localOrderWorkspace(existing.workspaceId)) await measureSalesOrderStage(
+        trace, 'crudDebugger.stages.salesOrderSummary', 'response',
+        () => recalculateCustomerAndPartnerSummaries(existing.workspaceId, existing.customerId, existing.businessPartnerId),
         'crudDebugger.details.salesOrderSummaryBoundary'
     )
 }
@@ -6958,7 +7018,7 @@ export async function createPurchaseOrder(
                 requireRemoteConfirmation: options?.requireRemoteConfirmation
             }
         )
-        const syncedStagedOrder = await db.purchase_orders.get(order.id)
+        const syncedStagedOrder = await readOrderForOperation('purchase_orders', order.id)
         if (!syncedStagedOrder) {
             throw new Error(i18n.t('orders.receiptErrors.prepareFailed'))
         }
@@ -6993,7 +7053,7 @@ export async function createPurchaseOrder(
             { requireRemoteConfirmation: options?.requireRemoteConfirmation }
         )
         await syncPurchaseReceiptResult(workspaceId, receiptResult)
-        createdOrder = (await db.purchase_orders.get(order.id)) as PurchaseOrder
+        createdOrder = (await readOrderForOperation('purchase_orders', order.id, workspaceId)) as PurchaseOrder
     }
 
     reportOrderSaveProgress(options, 'confirming')
@@ -7009,10 +7069,10 @@ export async function createPurchaseOrder(
 }
 
 export async function updatePurchaseOrder(id: string, data: Partial<PurchaseOrder>, options?: OrderFormSaveOptions): Promise<PurchaseOrder> {
-    const offlineOrder = await db.purchase_orders.get(id)
+    const offlineOrder = await readOrderForOperation('purchase_orders', id)
     if (offlineOrder && await needsOfflineStockOperation(offlineOrder.workspaceId)) return runOfflineStockOperation(offlineOrder.workspaceId, 'purchase_order', () => updatePurchaseOrder(id, data, options))
     reportOrderSaveProgress(options, 'preparing')
-    const existing = await db.purchase_orders.get(id)
+    const existing = await readOrderForOperation('purchase_orders', id)
     if (!existing || existing.isDeleted) {
         throw new Error('Purchase order not found')
     }
@@ -7106,11 +7166,11 @@ export async function updatePurchaseOrder(id: string, data: Partial<PurchaseOrde
 }
 
 export async function updatePurchaseOrderStatus(id: string, status: PurchaseOrderStatus, expectedVersion?: number): Promise<PurchaseOrder> {
-    const offlineOrder = await db.purchase_orders.get(id)
+    const offlineOrder = await readOrderForOperation('purchase_orders', id)
     if (offlineOrder && expectedVersion === undefined && await needsOfflineStockOperation(offlineOrder.workspaceId)) {
         return runOfflineStockOperation(offlineOrder.workspaceId, 'purchase_order', () => updatePurchaseOrderStatus(id, status))
     }
-    const existing = await db.purchase_orders.get(id)
+    const existing = await readOrderForOperation('purchase_orders', id)
     if (!existing || existing.isDeleted) {
         throw new Error('Purchase order not found')
     }
@@ -7160,10 +7220,15 @@ export async function updatePurchaseOrderStatus(id: string, status: PurchaseOrde
     let linkedLoanId = existing.linkedLoanId || null
     if (status === 'ordered') {
         linkedLoanId = await activateOrderFinancing('purchase', existing)
+        if (linkedLoanId && localOrderWorkspace(existing.workspaceId)) {
+            const current = await readOrderForOperation('purchase_orders', id, existing.workspaceId)
+            if (!current || current.isDeleted) throw new Error('Purchase order not found')
+            workingOrder = current
+        }
     }
     if (status === 'cancelled') {
         await cancelOrderFinancialRecords('purchase', existing)
-        const currentOrder = await db.purchase_orders.get(id)
+        const currentOrder = await readOrderForOperation('purchase_orders', id)
         if (!currentOrder || currentOrder.isDeleted) {
             throw new Error('Purchase order not found')
         }
@@ -7255,8 +7320,8 @@ export async function updatePurchaseOrderStatus(id: string, status: PurchaseOrde
     return persistedOrder
 }
 
-export async function approvePurchaseOrderRequest(id: string, reviewedBy?: string | null) {
-    const existing = await db.purchase_orders.get(id)
+export async function approvePurchaseOrderRequest(id: string, reviewedBy?: string | null): Promise<PurchaseOrder> {
+    const existing = await readOrderForOperation('purchase_orders', id)
     if (!existing || existing.isDeleted) {
         throw new Error('Purchase order not found')
     }
@@ -7287,8 +7352,8 @@ export async function setPurchaseOrderPaymentStatus(
         paymentMethod?: PurchaseOrder['paymentMethod']
         paidAt?: string | null
     }
-) {
-    const existing = await db.purchase_orders.get(id)
+): Promise<PurchaseOrder> {
+    const existing = await readOrderForOperation('purchase_orders', id)
     if (!existing || existing.isDeleted) {
         throw new Error('Purchase order not found')
     }
@@ -7344,8 +7409,8 @@ export async function setPurchaseOrderPaymentStatus(
     return updated
 }
 
-export async function lockPurchaseOrder(id: string) {
-    const existing = await db.purchase_orders.get(id)
+export async function lockPurchaseOrder(id: string): Promise<PurchaseOrder> {
+    const existing = await readOrderForOperation('purchase_orders', id)
     if (!existing || existing.isDeleted) {
         throw new Error('Purchase order not found')
     }
@@ -7370,9 +7435,9 @@ export async function lockPurchaseOrder(id: string) {
 }
 
 export async function deletePurchaseOrder(id: string): Promise<void> {
-    const offlineOrder = await db.purchase_orders.get(id)
+    const offlineOrder = await readOrderForOperation('purchase_orders', id)
     if (offlineOrder && await needsOfflineStockOperation(offlineOrder.workspaceId)) return runOfflineStockOperation(offlineOrder.workspaceId, 'purchase_order', () => deletePurchaseOrder(id))
-    const existing = await db.purchase_orders.get(id)
+    const existing = await readOrderForOperation('purchase_orders', id)
     if (!existing || existing.isDeleted) {
         return
     }

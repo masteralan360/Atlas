@@ -99,7 +99,7 @@ import {
     useSales,
     useSalesOrders,
     usePurchaseOrders,
-    useBusinessPartners,
+    useBusinessPartnerIdentities,
     useExchangeTransactions,
     useAgents,
     type CurrencyCode,
@@ -1952,7 +1952,7 @@ export function Ledger() {
     const paymentTransactions = usePaymentTransactions(workspaceId, { includeReversals: true }, { hydrateSourceTables: false })
     const salesOrders = useSalesOrders(workspaceId, dateBounds.startDate, dateBounds.endDate)
     const purchaseOrders = usePurchaseOrders(workspaceId)
-    const businessPartners = useBusinessPartners(workspaceId, {
+    const businessPartners = useBusinessPartnerIdentities(workspaceId, {
         includeAgentRoles: true,
     })
     const agents = useAgents(workspaceId)

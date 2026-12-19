@@ -818,7 +818,7 @@ async function listStorefrontOrderRewardSets(adminClient: ReturnType<typeof crea
 
     const { data: milestones, error: milestonesError } = await adminClient
         .from('storefront_order_reward_milestones')
-        .select('id, rule_set_id, threshold, node_type, node_types')
+        .select('id, rule_set_id, threshold, node_type, node_types, is_regular_enabled, is_new_visitor_enabled')
         .in('rule_set_id', ids)
         .order('threshold', { ascending: true })
 
@@ -830,6 +830,8 @@ async function listStorefrontOrderRewardSets(adminClient: ReturnType<typeof crea
         rows.push({
             id: String(milestone.id),
             threshold: String(milestone.threshold),
+            is_regular_enabled: milestone.is_regular_enabled,
+            is_new_visitor_enabled: milestone.is_new_visitor_enabled,
             node_type: String(milestone.node_type),
             node_types: Array.isArray(milestone.node_types)
                 ? milestone.node_types.map((nodeType) => String(nodeType))
@@ -896,7 +898,7 @@ async function saveStorefrontOrderRewardSet(
         }
     }
 
-    const { data, error } = await adminClient.rpc('save_jumla_khaleej_order_reward_set', {
+    const { data, error } = await adminClient.rpc('save_jumla_khaleej_reward_eligibility', {
         p_workspace_id: workspaceId,
         p_shopping_mode: body.shoppingMode,
         p_is_enabled: body.isEnabled,

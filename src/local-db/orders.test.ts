@@ -59,6 +59,15 @@ const supabaseMock = vi.hoisted(() => {
 })
 
 vi.mock('./database', () => ({ db: dbMock }))
+vi.mock('@/workspace', () => ({ useWorkspace: vi.fn() }))
+vi.mock('@/auth', () => ({ useOptionalAuth: vi.fn(() => null) }))
+vi.mock('./orderSqlite', () => ({
+    localOrderWorkspace: () => undefined,
+    readOrderForOperation: vi.fn(),
+    localOrderRows: vi.fn(),
+    scanLocalOrders: vi.fn(),
+    allocateLocalOrderNumber: vi.fn()
+}))
 
 vi.mock('./hooks', () => ({
     addToOfflineMutations: vi.fn(),
